@@ -696,9 +696,10 @@ fn flags(args: &[String], name: &str) -> Vec<String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == name
-            && let Some(v) = it.next() {
-                out.push(v.clone());
-            }
+            && let Some(v) = it.next()
+        {
+            out.push(v.clone());
+        }
     }
     out
 }

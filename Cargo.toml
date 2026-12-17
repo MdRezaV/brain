@@ -8,7 +8,6 @@ readme = "README.md"
 license = "MIT"
 authors = ["MdRezaV <mdrezav@gmail.com>"]
 repository = "https://github.com/MdRezaV/brain"
-homepage = "https://github.com/MdRezaV/brain"
 keywords = ["llm", "gpu", "cuda", "gpui", "monitor", "wayland"]
 categories = ["gui", "command-line-utilities", "development-tools"]
 exclude = ["measure"]

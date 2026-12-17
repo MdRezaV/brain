@@ -156,11 +156,7 @@ impl Stats {
             .iter()
             .map(|r| r.prompt_tokens.saturating_sub(r.cached_tokens) as f64)
             .sum();
-        let seconds: f64 = self
-            .recent
-            .iter()
-            .map(|r| r.prefill_ms / 1000.0)
-            .sum();
+        let seconds: f64 = self.recent.iter().map(|r| r.prefill_ms / 1000.0).sum();
         if seconds > 0.0 { tokens / seconds } else { 0.0 }
     }
 }

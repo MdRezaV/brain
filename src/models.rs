@@ -56,9 +56,10 @@ impl Model {
     pub fn quant(&self) -> String {
         for q in QUANTS {
             if let Some(rest) = self.name.strip_suffix(q)
-                && rest.ends_with('-') {
-                    return (*q).to_string();
-                }
+                && rest.ends_with('-')
+            {
+                return (*q).to_string();
+            }
         }
         String::new()
     }
@@ -368,9 +369,10 @@ pub fn family_of(path: &Path) -> String {
     let name = name_of(path);
     for q in QUANTS {
         if let Some(rest) = name.strip_suffix(q)
-            && rest.ends_with('-') {
-                return rest.trim_end_matches('-').to_string();
-            }
+            && rest.ends_with('-')
+        {
+            return rest.trim_end_matches('-').to_string();
+        }
     }
     name
 }

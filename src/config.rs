@@ -859,10 +859,11 @@ impl Config {
             }
         }
         if self.profile(&self.serve_profile).is_none()
-            && let Some(first) = self.profiles.first() {
-                self.serve_profile = first.name.clone();
-                changed = true;
-            }
+            && let Some(first) = self.profiles.first()
+        {
+            self.serve_profile = first.name.clone();
+            changed = true;
+        }
 
         // ---- the models ---------------------------------------------------
         // an old file points at a folder without models in it, so the folder
@@ -872,10 +873,10 @@ impl Config {
             .any(|m| m.kind == crate::models::Kind::Base)
             && let Some(dir) =
                 crate::models::find_models_dir(std::path::Path::new(&self.models_dir))
-            {
-                self.models_dir = dir.to_string_lossy().to_string();
-                changed = true;
-            }
+        {
+            self.models_dir = dir.to_string_lossy().to_string();
+            changed = true;
+        }
         // an old file points at a model that is not there any more, so the
         // model is looked for again when the file is gone
         if !text.contains("lora_dir") {
@@ -950,12 +951,13 @@ impl Config {
             .collect();
         if !same_size.is_empty() {
             if same_size.len() > 1
-                && let Some(serve) = self.profile(&self.serve_profile) {
-                    let family = serve.family();
-                    if let Some(p) = same_size.iter().find(|p| p.family() == family) {
-                        return Some((*p).clone());
-                    }
+                && let Some(serve) = self.profile(&self.serve_profile)
+            {
+                let family = serve.family();
+                if let Some(p) = same_size.iter().find(|p| p.family() == family) {
+                    return Some((*p).clone());
                 }
+            }
             return Some(same_size.remove(0).clone());
         }
         // "128K" is 131072 tokens and "131K" is close enough to mean the
@@ -1096,9 +1098,10 @@ impl Config {
             "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0", "Q4_0", "F16", "BF16",
         ] {
             if let Some(rest) = id.strip_suffix(q)
-                && rest.ends_with('-') {
-                    return rest.trim_end_matches('-').to_string();
-                }
+                && rest.ends_with('-')
+            {
+                return rest.trim_end_matches('-').to_string();
+            }
         }
         id
     }

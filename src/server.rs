@@ -118,10 +118,11 @@ fn clear_proxy(cmd: &mut Command) {
     // it looks for them next to the working directory, misses them, and runs
     // a third slower.
     if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty() {
-            cmd.env("HOME", &home);
-            cmd.current_dir(&home);
-        }
+        && !home.is_empty()
+    {
+        cmd.env("HOME", &home);
+        cmd.current_dir(&home);
+    }
 }
 
 /// Start a command in a session of its own and wait for it in the

@@ -1,3 +1,7 @@
+# The toolchain is named, not pinned to a patch: the code is formatted with the
+# same rustfmt that the build uses, and the CI reads this file, so the two do
+# not drift apart. rustup installs the toolchain, with rustfmt and clippy,
+# when it is not there yet.
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]

@@ -234,9 +234,10 @@ impl SysInfo {
                 cfg.model
             ));
             if let Ok(res) = resident.trim().parse::<u64>()
-                && info.model_size > 0 {
-                    info.model_cached_pct = Some(res * 100 / info.model_size);
-                }
+                && info.model_size > 0
+            {
+                info.model_cached_pct = Some(res * 100 / info.model_size);
+            }
         }
 
         // ---- the log ------------------------------------------------------
@@ -786,32 +787,33 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut effort = String::new();
     if let Ok(text) = std::fs::read_to_string(&opencode)
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(p) = json.get("providers").and_then(|p| p.get("strata")) {
-                base_url = p
-                    .get("settings")
-                    .and_then(|s| s.get("baseURL"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(models) = p.get("models").and_then(|m| m.as_object()) {
-                    // the first model of the provider is the one opencode uses
-                    if let Some((id, m)) = models.iter().next() {
-                        model = id.clone();
-                        effort = m
-                            .get("capabilities")
-                            .and_then(|c| c.get("reasoning"))
-                            .and_then(|r| r.get("effort"))
-                            .and_then(|e| e.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default();
-                    }
-                }
+        && let Some(p) = json.get("providers").and_then(|p| p.get("strata"))
+    {
+        base_url = p
+            .get("settings")
+            .and_then(|s| s.get("baseURL"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(models) = p.get("models").and_then(|m| m.as_object()) {
+            // the first model of the provider is the one opencode uses
+            if let Some((id, m)) = models.iter().next() {
+                model = id.clone();
+                effort = m
+                    .get("capabilities")
+                    .and_then(|c| c.get("reasoning"))
+                    .and_then(|r| r.get("effort"))
+                    .and_then(|e| e.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
             }
+        }
+    }
     let wanted = format!("http://{}/v1", cfg.addr);
     if base_url.is_empty() {
         out.push(check(
@@ -916,9 +918,10 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .as_ref()
         .and_then(|s| {
             if let Some(name) = &s.profile
-                && let Some(found) = cfg.profile(name) {
-                    return Some(found);
-                }
+                && let Some(found) = cfg.profile(name)
+            {
+                return Some(found);
+            }
             match (s.ctx, s.kv.as_deref(), s.chunk) {
                 (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk),
                 _ => None,

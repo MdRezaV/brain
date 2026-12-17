@@ -265,13 +265,15 @@ impl Brain {
     pub fn running_profile(&self) -> &Profile {
         if let Some(srv) = &self.info.server {
             if let Some(name) = &srv.profile
-                && let Some(found) = self.config.profile(name) {
-                    return found;
-                }
+                && let Some(found) = self.config.profile(name)
+            {
+                return found;
+            }
             if let (Some(ctx), Some(kv), Some(chunk)) = (srv.ctx, srv.kv.as_deref(), srv.chunk)
-                && let Some(found) = self.config.profile_of(ctx, kv, chunk) {
-                    return found;
-                }
+                && let Some(found) = self.config.profile_of(ctx, kv, chunk)
+            {
+                return found;
+            }
         }
         self.serve_profile()
     }

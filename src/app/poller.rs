@@ -53,15 +53,17 @@ pub fn start(
                 // the server, once a second
                 if let Some(client) = &client {
                     if let Some(stats) = crate::stats::fetch_with(client, &config.addr)
-                        && tx.send_blocking(Found::Stats(Box::new(stats))).is_err() {
-                            return;
-                        }
+                        && tx.send_blocking(Found::Stats(Box::new(stats))).is_err()
+                    {
+                        return;
+                    }
                     // the model list, now and then
                     if round % 5 == 1
                         && let Some(meta) = crate::stats::model_meta_with(client, &config.addr)
-                            && tx.send_blocking(Found::Meta(Box::new(meta))).is_err() {
-                                return;
-                            }
+                        && tx.send_blocking(Found::Meta(Box::new(meta))).is_err()
+                    {
+                        return;
+                    }
                 }
 
                 // the machine and the log: the first time right away, so the
