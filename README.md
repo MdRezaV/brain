@@ -1,6 +1,5 @@
 # brain
 
-[![build](https://github.com/MdRezaV/brain/actions/workflows/ci.yml/badge.svg)](https://github.com/MdRezaV/brain/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-FFB000.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-2024%20edition-C98A00.svg)](https://www.rust-lang.org)
 [![platform](https://img.shields.io/badge/platform-Linux%20%2C%20Wayland%20or%20X11-8A7B5C.svg)](https://www.kernel.org)
