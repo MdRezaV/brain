@@ -1,8 +1,8 @@
 # brain
 
-[![license](https://img.shields.io/badge/license-MIT-FFB000.svg)](LICENSE)
+[![license](https://img.shields.io/badge/license-MIT-E5A580.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-2024%20edition-C98A00.svg)](https://www.rust-lang.org)
-[![platform](https://img.shields.io/badge/platform-Linux%20%2C%20Wayland%20or%20X11-8A7B5C.svg)](https://www.kernel.org)
+[![platform](https://img.shields.io/badge/platform-Linux%20%2C%20Wayland%20or%20X11-AD9590.svg)](https://www.kernel.org)
 
 A desktop monitor and switch for the local [RustingStrata](https://github.com/) LLM server
 that runs on this laptop's NVIDIA RTX 3050 (CUDA), while the desktop renders on the Intel
@@ -1146,10 +1146,16 @@ is drawn in the window, in `assets/brain.svg` and in the menu entry. The window 
 name `brain.desktop`, so the desktop bar looks it up in the entry and shows that same
 drawing in the task bar and in the switcher.
 
-The colours are the palette of an amber terminal: a warm black that is almost dark enough to
-be off, cream words, one amber for the things that matter, and three colours that only
-ever carry a meaning - green for all is well, a pale yellow for look at it, red for it
-does not work.
+The colours are the palette of Dark Mocha: a warm, sophisticated dark theme with earthy
+brown surfaces, peach accents and creamy typography. Six colours carry the app - the brown of
+the page (`#20191B`), the brown of the panels (`#35292C`), the peach of the things that matter
+(`#E5A580`), the gold of the second action (`#D9C18F`), the cream of the words (`#F5E6D8`) and
+the espresso of the shadows (`#100C0D`) - and four more only ever carry a meaning: green for
+all is well, a pale yellow for look at it, red for it does not work, and a soft blue for what
+is only being said.
+
+Nothing is rounded, and the things that stand off the page stand off it hard: a card and a
+button sit on a block of espresso four pixels down and to the right, with no blur at all.
 
 The font is not installed by the app. It comes from the
 [Geist Pixel](https://github.com/vercel/geist-font) release, and it wants its name table

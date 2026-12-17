@@ -47,6 +47,7 @@ pub fn panel_with(
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
+        .shadow(theme::hard_shadow())
         .child(
             div()
                 .flex()

@@ -773,6 +773,7 @@ impl Brain {
                         Button::new("start-server")
                             .primary()
                             .compact()
+                            .shadow(theme::hard_shadow())
                             .icon(Icon::new(IconName::Play))
                             .label("Start")
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -1059,17 +1060,17 @@ pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     let size = N * SCALE;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
 
-    // the page behind the mark, the same warm black the window sits on
+    // the page behind the mark, the same brown the window sits on
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.copy_from_slice(&[0x08, 0x07, 0x06, 0xff]);
+        pixel.copy_from_slice(&[0x20, 0x19, 0x1b, 0xff]);
     }
 
-    // the mark itself, in the amber of the accent
+    // the mark itself, in the peach of the accent
     for (x, y) in widgets::MARK {
         for dy in 0..SCALE {
             for dx in 0..SCALE {
                 let at = (((*y as u32 * SCALE + dy) * size + *x as u32 * SCALE + dx) * 4) as usize;
-                pixels[at..at + 4].copy_from_slice(&[0xff, 0xb0, 0x00, 0xff]);
+                pixels[at..at + 4].copy_from_slice(&[0xe5, 0xa5, 0x80, 0xff]);
             }
         }
     }

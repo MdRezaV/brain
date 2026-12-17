@@ -109,6 +109,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             Button::new("run-doctor")
                 .secondary()
                 .compact()
+                .shadow(theme::hard_shadow())
                 .icon(Icon::new(IconName::RefreshCw))
                 .label("Run again")
                 .on_click(cx.listener(|this, _, _window, cx| {

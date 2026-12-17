@@ -12,9 +12,11 @@ versions follow [semantic versioning](https://semver.org/).
 - the window is drawn in pixels: [Geist Pixel](https://github.com/vercel/geist-font) for
   every word, square corners on every panel, row, button and light, and marks that are
   drawn square by square
-- the palette is the one of an amber terminal: a warm black that is nearly off, cream
-  words, one amber for the things that matter, and three colours that only ever carry a
-  meaning
+- the palette is Dark Mocha: a warm, sophisticated dark theme with earthy brown surfaces,
+  peach accents and creamy typography - the peach for the things that matter, the gold for the
+  second action, and four colours that only ever carry a meaning
+- the things that stand off the page stand off it hard: the cards and the buttons sit on a
+  block of espresso four pixels down and to the right, with no blur at all
 - the switches sweep: the knob moves along the track instead of sitting in a box
 - the pages with a list keep their header still and scroll inside the panel
 - the window carries the name `brain.desktop`, so the desktop bar shows the mark of the

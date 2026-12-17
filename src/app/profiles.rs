@@ -179,6 +179,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
+        .shadow(theme::hard_shadow())
         .overflow_hidden()
         .child(
             div()
@@ -308,6 +309,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         Button::new("run-profile")
                             .primary()
                             .compact()
+                            .shadow(theme::hard_shadow())
                             .icon(Icon::new(IconName::Play))
                             .label("Run this profile")
                             .on_click(cx.listener(|this, _, _window, cx| {
@@ -319,6 +321,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         Button::new("make-default")
                             .secondary()
                             .compact()
+                            .shadow(theme::hard_shadow())
                             .label("Make the default")
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 let name = this.profile().name.clone();
