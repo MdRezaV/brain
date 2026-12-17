@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A question, not a bug
+    url: https://github.com/MdRezaV/brain/discussions
+    about: Ask about the server, the card or the way the window works.

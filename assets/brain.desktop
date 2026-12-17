@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Brain
+GenericName=LLM Server Monitor
+Comment=Watch and switch the local RustingStrata server on your own GPU
+Exec=brain
+TryExec=brain
+Icon=brain
+Terminal=false
+Categories=System;Monitor;
+Keywords=LLM;GPU;CUDA;server;monitor;rustingstrata;
+StartupNotify=true
+X-GNOME-UsesNotifications=false
+# the name the window carries: the desktop bar looks the window up by it
+# and takes the icon from the entry above
+StartupWMClass=brain

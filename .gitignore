@@ -1,0 +1,18 @@
+# the build
+/target/
+
+# the state of the machine, written by the server and by the app
+/.cache/
+/.local/
+
+# scratch scripts for measuring this card, kept out of the project
+/measure/
+
+# the log of the app, if one is left behind
+*.log
+
+# editors and tools
+*.swp
+*~
+.idea/
+.vscode/

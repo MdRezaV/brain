@@ -1,0 +1,51 @@
+name: Bug report
+
+description: Something in the window does not do what it should
+
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: The output of brain doctor
+      description: The command prints the checks of the machine. Paste them here, they say which card, which driver and which server are in play.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: The version of brain
+      placeholder: brain 0.2.0
+    validations:
+      required: false
+
+  - type: dropdown
+    id: page
+    attributes:
+      label: Which page
+      options:
+        - Profiles
+        - Models
+        - Requests
+        - Logs
+        - Doctor
+        - the window itself
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Anything else
+      description: The log of the server, or a picture of the window.
+    validations:
+      required: false

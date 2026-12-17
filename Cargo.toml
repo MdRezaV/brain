@@ -1,0 +1,48 @@
+[package]
+name = "brain"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A desktop monitor and switch for the local RustingStrata LLM server on the RTX 3050"
+readme = "README.md"
+license = "MIT"
+authors = ["MdRezaV <mdrezav@gmail.com>"]
+repository = "https://github.com/MdRezaV/brain"
+homepage = "https://github.com/MdRezaV/brain"
+keywords = ["llm", "gpu", "cuda", "gpui", "monitor", "wayland"]
+categories = ["gui", "command-line-utilities", "development-tools"]
+exclude = ["measure"]
+
+[dependencies]
+anyhow = "1"
+
+# the GUI: the GPUI framework and the GPUI Kit component library.
+# gpui-component pins gpui to exactly 0.3.0, so both move together.
+# gpui-kit is the umbrella: it picks the platform (wayland here), bundles the
+# icons and mounts the kit's Root, which the inputs and tooltips hang off.
+gpui = "=0.3.0"
+gpui-kit = "1.0.0"
+gpui-component = "1.0.0"
+gpui-kit-assets = "1.0.0"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+
+# the icon of the window is built from the same pixels as the mark in the
+# title bar; gpui asks for it as an image, so the image crate comes with it
+image = "0.25"
+
+# the server is talked to over http, from a background thread
+reqwest = { version = "0.13", features = ["json", "blocking"], default-features = false }
+# the way the background thread hands its numbers to the window
+async-channel = "2"
+
+# only for the SIGPIPE fix: Rust ignores SIGPIPE, so `brain profiles | head`
+# would end in a panic instead of a quiet stop
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

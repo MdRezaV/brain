@@ -1,0 +1,20 @@
+name: Feature request
+
+description: Something the window could do that it does not do now
+
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should the window do
+      description: What you want to see, and why it would help you.
+    validations:
+      required: true
+
+  - type: textarea
+    id: look
+    attributes:
+      label: How it should look
+      description: The window is drawn in pixels, with square corners and one accent colour. Say what the new thing should look like.
+    validations:
+      required: false
