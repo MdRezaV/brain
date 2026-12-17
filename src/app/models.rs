@@ -22,7 +22,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     // ---- the card --------------------------------------------------------
 
     // what the card holds, and what is left of it: the driver keeps a piece
-    // for the display, the server takes the rest, and the room that is left
+    // for itself, the server takes the rest, and the room that is left
     // is what the next context has to fit into
     let total = app.info.vram_total;
     let driver = app.info.vram_reserved;

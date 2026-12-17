@@ -173,7 +173,7 @@ pub struct Config {
     #[serde(default = "one_scale")]
     pub lora_scale: f64,
     /// the card the window is drawn on: nvidia, intel or auto
-    #[serde(default = "nvidia_renderer")]
+    #[serde(default = "intel_renderer")]
     pub renderer: String,
     pub profiles: Vec<Profile>,
 }
@@ -185,11 +185,12 @@ fn yes() -> bool {
 
 /// The serde default for the card the window is drawn on.
 ///
-/// The desktop is on the Intel iGPU and the NVIDIA card is kept for the
-/// model, but this window is the one thing that is meant to be drawn by the
-/// NVIDIA card, so that is what it asks for.
-fn nvidia_renderer() -> String {
-    "nvidia".to_string()
+/// The desktop is on the Intel iGPU and the NVIDIA card is kept for the model
+/// alone: nothing is drawn on it, so the VRAM that is left is the VRAM the
+/// model gets. The window is a part of the desktop, so it is on the Intel card
+/// as well.
+fn intel_renderer() -> String {
+    "intel".to_string()
 }
 
 /// The serde default for one draft per step.
@@ -284,7 +285,7 @@ impl Default for Config {
             lora,
             lora_off: Vec::new(),
             lora_scale: 1.0,
-            renderer: nvidia_renderer(),
+            renderer: intel_renderer(),
             profiles: vec![
                 Profile {
                     name: "Q2-16K".into(),

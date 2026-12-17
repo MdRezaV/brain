@@ -1,15 +1,18 @@
 //! Which card the window is drawn on.
 //!
 //! The desktop renders on the Intel iGPU and the NVIDIA RTX 3050 is left for
-//! the model server, so the session pins the Vulkan loader to the Intel ICD
-//! (`VK_ICD_FILENAMES` and `VK_DRIVER_FILES` in `/etc/environment` and
-//! `~/.config/environment.d/50-kwin-igpu.conf`).
+//! the model server alone, so the session pins the Vulkan loader to the Intel
+//! ICD (`VK_ICD_FILENAMES` and `VK_DRIVER_FILES` in `/etc/environment` and
+//! `~/.config/environment.d/50-kwin-igpu.conf`). The window is a part of the
+//! desktop, so it is drawn there as well: the NVIDIA card carries no graphics
+//! at all, and every MiB of it is the model's.
 //!
-//! This window is the one thing that is *meant* to run on the NVIDIA card, so
-//! it takes the loader back for itself before the window is opened:
+//! The card is still asked for by name, and it has to be asked for before the
+//! window is opened, because the loader reads the environment when it loads
+//! the driver:
 //!
 //! - `VK_DRIVER_FILES` is read first and `VK_ICD_FILENAMES` second, so both
-//!   have to point at the NVIDIA ICD. Setting only `VK_ICD_FILENAMES` (which
+//!   have to point at the same ICD. Setting only `VK_ICD_FILENAMES` (which
 //!   is what the old `rustingstrata-nvidia` wrapper did) leaves the loader on
 //!   the Intel card, because the session's `VK_DRIVER_FILES` still wins.
 //! - the loader reads the environment when it loads the driver, so this has

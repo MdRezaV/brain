@@ -91,15 +91,19 @@ the window asks for. Without the font the window still opens, in the face of the
 ## The two cards
 
 This laptop has two of them: an Intel Iris Xe iGPU and an NVIDIA RTX 3050. The desktop is
-drawn by the Intel one, the model is computed by the NVIDIA one, and this window is the
-one thing that is drawn by the NVIDIA one.
+drawn by the Intel one, and the model is computed by the NVIDIA one. The card is not shared:
+nothing is drawn on the NVIDIA one, so every MiB of it is the model's.
 
 | what | who | how |
 |---|---|---|
 | the desktop | Intel Iris Xe | KWin is told to use `/dev/dri/card1` |
 | every other app | Intel Iris Xe | the session pins the Vulkan loader and glvnd to Mesa |
-| **this window** | **NVIDIA RTX 3050** | it takes the Vulkan loader back for itself |
+| **this window** | **Intel Iris Xe** | it asks the loader for the Intel ICD |
 | the model | NVIDIA RTX 3050 | CUDA, over `/dev/nvidiactl` |
+
+The NVIDIA card has no DRM device at all: `nvidia-drm` is not loaded, so there is no
+`/dev/dri/card0` and no `/dev/dri/renderD129`. The card cannot drive a display and nothing can
+draw on it - the model reaches it over CUDA, which does not need `nvidia-drm`.
 
 The session-wide pin is in `/etc/environment` and `~/.config/environment.d/50-kwin-igpu.conf`:
 
@@ -124,7 +128,7 @@ starts:
 
 ```
 $ brain
-brain: the window is drawn by the NVIDIA card
+brain: the window is drawn by the Intel iGPU
 ```
 
 To check it for yourself, ask the loader:
@@ -378,7 +382,7 @@ chosen.
 ### It does not always fit
 
 The card is 4 GB, but not all of it is there for the model: the driver holds a piece of
-it for the display, and that memory is taken out of the pool before CUDA gets it. On this
+it for itself, and that memory is taken out of the pool before CUDA gets it. On this
 machine that is 306 MiB, so the card has **3.7 GiB** for the model - and the server says the
 same thing about itself:
 
@@ -389,18 +393,90 @@ GPU memory: 2574 MB for weights and state (KV 60 MB for 16384 tokens, prefill 22
 The bottom line of the window shows what is **free for the model**, and the doctor has a
 check ("reserved memory") for the piece the driver holds.
 
-That memory can be given back. The desktop runs on the Intel card and no display is
-attached to the NVIDIA one, so the framebuffer is not needed:
+That piece is not a framebuffer for a display. The card has no display attached to it, and the
+306 MiB are still there with the whole graphics stack taken away. The measurement was made with
+`nvidia` alone - `nvidia-drm` and `nvidia-modeset` unloaded, nothing running on the card - and
+CUDA says the same thing: it sees 3790 MiB of the 4096 MiB, which is exactly the card minus
+the 306 MiB:
 
 ```
-# /etc/default/grub
-GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=0 nvidia-drm.fbdev=0"
-
-sudo grub-mkconfig -o /boot/grub/grub.cfg
+$ nvidia-smi -q -d MEMORY | grep -A3 'FB Memory Usage'
+    FB Memory Usage
+        Total                                          : 4096 MiB
+        Reserved                                       : 306 MiB
+        Used                                           : 1 MiB
+        Free                                           : 3790 MiB
 ```
 
-and take `nvidia_modeset` out of the `MODULES` line in `/etc/mkinitcpio.conf`, then
-`sudo mkinitcpio -P` and a reboot. The card then has its 4 GB for the model.
+Nothing about the graphics moves it. It was measured with `nvidia-drm.modeset=0`, with
+`nvidia-drm.fbdev=0`, with both, with the GSP firmware off (`NVreg_EnableGpuFirmware=0`), with
+Resizable BAR on, with the driver's own buffers relocated from the card to the RAM
+(`NVreg_RegistryDwords` with `RMInstLoc` and its followers, field by field), and with the
+memory accounting forced to another mode. All of them leave it at 306 MiB.
+
+**Where the 306 MiB are.** NVIDIA ships the memory manager as source, so this is not a guess.
+In `mem_mgr_gm107.c` the driver splits the reservation into a *heap* it keeps for itself and
+a set of regions, and it takes the heap from a registry key that is in the public header:
+
+```
+// Overrides the size of the RM internal heap. The heap is
+// reserved for driver's use and is not available to applications. Its default
+// size is dynamically computed to support worst-case resource allocation
+// patterns, but targeted workloads can use these keys to reduce or increase it.
+//
+// Values are absolute sizes in megabytes. A value of 0 keeps the computed size.
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_GSP_MB   "RmRsvdHeapSizeGspMB"
+#define NV_REG_STR_RM_RSVD_HEAP_SIZE_KERNEL_MB "RmRsvdHeapSizeKernelMB"
+```
+
+Measured on this card, with the key and nothing else changed:
+
+| configuration | FB Reserved | CUDA sees |
+|---|---|---|
+| the default | 306 MiB | 3790 MiB |
+| `RmRsvdHeapSizeGspMB=32` | 291 MiB | 3805 MiB |
+| `NVreg_EnableGpuFirmware=0` and `RmRsvdHeapSizeKernelMB=8` | 263 MiB | 3834 MiB |
+
+The number is exactly linear - the reservation is 259 MiB plus the heap that was asked for -
+and the default heap is 47 MiB of the 306. **The other 259 MiB are not the heap.** They are
+the driver's context reserve and its regions: the max CUDA context (100 MiB for the GSP-RM,
+32 MiB of PMA page tables, 7 MiB of CeUtils), the USERD space (2 MiB), the runlist entries,
+the fault buffer, 1 MiB of circular buffer and a 512 KB access map. The 100 MiB GSP context
+term is behind `gpuIsClientRmAllocatedCtxBufferEnabled()`, and the keys that look like they
+should open it - `RMSetClientRMAllocatedCtxBuffer` and `RMSplitVasMgmtServerClientRm` - are
+read inside the closed part of the driver and change nothing here.
+
+So the whole of the 306 MiB is the driver's own overhead, 43 MiB of it can be pushed back with
+a key NVIDIA documents but does not support, and the rest cannot be moved by anything that is
+documented. The card has **3.7 GiB** for the model.
+
+The card is left on the default heap. The 43 MiB would not change what fits on it - the
+model and the adapter need 4380 MB between them and the card has 3790 MiB either way - and
+NVIDIA's own header says that a bug seen with these keys set has to be reproduced with the
+defaults. The keys also break the driver outright when the heap is asked for too small: at
+16 MiB and below the card does not come up at all.
+
+The graphics stack is gone anyway, because nothing should be drawn on that card:
+
+```
+# /etc/mkinitcpio.conf
+MODULES=(i915 nvidia nvidia_uvm)
+
+# /etc/modprobe.d/nvidia.conf
+blacklist nvidia_drm
+blacklist nvidia_modeset
+```
+
+with `nvidia-drm.modeset=1 nvidia-drm.fbdev=1` taken off the kernel command line in
+`/etc/default/grub`, then `sudo mkinitcpio -P` and `sudo grub-mkconfig -o
+/boot/grub/grub.cfg` and a reboot. The card has no DRM device then: no `/dev/dri/card0`,
+no `/dev/dri/renderD129`, nothing to draw on it and nothing to drive a display with. The
+model does not miss it - CUDA talks to the card over `/dev/nvidiactl`.
+
+`nvidia-modeset` comes back on its own: the driver's own soft dependency
+(`softdep nvidia post: nvidia-uvm nvidia-drm`) pulls it in when `nvidia` is loaded. It costs
+nothing - 0 MiB of VRAM and no client on the card - and it is not the display stack:
+`nvidia-drm` is what makes a DRM device, and that one stays out.
 
 The model takes about 2950 MB of what is left: the weights, the CUDA context
 and the expert cache. What is left has to hold the KV cache, the prefill scratch and the
@@ -661,7 +737,7 @@ with the measured one, and it is the number to trust.
 
 ![the logs](docs/logs.png)
 - **Doctor** - the checks: the desktop renders on the Intel iGPU, the dGPU has no desktop
-  client, the memory the driver holds for the display, the PCIe link to the card, the speed of
+  client, the memory the driver holds for itself, the PCIe link to the card, the speed of
   the last answer, CUDA and NVRTC, the model files, the adapters, the draft head, the server,
   opencode points at this server, the calibration file and the VRAM headroom.
 
@@ -699,7 +775,7 @@ mtp_drafts = 1
 lora = []
 lora_off = []
 lora_scale = 1.0
-renderer = "nvidia"
+renderer = "intel"
 
 [[profiles]]
 name = "Q4-64K"
@@ -718,10 +794,10 @@ note = "with the draft head"
 `effort` is passed to the server as `--reasoning-effort`, so it is the effort a request gets
 when it does not name one of its own. opencode sends its own per request, so it wins there.
 
-`renderer` says which card draws this window: `nvidia` (the default), `intel` or `auto`.
+`renderer` says which card draws this window: `intel` (the default), `nvidia` or `auto`.
 The desktop is on the Intel iGPU and the NVIDIA card is kept for the model, so the session
-pins the Vulkan loader to the Intel card. This window is the one thing that is meant to be
-drawn by the NVIDIA card, so it takes the loader back for itself - see
+pins the Vulkan loader to the Intel card, and this window goes with the rest of the desktop.
+It still asks the loader for its card by name before the window is opened - see
 [the two cards](#the-two-cards).
 
 `mtp` says whether the draft head is loaded for that profile. The head makes the answers

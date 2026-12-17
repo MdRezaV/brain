@@ -7,6 +7,8 @@ versions follow [semantic versioning](https://semver.org/).
 
 ### Changed
 
+- the window is drawn on the Intel iGPU, like the rest of the desktop: the NVIDIA card is
+  for the model alone and carries no graphics at all, so every MiB of it is the model's
 - the window is drawn in pixels: [Geist Pixel](https://github.com/vercel/geist-font) for
   every word, square corners on every panel, row, button and light, and marks that are
   drawn square by square
@@ -20,6 +22,11 @@ versions follow [semantic versioning](https://semver.org/).
 
 ### Fixed
 
+- the doctor called the memory the driver holds a framebuffer for a display, and told the
+  user to switch `nvidia-drm` off to get it back. It is neither: the 306 MiB are the
+  driver's own overhead, they are held with no display and no graphics stack as well, and
+  CUDA sees 3790 MiB of the 4096 MiB either way. The check says so now, and it says how
+  much of it can be pushed back (43 MiB, with a key NVIDIA does not support)
 - the font family of the window was falling back to the system face
 - the window title was empty outside the window itself
 

@@ -831,7 +831,7 @@ impl Brain {
             .unwrap_or(0);
         let tok = self.live_tok_s;
         // the card belongs to the model, so the number is what is left of
-        // it: the driver holds a piece of it for the display, and that is
+        // it: the driver holds a piece of it for itself, and that is
         // not ours to give away
         let vram = if known {
             format!("{} MiB free", widgets::count(self.info.vram_free()))

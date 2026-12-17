@@ -25,7 +25,7 @@ pub struct SysInfo {
     pub server: Option<ServerInfo>,
     pub vram_used: u64,
     pub vram_total: u64,
-    /// the memory the driver keeps for the display of its own
+    /// the memory the driver keeps for itself
     pub vram_reserved: u64,
     /// a display is attached to this card
     pub display_attached: bool,
@@ -205,7 +205,7 @@ impl SysInfo {
                 info.vram_clients.push((name.to_string(), mem.to_string()));
             }
         }
-        // what the driver keeps for the display is not ours to use
+        // what the driver keeps for itself is not ours to use
         let (reserved, attached) = card_display();
         info.vram_reserved = reserved;
         info.display_attached = attached;
@@ -335,9 +335,10 @@ fn card_display() -> (u64, bool) {
 impl SysInfo {
     /// The VRAM that is there for the model.
     ///
-    /// The driver holds a framebuffer for the display, and that is taken
-    /// out of the pool before CUDA gets it, so the card is not all ours
-    /// even when nothing is running on it.
+    /// The driver holds a piece of the card for itself - not for a display,
+    /// but for its own overhead - and that is taken out of the pool before
+    /// CUDA gets it, so the card is not all ours even when nothing is
+    /// running on it.
     pub fn vram_usable(&self) -> u64 {
         self.vram_total.saturating_sub(self.vram_reserved)
     }
@@ -561,27 +562,27 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         ));
     }
 
-    // 3 - the memory the driver holds for a display
+    // 3 - the memory the driver holds for itself
     //
-    // the desktop runs on the Intel card, so a framebuffer on the NVIDIA
-    // one is memory the model cannot have: it is taken out of the pool
-    // before CUDA gets it
+    // this is not a framebuffer for a display: the NVIDIA card is never
+    // asked to draw anything on this machine. It is the driver's own
+    // overhead, and it is taken out of the pool before CUDA gets it, so
+    // the model has the card minus this
     if info.vram_reserved > 0 {
         out.push(check(
             "reserved memory",
-            if info.display_attached {
-                CheckState::Pass
-            } else {
-                CheckState::Warn
-            },
+            CheckState::Pass,
             format!(
-                "{} MiB of the card are held by the driver for a display",
+                "{} MiB of the card are held by the driver for itself",
                 info.vram_reserved
             ),
             Some(if info.display_attached {
                 "a display is attached to this card, so the memory is in use".into()
             } else {
-                "no display is attached to this card - 'nvidia-drm.modeset=0 nvidia-drm.fbdev=0' on the kernel command line gives this memory back to the model (a reboot)".into()
+                "no display is attached to this card, and the memory is still held: it is \
+                 the driver's own overhead and not a framebuffer. 43 MiB of it can be pushed \
+                 back with a key NVIDIA does not support; the card has 3.7 GiB for the model."
+                    .into()
             }),
         ));
     }
@@ -1054,7 +1055,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     // 14 - how much of the card the server takes
     let server_mib: u64 = info.server_vram();
     if server_mib > 0 && info.vram_usable() > 0 {
-        // what the driver holds for the display is not ours to give away
+        // what the driver holds for itself is not ours to give away
         let free = info.vram_usable().saturating_sub(server_mib);
         let state = if free >= 512 {
             CheckState::Pass
@@ -1066,7 +1067,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         let mut note = format!("{free} MiB left - the server wants 512 MiB of it to stay free");
         if info.vram_reserved > 0 {
             note.push_str(&format!(
-                " ({} MiB of the card are held by the driver for the display)",
+                " ({} MiB of the card are held by the driver for itself)",
                 info.vram_reserved
             ));
         }

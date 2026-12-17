@@ -564,7 +564,7 @@ fn status(cli: &Cli) -> Result<()> {
         );
         if cli.info.vram_reserved > 0 {
             line.push_str(&format!(
-                " ({} MiB are held by the driver for the display)",
+                " ({} MiB are held by the driver for itself)",
                 cli.info.vram_reserved
             ));
         }
