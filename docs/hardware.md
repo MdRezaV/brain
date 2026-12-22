@@ -1,15 +1,17 @@
 # RTX 3050 laptop benchmarks
 
-These measurements document the machine used for the [bundled profiles](../README.md#the-profiles).
+See the [December 22 calibration](profile-bench.md) for the current profiles.
+This page preserves the earlier server benchmarks, driver comparisons and
+perplexity tests on the same laptop.
 Driver reservations, power profiles and model quantization affect how much context
 fits and how fast a request runs. The settings below describe the test machine.
 Brain leaves system drivers, power services and desktop configuration alone.
 
 ## Method
 
-The [measurement scripts](../measure/README.md) started a server for each combination
+The earlier measurement scripts started a server for each combination
 of KV format, context, prefill chunk size and MTP setting. A run used a prompt of
-about 7,600 tokens and a reply of 80 tokens. The profile table records the throughput
+about 7,600 tokens and a reply of 80 tokens. The original profile table recorded the throughput
 of that request. Actual prefill speed varies with prompt depth, chunk size and cache hits.
 
 Quality compares `rustingstrata perplexity` on the same 1.2 MB text at 16K context,

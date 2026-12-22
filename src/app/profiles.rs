@@ -9,6 +9,36 @@ use gpui_kit_assets::IconName;
 use crate::app::{Brain, ctx_text, widgets};
 use crate::theme;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Order {
+    Profile,
+    Prefill,
+    Decode,
+    Context,
+}
+
+impl Order {
+    // Sort indices only. The saved order also determines how context aliases resolve.
+    fn indices(self, profiles: &[crate::config::Profile]) -> Vec<usize> {
+        let mut rows: Vec<_> = (0..profiles.len()).collect();
+        match self {
+            Self::Profile => (),
+            Self::Prefill => rows.sort_by(|&a, &b| {
+                profiles[b]
+                    .prefill_tok_s
+                    .total_cmp(&profiles[a].prefill_tok_s)
+            }),
+            Self::Decode => rows.sort_by(|&a, &b| {
+                profiles[b]
+                    .decode_tok_s
+                    .total_cmp(&profiles[a].decode_tok_s)
+            }),
+            Self::Context => rows.sort_by_key(|&i| std::cmp::Reverse(profiles[i].ctx)),
+        }
+        rows
+    }
+}
+
 pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let strip = div()
         .flex()
@@ -35,13 +65,32 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             theme::decode(),
         ));
 
+    let indices = app.profile_order.indices(&app.config.profiles);
     if app.reveal_profile {
         // Leave nearby profiles visible, including the alternate MTP setting.
-        app.profile_scroll
-            .scroll_to_top_of_item(app.selected.saturating_sub(3));
+        app.profile_scroll.scroll_to_top_of_item(
+            indices
+                .iter()
+                .position(|&i| i == app.selected)
+                .unwrap_or(0)
+                .saturating_sub(3),
+        );
         app.reveal_profile = false;
     }
-    let rows = app.config.profiles.iter().enumerate().map(|(i, p)| {
+    let speed = |v: f64, color| {
+        div()
+            .w(px(52.))
+            .text_right()
+            .text_size(px(12.))
+            .text_color(color)
+            .child(if v > 0. {
+                format!("{v:.1}")
+            } else {
+                "—".into()
+            })
+    };
+    let rows = indices.into_iter().map(|i| {
+        let p = &app.config.profiles[i];
         let picked = i == app.selected;
         let running = app.running_profile() == Some(p.name.as_str());
         div()
@@ -83,16 +132,42 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     })
                     .child(p.name.clone()),
             )
-            .child(widgets::tag(if p.decode_tok_s > 0. {
-                widgets::rate(p.decode_tok_s)
-            } else {
-                "—".into()
-            }))
+            .child(
+                div()
+                    .w(px(52.))
+                    .text_right()
+                    .text_size(px(12.))
+                    .text_color(theme::text_muted())
+                    .child(ctx_text(p.ctx as u64)),
+            )
+            .child(speed(p.prefill_tok_s, theme::prefill()))
+            .child(speed(p.decode_tok_s, theme::decode()))
     });
+    let sort_button = |id: &'static str, label: &'static str, order: Order, cx: &Context<Brain>| {
+        div()
+            .id(id)
+            .when(order == Order::Profile, |d| d.flex_1())
+            .when(order != Order::Profile, |d| d.w(px(52.)).text_right())
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(if app.profile_order == order {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            })
+            .hover(|d| d.text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.profile_order = order;
+                this.reveal_profile = false;
+                this.profile_scroll.scroll_to_top_of_item(0);
+                cx.notify();
+            }))
+            .child(label)
+    };
     let list_panel = div()
         .flex()
         .flex_col()
-        .w(px(216.))
+        .w(px(324.))
         .flex_shrink_0()
         .bg(theme::surface())
         .border_1()
@@ -102,19 +177,16 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .px_3()
                 .h(px(40.))
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(theme::border())
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(theme::text())
-                        .child(format!("Profiles ({})", app.config.profiles.len())),
-                )
-                .child(widgets::tag("Decode")),
+                .child(sort_button("sort-profile", "Profile", Order::Profile, cx))
+                .child(sort_button("sort-context", "Context", Order::Context, cx))
+                .child(sort_button("sort-prefill", "Prefill", Order::Prefill, cx))
+                .child(sort_button("sort-decode", "Decode", Order::Decode, cx)),
         )
         .child(
             div()
@@ -280,4 +352,38 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .child(div().flex_1().min_w_0().child(detail)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+
+    #[test]
+    fn sorting_keeps_each_row_linked_to_its_saved_profile() {
+        let profiles = [
+            Profile {
+                ctx: 32768,
+                prefill_tok_s: 500.,
+                decode_tok_s: 44.,
+                ..Profile::default()
+            },
+            Profile {
+                ctx: 16384,
+                prefill_tok_s: 800.,
+                decode_tok_s: 39.,
+                ..Profile::default()
+            },
+            Profile {
+                ctx: 131072,
+                prefill_tok_s: 180.,
+                decode_tok_s: 32.,
+                ..Profile::default()
+            },
+        ];
+        assert_eq!(Order::Profile.indices(&profiles), [0, 1, 2]);
+        assert_eq!(Order::Prefill.indices(&profiles), [1, 0, 2]);
+        assert_eq!(Order::Decode.indices(&profiles), [0, 1, 2]);
+        assert_eq!(Order::Context.indices(&profiles), [2, 0, 1]);
+    }
 }

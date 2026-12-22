@@ -624,24 +624,26 @@ fn list_profiles(cli: &Cli) {
         .clamp(12, 34)
         + 1;
     println!(
-        "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>8}",
+        "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>9}{:>9}",
         "profile",
         "ctx",
         "kv",
         "chunk",
         "mtp",
         "prefill",
+        "decode",
         w = width
     );
     for p in &cli.config.profiles {
         println!(
-            "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>8}",
+            "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>9}{:>9}",
             p.label(),
             p.ctx,
             p.kv,
             p.chunk,
             if p.mtp { "on" } else { "off" },
-            format!("{:.0}", p.prefill_tok_s),
+            format!("{:.1}", p.prefill_tok_s),
+            format!("{:.1}", p.decode_tok_s),
             w = width
         );
     }

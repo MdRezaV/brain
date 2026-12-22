@@ -47,6 +47,10 @@ shows the profile, available context, live prefill and decode rates, free VRAM a
 
 ### Selecting a profile
 
+Click **Prefill** or **Decode** to rank profiles by tokens per second. Click
+**Context** for the largest buffers or **Profile** to restore the saved order.
+Sorting leaves the selected profile unchanged.
+
 Click a row in **Profiles** to save the default for the next launch. The highlighted
 row is the selection. A green square marks the running profile. If the server is
 offline, choose **Start**. To change a running profile, choose **Switch profile**.
@@ -181,8 +185,8 @@ kv = "q4"
 chunk = 512
 effort = "high"
 mtp = true
-prefill_tok_s = 392.6
-decode_tok_s = 37.5
+prefill_tok_s = 465.8
+decode_tok_s = 45.2
 quality_pct = 100.0
 works = true
 note = ""
@@ -254,44 +258,81 @@ the default. A profile's `output` setting takes priority.
 
 ## The profiles
 
-`Q4-64K` is the default. It uses a 4-bit KV cache and 65,536 tokens of context.
-A `-0` suffix disables the MTP draft head. In these tests the draft head used
-about 135 MiB and sped up generation by roughly 25%. A 2-bit cache allowed
-longer prompts, up to 160K on this laptop.
+`Q4-64K` is the default for new installs. Each K is 1,024 tokens.
+`-0` disables the draft head. A final `-D` favors decode for long replies.
+A final `-P` indicates a larger prefill chunk
+for processing long inputs. For example, `Q4-32K-P` processed the test prompt
+at 819 tokens/s and decoded at 42 tokens/s. `Q4-32K` processed it at 468
+tokens/s and decoded at 49 tokens/s. Pick the latter for longer replies.
 
-The table reports benchmarks for the bundled profiles. Quality compares perplexity
-at 16K against a Q8 reference. The [test setup and results](docs/hardware.md)
-include GPU settings, memory limits and timing details. See [measure/](measure/README.md)
-for the scripts.
+The [calibration notes](docs/profile-bench.md) and [measurements](docs/profile-bench.csv)
+cover a 2,048-token prompt and 64 generated tokens on an RTX 3050 Laptop GPU.
+Context is the allocated capacity. Generation speeds depend on draft acceptance
+and prompt depth. Quality compares [16K perplexity against Q8](docs/hardware.md).
+Existing configs retain their saved overrides.
 
 | profile | context | KV | chunk | draft head | prefill | decode | quality |
 |---|---|---|---|---|---|---|---|
-| `Q2-16K` | 16384 | q2 | 512 | on | 383 tok/s | 38.2 tok/s | 97.4% |
-| `Q2-16K-0` | 16384 | q2 | 512 | off | 386 tok/s | 30.3 tok/s | 97.4% |
-| `Q2-32K` | 32768 | q2 | 512 | on | 383 tok/s | 38.3 tok/s | 97.4% |
-| `Q2-32K-0` | 32768 | q2 | 512 | off | 386 tok/s | 30.2 tok/s | 97.4% |
-| `Q2-48K` | 49152 | q2 | 512 | on | 380 tok/s | 38.2 tok/s | 97.4% |
-| `Q2-48K-0` | 49152 | q2 | 512 | off | 386 tok/s | 30.0 tok/s | 97.4% |
-| `Q2-64K` | 65536 | q2 | 512 | on | 380 tok/s | 37.6 tok/s | 97.4% |
-| `Q2-64K-0` | 65536 | q2 | 512 | off | 385 tok/s | 30.0 tok/s | 97.4% |
-| `Q2-96K` | 98304 | q2 | 512 | on | 380 tok/s | 37.4 tok/s | 97.4% |
-| `Q2-96K-0` | 98304 | q2 | 512 | off | 386 tok/s | 29.5 tok/s | 97.4% |
-| `Q2-128K` | 131072 | q2 | 256 | on | 246 tok/s | 37.2 tok/s | 97.4% |
-| `Q2-128K-0` | 131072 | q2 | 512 | off | 382 tok/s | 29.2 tok/s | 97.4% |
-| `Q2-160K-0` | 163840 | q2 | 512 | off | 384 tok/s | 29.1 tok/s | 97.4% |
-| `Q4-16K` | 16384 | q4 | 512 | on | 397 tok/s | 39.1 tok/s | 100.0% |
-| `Q4-16K-0` | 16384 | q4 | 512 | off | 400 tok/s | 30.9 tok/s | 100.0% |
-| `Q4-32K` | 32768 | q4 | 512 | on | 395 tok/s | 38.6 tok/s | 100.0% |
-| `Q4-32K-0` | 32768 | q4 | 512 | off | 401 tok/s | 30.5 tok/s | 100.0% |
-| `Q4-48K` | 49152 | q4 | 512 | on | 395 tok/s | 37.9 tok/s | 100.0% |
-| `Q4-48K-0` | 49152 | q4 | 512 | off | 398 tok/s | 30.2 tok/s | 100.0% |
-| `Q4-64K` | 65536 | q4 | 512 | on | 393 tok/s | 37.5 tok/s | 100.0% |
-| `Q4-64K-0` | 65536 | q4 | 512 | off | 398 tok/s | 30.2 tok/s | 100.0% |
-| `Q4-96K` | 98304 | q4 | 256 | on | 259 tok/s | 37.5 tok/s | 100.0% |
-| `Q4-96K-0` | 98304 | q4 | 512 | off | 397 tok/s | 29.1 tok/s | 100.0% |
-| `Q4-128K-0` | 131072 | q4 | 128 | off | 259 tok/s | 29.1 tok/s | 100.0% |
-
-The rates above for `Q4-128K-0` were measured with a 256-token chunk. The profile now uses 128 tokens per chunk to fit the 4 GB RTX 3050 with 328 MiB reserved. Existing profiles keep their saved chunk size.
+| `Q2-16K` | 16384 | q2 | 512 | on | 462.1 tok/s | 50.8 tok/s | 97.4% |
+| `Q2-16K-D` | 16384 | q2 | 128 | on | 187.3 tok/s | 53.8 tok/s | 97.4% |
+| `Q2-16K-P` | 16384 | q2 | 2048 | on | 809.1 tok/s | 44.9 tok/s | 97.4% |
+| `Q2-16K-0` | 16384 | q2 | 512 | off | 450.4 tok/s | 39.4 tok/s | 97.4% |
+| `Q2-16K-0-P` | 16384 | q2 | 2048 | off | 824.6 tok/s | 35.3 tok/s | 97.4% |
+| `Q2-32K` | 32768 | q2 | 512 | on | 457.4 tok/s | 50.4 tok/s | 97.4% |
+| `Q2-32K-P` | 32768 | q2 | 2048 | on | 809.2 tok/s | 44.0 tok/s | 97.4% |
+| `Q2-32K-0` | 32768 | q2 | 512 | off | 464.0 tok/s | 38.5 tok/s | 97.4% |
+| `Q2-32K-0-P` | 32768 | q2 | 2048 | off | 803.7 tok/s | 34.2 tok/s | 97.4% |
+| `Q2-48K` | 49152 | q2 | 512 | on | 460.3 tok/s | 48.3 tok/s | 97.4% |
+| `Q2-48K-P` | 49152 | q2 | 1536 | on | 646.6 tok/s | 44.0 tok/s | 97.4% |
+| `Q2-48K-0` | 49152 | q2 | 512 | off | 464.4 tok/s | 37.6 tok/s | 97.4% |
+| `Q2-48K-0-P` | 49152 | q2 | 2048 | off | 823.3 tok/s | 33.1 tok/s | 97.4% |
+| `Q2-64K` | 65536 | q2 | 512 | on | 461.3 tok/s | 47.8 tok/s | 97.4% |
+| `Q2-64K-P` | 65536 | q2 | 1536 | on | 649.5 tok/s | 42.7 tok/s | 97.4% |
+| `Q2-64K-0` | 65536 | q2 | 512 | off | 464.9 tok/s | 37.0 tok/s | 97.4% |
+| `Q2-64K-0-P` | 65536 | q2 | 2048 | off | 823.1 tok/s | 32.3 tok/s | 97.4% |
+| `Q2-96K` | 98304 | q2 | 512 | on | 450.7 tok/s | 43.3 tok/s | 97.4% |
+| `Q2-96K-P` | 98304 | q2 | 1024 | on | 634.0 tok/s | 41.9 tok/s | 97.4% |
+| `Q2-96K-0` | 98304 | q2 | 512 | off | 452.3 tok/s | 34.5 tok/s | 97.4% |
+| `Q2-96K-0-P` | 98304 | q2 | 1536 | off | 658.3 tok/s | 31.7 tok/s | 97.4% |
+| `Q2-112K` | 114688 | q2 | 512 | on | 463.0 tok/s | 44.1 tok/s | 97.4% |
+| `Q2-128K` | 131072 | q2 | 256 | on | 294.7 tok/s | 41.6 tok/s | 97.4% |
+| `Q2-128K-P` | 131072 | q2 | 384 | on | 355.1 tok/s | 42.5 tok/s | 97.4% |
+| `Q2-128K-0` | 131072 | q2 | 512 | off | 465.7 tok/s | 34.1 tok/s | 97.4% |
+| `Q2-128K-0-P` | 131072 | q2 | 1024 | off | 638.4 tok/s | 30.9 tok/s | 97.4% |
+| `Q2-136K` | 139264 | q2 | 192 | on | 232.2 tok/s | 40.3 tok/s | 97.4% |
+| `Q2-144K` | 147456 | q2 | 64 | on | 105.7 tok/s | 41.3 tok/s | 97.4% |
+| `Q2-160K-0` | 163840 | q2 | 384 | off | 358.7 tok/s | 31.7 tok/s | 97.4% |
+| `Q2-176K-0` | 180224 | q2 | 128 | off | 176.4 tok/s | 31.6 tok/s | 97.4% |
+| `Q2-180K-0` | 184320 | q2 | 64 | off | 108.3 tok/s | 31.7 tok/s | 97.4% |
+| `Q4-16K` | 16384 | q4 | 512 | on | 469.9 tok/s | 50.1 tok/s | 100.0% |
+| `Q4-16K-D` | 16384 | q4 | 128 | on | 189.5 tok/s | 53.4 tok/s | 100.0% |
+| `Q4-16K-P` | 16384 | q4 | 2048 | on | 814.3 tok/s | 44.9 tok/s | 100.0% |
+| `Q4-16K-0` | 16384 | q4 | 512 | off | 476.8 tok/s | 39.5 tok/s | 100.0% |
+| `Q4-16K-0-P` | 16384 | q4 | 2048 | off | 838.7 tok/s | 35.7 tok/s | 100.0% |
+| `Q4-32K` | 32768 | q4 | 512 | on | 467.7 tok/s | 49.3 tok/s | 100.0% |
+| `Q4-32K-P` | 32768 | q4 | 2048 | on | 819.3 tok/s | 42.2 tok/s | 100.0% |
+| `Q4-32K-0` | 32768 | q4 | 512 | off | 472.9 tok/s | 38.3 tok/s | 100.0% |
+| `Q4-32K-0-P` | 32768 | q4 | 2048 | off | 831.9 tok/s | 33.6 tok/s | 100.0% |
+| `Q4-48K` | 49152 | q4 | 512 | on | 471.0 tok/s | 46.4 tok/s | 100.0% |
+| `Q4-48K-P` | 49152 | q4 | 1536 | on | 664.5 tok/s | 43.1 tok/s | 100.0% |
+| `Q4-48K-0` | 49152 | q4 | 512 | off | 472.9 tok/s | 37.3 tok/s | 100.0% |
+| `Q4-48K-0-P` | 49152 | q4 | 2048 | off | 832.6 tok/s | 32.5 tok/s | 100.0% |
+| `Q4-64K` | 65536 | q4 | 512 | on | 465.8 tok/s | 45.2 tok/s | 100.0% |
+| `Q4-64K-D` | 65536 | q4 | 128 | on | 184.2 tok/s | 46.9 tok/s | 100.0% |
+| `Q4-64K-P` | 65536 | q4 | 1024 | on | 645.0 tok/s | 43.9 tok/s | 100.0% |
+| `Q4-64K-0` | 65536 | q4 | 512 | off | 471.6 tok/s | 36.5 tok/s | 100.0% |
+| `Q4-64K-0-P` | 65536 | q4 | 1536 | off | 671.7 tok/s | 32.9 tok/s | 100.0% |
+| `Q4-80K` | 81920 | q4 | 512 | on | 468.9 tok/s | 43.2 tok/s | 100.0% |
+| `Q4-96K` | 98304 | q4 | 256 | on | 302.8 tok/s | 42.7 tok/s | 100.0% |
+| `Q4-96K-0` | 98304 | q4 | 512 | off | 468.4 tok/s | 33.9 tok/s | 100.0% |
+| `Q4-96K-0-P` | 98304 | q4 | 768 | off | 544.5 tok/s | 32.3 tok/s | 100.0% |
+| `Q4-100K` | 102400 | q4 | 128 | on | 179.5 tok/s | 42.3 tok/s | 100.0% |
+| `Q4-104K` | 106496 | q4 | 64 | on | 106.5 tok/s | 42.0 tok/s | 100.0% |
+| `Q4-112K-0` | 114688 | q4 | 512 | off | 472.1 tok/s | 31.7 tok/s | 100.0% |
+| `Q4-120K-0` | 122880 | q4 | 256 | off | 303.7 tok/s | 32.0 tok/s | 100.0% |
+| `Q4-128K-0` | 131072 | q4 | 128 | off | 177.4 tok/s | 30.5 tok/s | 100.0% |
+| `Q4-128K-0-P` | 131072 | q4 | 160 | off | 206.6 tok/s | 30.0 tok/s | 100.0% |
+| `Q4-132K-0` | 135168 | q4 | 64 | off | 109.0 tok/s | 31.6 tok/s | 100.0% |
 
 ## Build
 
