@@ -49,7 +49,11 @@ shows the profile, available context, live prefill and decode rates, free VRAM a
 
 Click **Prefill** or **Decode** to rank profiles by tokens per second. Click
 **Context** for the largest buffers or **Profile** to restore the saved order.
-Sorting leaves the selected profile unchanged.
+Sorting leaves the selected profile unchanged. Each column has its own heat
+map, from coral for lower values through yellow to mint for higher values.
+Missing measurements appear in gray. The desktop hides trailing `-P` and
+`-D` suffixes, so rows with the same name can have different speeds. Use
+the full names in the CLI and config file.
 
 Click a row in **Profiles** to save the default for the next launch. The highlighted
 row is the selection. A green square marks the running profile. If the server is

@@ -360,7 +360,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let mtp_file = crate::models::mtp_for(&app.models, &family);
     let mmproj_file = crate::models::mmproj_for(&app.models, &family);
     let mtp_note = match mtp_file {
-        Some(_) if !app.profile().mtp => format!("Disabled for {}", app.profile().name),
+        Some(_) if !app.profile().mtp => {
+            format!("Disabled for {}", super::display_name(&app.profile().name))
+        }
         Some(m) => match app.config.mtp_drafts {
             1 => format!("1 draft · {}", m.name),
             n => format!("{n} drafts · {}", m.name),

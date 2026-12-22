@@ -25,6 +25,7 @@ use crate::models::{Adapter, Model};
 use crate::stats::Stats;
 use crate::sys::{Check, SysInfo};
 use crate::theme;
+use profiles::display_name;
 
 /// The pages of the window, in the order they sit in the rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +291,10 @@ impl Brain {
         }
         if let Some(srv) = &self.info.server {
             if srv.matches(&self.config, &profile, self.vision_enabled()) {
-                self.say(format!("{} is already running", profile.name), true);
+                self.say(
+                    format!("{} is already running", display_name(&profile.name)),
+                    true,
+                );
             } else {
                 self.stop_server(Some(profile));
             }
@@ -316,9 +320,15 @@ impl Brain {
                     vision,
                     &self.config.profile_model_id(&profile),
                 ) {
-                    Ok(()) => self.say(format!("Loading {} · PID {pid}", profile.name), true),
+                    Ok(()) => self.say(
+                        format!("Loading {} · PID {pid}", display_name(&profile.name)),
+                        true,
+                    ),
                     Err(e) => self.say(
-                        format!("Started {} · OpenCode sync failed. {e}", profile.name),
+                        format!(
+                            "Started {} · OpenCode sync failed. {e}",
+                            display_name(&profile.name)
+                        ),
                         false,
                     ),
                 }
@@ -344,7 +354,7 @@ impl Brain {
         self.switching = next;
         self.say(
             match &self.switching {
-                Some(p) => format!("Switching to {}", p.name),
+                Some(p) => format!("Switching to {}", display_name(&p.name)),
                 None => "Stopping server".into(),
             },
             true,
@@ -360,7 +370,10 @@ impl Brain {
             return;
         }
         let Some(index) = self.config.profiles.iter().position(|p| p.name == name) else {
-            self.say(format!("Profile {name} was removed"), false);
+            self.say(
+                format!("Profile {} was removed", display_name(&name)),
+                false,
+            );
             return;
         };
         if let Err(e) = self.config.set_serve_profile(&name) {
@@ -368,7 +381,7 @@ impl Brain {
             return;
         }
         self.selected = index;
-        self.say(format!("{name} saved as default"), true);
+        self.say(format!("{} saved as default", display_name(&name)), true);
     }
 
     fn toggle_vision(&mut self) {
@@ -653,9 +666,9 @@ impl Brain {
             .filter(|&n| n > 0)
             .or_else(|| self.info.server.as_ref()?.ctx.map(u64::from));
         let profile = if self.server_up() {
-            self.running_profile().unwrap_or("Custom").to_owned()
+            display_name(self.running_profile().unwrap_or("Custom")).to_owned()
         } else {
-            self.profile().name.clone()
+            display_name(&self.profile().name).to_owned()
         };
         let generation = crate::sys::num(&self.info.pcie_gen_now);
         let slow = self.info.gpu_util >= 50 && generation < self.info.pcie_gen_capable;

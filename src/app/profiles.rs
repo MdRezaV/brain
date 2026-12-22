@@ -1,13 +1,68 @@
 //! Live throughput and launch profiles.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, IntoElement, Styled, div, px};
+use gpui::{AnyElement, Context, Hsla, IntoElement, Styled, div, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{Disableable, Icon};
 use gpui_kit_assets::IconName;
 
 use crate::app::{Brain, ctx_text, widgets};
 use crate::theme;
+
+/// Keep the full identifier for selection, persistence and server matching.
+pub(super) fn display_name(name: &str) -> &str {
+    name.strip_suffix("-P")
+        .or_else(|| name.strip_suffix("-D"))
+        .unwrap_or(name)
+}
+
+struct Scale {
+    low: f64,
+    high: f64,
+}
+
+impl Scale {
+    fn new(values: impl Iterator<Item = f64>) -> Self {
+        values.filter(|v| v.is_finite() && *v > 0.).fold(
+            Self {
+                low: f64::INFINITY,
+                high: 0.,
+            },
+            |range, v| Self {
+                low: range.low.min(v),
+                high: range.high.max(v),
+            },
+        )
+    }
+
+    fn color(&self, value: f64) -> Hsla {
+        if !value.is_finite() || value <= 0. || self.low >= self.high {
+            return theme::text_muted();
+        }
+        let stops = [
+            0xff9892, 0xffb184, 0xffcb83, 0xf1df91, 0xc9e790, 0x94e5a9, 0x64edbf,
+        ];
+        let t = ((value - self.low) / (self.high - self.low)).clamp(0., 1.);
+        rgb(stops[(t * (stops.len() - 1) as f64).round() as usize]).into()
+    }
+
+    fn cell(&self, value: f64, label: String) -> impl IntoElement {
+        let color = self.color(value);
+        div()
+            .w(px(52.))
+            .text_right()
+            .text_size(px(12.))
+            .px_1()
+            .py_1()
+            .bg(color.alpha(0.13))
+            .text_color(color)
+            .child(if value.is_finite() && value > 0. {
+                label
+            } else {
+                "—".into()
+            })
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Order {
@@ -77,18 +132,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         );
         app.reveal_profile = false;
     }
-    let speed = |v: f64, color| {
-        div()
-            .w(px(52.))
-            .text_right()
-            .text_size(px(12.))
-            .text_color(color)
-            .child(if v > 0. {
-                format!("{v:.1}")
-            } else {
-                "—".into()
-            })
-    };
+    let profiles = &app.config.profiles;
+    let context = Scale::new(profiles.iter().map(|p| p.ctx as f64));
+    let prefill = Scale::new(profiles.iter().map(|p| p.prefill_tok_s));
+    let decode = Scale::new(profiles.iter().map(|p| p.decode_tok_s));
     let rows = indices.into_iter().map(|i| {
         let p = &app.config.profiles[i];
         let picked = i == app.selected;
@@ -130,18 +177,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     } else {
                         theme::text()
                     })
-                    .child(p.name.clone()),
+                    .child(display_name(&p.name).to_owned()),
             )
-            .child(
-                div()
-                    .w(px(52.))
-                    .text_right()
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .child(ctx_text(p.ctx as u64)),
-            )
-            .child(speed(p.prefill_tok_s, theme::prefill()))
-            .child(speed(p.decode_tok_s, theme::decode()))
+            .child(context.cell(p.ctx as f64, ctx_text(p.ctx as u64)))
+            .child(prefill.cell(p.prefill_tok_s, format!("{:.1}", p.prefill_tok_s)))
+            .child(decode.cell(p.decode_tok_s, format!("{:.1}", p.decode_tok_s)))
     });
     let sort_button = |id: &'static str, label: &'static str, order: Order, cx: &Context<Brain>| {
         div()
@@ -232,17 +272,17 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(widgets::figure(
             "Context",
             ctx_text(p.ctx as u64),
-            theme::text(),
+            context.color(p.ctx as f64),
         ))
         .child(widgets::figure(
             "Prefill test",
             measured(p.prefill_tok_s),
-            theme::prefill(),
+            prefill.color(p.prefill_tok_s),
         ))
         .child(widgets::figure(
             "Decode test",
             measured(p.decode_tok_s),
-            theme::decode(),
+            decode.color(p.decode_tok_s),
         ))
         .child(widgets::figure(
             "Quality",
@@ -263,7 +303,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         _ => p.kv.to_uppercase(),
     };
     let detail = widgets::panel_with(
-        p.name.clone(),
+        display_name(&p.name).to_owned(),
         Some(
             if running {
                 "Running · Default"
@@ -358,6 +398,26 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 mod tests {
     use super::*;
     use crate::config::Profile;
+
+    #[test]
+    fn only_hide_trailing_speed_variants() {
+        assert_eq!(display_name("Q4-128K-0-P"), "Q4-128K-0");
+        assert_eq!(display_name("Q2-16K-D"), "Q2-16K");
+        assert_eq!(display_name("Q4-16K-Dev"), "Q4-16K-Dev");
+    }
+
+    #[test]
+    fn heat_uses_each_columns_measured_range() {
+        let scale = Scale::new([0., 30., 40., 50.].into_iter());
+        let other = Scale::new([100., 500., 900.].into_iter());
+        assert_eq!(scale.color(40.), other.color(500.));
+        assert_ne!(scale.color(30.), scale.color(50.));
+        assert_eq!(scale.color(0.), theme::text_muted());
+        assert_eq!(
+            Scale::new([30.].into_iter()).color(30.),
+            theme::text_muted()
+        );
+    }
 
     #[test]
     fn sorting_keeps_each_row_linked_to_its_saved_profile() {
