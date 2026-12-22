@@ -1,4 +1,4 @@
-//! The requests: the answers the server gave, and how fast it gave them.
+//! Session totals and measured rates for completed requests.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, IntoElement, Styled, div, px};
@@ -9,58 +9,42 @@ use crate::app::widgets::Col;
 use crate::theme;
 
 pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
-    let stats = app.stats.clone();
-
-    let (requests, tok_in, tok_out, avg_decode, avg_prefill) = match &stats {
-        Some(s) if !s.recent.is_empty() => (
-            s.requests,
-            s.prompt_tokens,
-            s.completion_tokens,
-            // the speed of the server, not the average of the answers: a
-            // short answer carries the fixed cost of a request in it, so
-            // the plain average of the rates says half of what the server
-            // is really doing
-            s.decode_rate(),
-            s.prefill_rate(),
-        ),
-        _ => (0, 0, 0, 0.0, 0.0),
-    };
-
+    let stats = app.stats.as_ref();
+    let count = |n| stats.map_or_else(|| "—".into(), |_| widgets::count(n));
+    let rate = |value: f64| widgets::optional_rate((value > 0.).then_some(value));
+    let empty = crate::stats::Stats::default();
+    let totals = stats.unwrap_or(&empty);
     let summary = div()
         .flex()
         .items_center()
+        .justify_between()
         .flex_wrap()
-        .gap_6()
+        .gap_3()
         .child(widgets::figure(
             "Requests",
-            widgets::count(requests),
+            count(totals.requests),
             theme::text(),
         ))
         .child(widgets::figure(
-            "Tokens in",
-            widgets::count(tok_in),
+            "Input tokens",
+            count(totals.prompt_tokens),
             theme::text(),
         ))
         .child(widgets::figure(
-            "Tokens out",
-            widgets::count(tok_out),
+            "Output tokens",
+            count(totals.completion_tokens),
             theme::text(),
         ))
         .child(widgets::figure(
-            "Decode",
-            widgets::rate(avg_decode),
-            theme::accent(),
+            "Recent prefill",
+            rate(totals.prefill_rate()),
+            theme::prefill(),
         ))
         .child(widgets::figure(
-            "Prefill",
-            widgets::rate(avg_prefill),
-            theme::text_dim(),
+            "Recent decode",
+            rate(totals.decode_rate()),
+            theme::decode(),
         ));
-
-    let caption = div()
-        .text_size(px(12.))
-        .text_color(theme::text_muted())
-        .child("the speed of the server over all the requests, not the speed of one answer");
 
     // ---- the table --------------------------------------------------------
 
@@ -71,17 +55,16 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
         .px_3()
         .py(px(8.))
         .flex_shrink_0()
-        .border_b_1()
-        .border_color(theme::border())
-        .child(widgets::th(Col::Fixed(72.), "Time"))
-        .child(widgets::th(Col::Right(76.), "Prompt"))
-        .child(widgets::th(Col::Right(76.), "Cached"))
-        .child(widgets::th(Col::Right(76.), "Answer"))
+        .bg(theme::surface_raised())
+        .child(widgets::th(Col::Fixed(68.), "Time"))
+        .child(widgets::th(Col::Right(64.), "Prompt"))
+        .child(widgets::th(Col::Right(64.), "Cached"))
+        .child(widgets::th(Col::Right(64.), "Output"))
         .child(widgets::th(Col::RestRight, "Prefill"))
         .child(widgets::th(Col::RestRight, "Decode"))
-        .child(widgets::th(Col::Right(96.), "Finished"));
+        .child(widgets::th(Col::Right(72.), "Finish"));
 
-    let rows: Vec<AnyElement> = match &stats {
+    let rows: Vec<AnyElement> = match stats {
         Some(s) if !s.recent.is_empty() => s
             .recent
             .iter()
@@ -102,44 +85,37 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
                     .border_color(theme::border_soft())
                     .hover(|style| style.bg(theme::surface_raised()))
                     .child(widgets::td(
-                        Col::Fixed(72.),
+                        Col::Fixed(68.),
                         crate::stats::clock(r.at),
                         theme::text_muted(),
                     ))
                     .child(widgets::td(
-                        Col::Right(76.),
+                        Col::Right(64.),
                         widgets::count(r.prompt_tokens),
                         theme::text_dim(),
                     ))
                     .child(widgets::td(
-                        Col::Right(76.),
+                        Col::Right(64.),
                         widgets::count(r.cached_tokens),
                         theme::text_muted(),
                     ))
                     .child(widgets::td(
-                        Col::Right(76.),
+                        Col::Right(64.),
                         widgets::count(r.completion_tokens),
                         theme::text_dim(),
                     ))
                     .child(widgets::td(
                         Col::RestRight,
-                        widgets::rate(r.prefill_tok_s()),
-                        theme::text_muted(),
+                        rate(r.prefill_tok_s()),
+                        theme::prefill(),
                     ))
                     .child(widgets::td(
                         Col::RestRight,
-                        widgets::rate(r.decode_tok_s()),
-                        // a very short answer carries the setup of the
-                        // request in it, so its rate says more about the
-                        // request than about the server
-                        if r.completion_tokens < 32 {
-                            theme::text_muted()
-                        } else {
-                            theme::text_dim()
-                        },
+                        rate(r.decode_tok_s()),
+                        theme::decode(),
                     ))
                     .child(widgets::td(
-                        Col::Right(96.),
+                        Col::Right(72.),
                         finish,
                         match r.finish.as_str() {
                             "stop" | "eos" | "end" => theme::ok(),
@@ -153,13 +129,17 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
             .collect(),
         _ => vec![widgets::empty(
             gpui_kit_assets::IconName::Activity,
-            "the server has not answered anything yet",
+            if stats.is_none() {
+                "Waiting for server stats"
+            } else {
+                "No completed requests"
+            },
         )],
     };
 
     let table = widgets::panel(
-        "The answers",
-        Some("newest first".to_string()),
+        "Recent requests",
+        Some("Newest first".into()),
         div()
             .flex()
             .flex_col()
@@ -167,8 +147,6 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
             .min_h_0()
             .rounded(px(theme::RADIUS_TAG))
             .overflow_hidden()
-            .border_1()
-            .border_color(theme::border_soft())
             .child(head)
             .child(
                 div()
@@ -189,14 +167,7 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
         // the page fills the window: the numbers stay where they are, and the
         // table scrolls inside its own panel
         .h_full()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(summary)
-                .child(caption),
-        )
+        .child(summary)
         .child(div().flex_1().min_h_0().child(table))
         .into_any_element()
 }

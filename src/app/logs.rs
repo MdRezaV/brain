@@ -1,4 +1,4 @@
-//! The logs: what the server wrote down.
+//! Search and follow the server log.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, Styled, div, px};
@@ -36,6 +36,10 @@ fn tone_of(line: &str) -> Hsla {
         theme::danger()
     } else if lower.contains("warn") {
         theme::warn()
+    } else if lower.contains("prefill: ") {
+        theme::prefill()
+    } else if lower.contains("decode: ") {
+        theme::decode()
     } else if lower.contains("debug") || lower.contains("trace") {
         theme::text_muted()
     } else {
@@ -47,7 +51,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let filter_text = app.filter_input.read(cx).value().to_string();
     let needle = filter_text.to_lowercase();
 
-    let lines: Vec<String> = app
+    let lines: Vec<&String> = app
         .log_lines
         .iter()
         .filter(|line| {
@@ -56,7 +60,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             let level_ok = match app.log_level {
                 Level::All => true,
                 Level::Warnings => {
-                    lower.contains("warn") || lower.contains("error") || lower.contains("fatal")
+                    lower.contains("warn")
+                        || lower.contains("error")
+                        || lower.contains("fatal")
+                        || lower.contains("panic")
                 }
                 Level::Errors => {
                     lower.contains("error") || lower.contains("fatal") || lower.contains("panic")
@@ -64,7 +71,6 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             };
             text_ok && level_ok
         })
-        .cloned()
         .collect();
 
     // ---- the bar over the log --------------------------------------------
@@ -93,7 +99,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .items_center()
                     .cursor_pointer()
                     .bg(if picked {
-                        theme::surface_raised()
+                        theme::surface_active()
                     } else {
                         gpui::transparent_black()
                     })
@@ -107,7 +113,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if picked {
-                                theme::text()
+                                theme::accent()
                             } else {
                                 theme::text_dim()
                             })
@@ -125,7 +131,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .flex_shrink_0()
         .border_b_1()
         .border_color(theme::border_soft())
-        .child(div().w(px(240.)).child(search))
+        .child(div().flex_1().min_w_0().max_w(px(280.)).child(search))
         .child(level_buttons)
         .child(
             div()
@@ -137,7 +143,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     div()
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child("follow"),
+                        .child("Follow"),
                 )
                 .child(widgets::pixel_switch(
                     "follow",
@@ -158,7 +164,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     Button::new("clear-log")
                         .ghost()
                         .compact()
-                        .label("Clear")
+                        .label("Clear view")
+                        .tooltip("Hide current lines without changing the log file")
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.log_lines.clear();
                             cx.notify();
@@ -168,25 +175,27 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     // ---- the lines --------------------------------------------------------
 
-    let body: AnyElement = if lines.is_empty() {
-        widgets::empty(
+    if app.log_follow && !lines.is_empty() {
+        app.log_scroll.scroll_to_bottom();
+    }
+    let body = if lines.is_empty() {
+        vec![widgets::empty(
             IconName::ScrollText,
             if app.log_lines.is_empty() {
-                "the server has not written anything yet"
+                "No log entries"
             } else {
-                "nothing matches the filter"
+                "No matching lines"
             },
-        )
+        )]
     } else {
-        div()
-            .flex()
-            .flex_col()
-            .p_1()
-            .children(lines.iter().map(|line| {
+        lines
+            .into_iter()
+            .map(|line| {
                 let tone = tone_of(line);
                 div()
                     .flex()
                     .items_start()
+                    .flex_shrink_0()
                     .gap_2()
                     .px_2()
                     .py(px(2.))
@@ -203,8 +212,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .child(line.clone()),
                     )
                     .into_any_element()
-            }))
-            .into_any_element()
+            })
+            .collect()
     };
 
     let log_path = std::path::Path::new(&app.config.log_file);
@@ -219,7 +228,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let panel = widgets::panel(
         log_name,
-        Some(format!("{log_folder} · the newest line is at the bottom")),
+        Some(log_folder),
         div()
             .flex()
             .flex_col()
@@ -227,16 +236,19 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .min_h_0()
             .rounded(px(theme::RADIUS_TAG))
             .overflow_hidden()
-            .border_1()
-            .border_color(theme::border_soft())
+            .bg(theme::bg())
             .child(bar)
             .child(
                 div()
                     .id("log-body")
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .track_scroll(&app.log_scroll)
                     .overflow_y_scroll()
-                    .child(body),
+                    .children(body),
             ),
     );
 

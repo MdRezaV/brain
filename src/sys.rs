@@ -18,6 +18,28 @@ pub struct ServerInfo {
     pub lora: Vec<String>,
     /// the server uses the MTP draft head
     pub mtp: bool,
+    effort: String,
+    lora_scales: Vec<String>,
+    drafts: u32,
+}
+
+impl ServerInfo {
+    /// Compare launch settings, including changes made on the Models page.
+    pub fn matches(&self, cfg: &Config, p: &crate::config::Profile, vision: bool) -> bool {
+        let model = cfg.profile_model(p);
+        let path = crate::models::first_shard(std::path::Path::new(&model));
+        let scale = crate::config::scale_text(cfg.lora_scale);
+        self.ctx == Some(p.ctx)
+            && self.kv.as_deref() == Some(p.kv.as_str())
+            && self.chunk == Some(p.chunk)
+            && self.effort == if p.effort == "none" { "" } else { &p.effort }
+            && self.model.as_deref() == Some(path.as_str())
+            && self.vision == vision
+            && self.mtp == cfg.mtp_enabled(p)
+            && (!self.mtp || self.drafts == cfg.mtp_drafts.max(1))
+            && self.lora == cfg.profile_lora(p)
+            && self.lora_scales.iter().all(|s| s == &scale)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,48 +103,17 @@ fn nvidia_smi(args: &str) -> String {
     }
 }
 
-/// The generation the card and the host say they could do.
-///
-/// The quick answer only tells how fast the link runs *now*, and when a
-/// card comes back from sleep on a narrow link the driver is happy to say
-/// that gen 1 is the best it can do. The long answer names what the card
-/// and the host are both capable of, which is the number to compare with.
-fn pcie_link_capability() -> u32 {
-    let long = nvidia_smi("-q");
-    let mut in_link = false;
-    let mut capable = 0;
-    for line in long.lines() {
-        let text = line.trim();
-        if text.starts_with("GPU Link Info") {
-            in_link = true;
-            continue;
-        }
-        if !in_link {
-            continue;
-        }
-        if text.starts_with("Link Width") {
-            break;
-        }
-        if let Some(rest) = text.strip_prefix("Device Max") {
-            capable = capable.max(value(rest));
-        } else if let Some(rest) = text.strip_prefix("Host Max") {
-            capable = capable.max(value(rest));
-        }
-    }
-    capable
-}
-
-/// Read what the server says about itself, with a time limit.
-///
-/// The doctor runs on a thread of its own, so it cannot block the window,
-/// but it must not hang either: the server may accept the connection and
-/// then say nothing.
-fn fetch_stats(addr: &str) -> Option<crate::stats::Stats> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .ok()?;
-    crate::stats::fetch_with(&client, addr)
+/// The link can only run as fast as the slower endpoint.
+fn pcie_link_capability(long: &str) -> u32 {
+    long.lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("GPU Link Info"))
+        .take_while(|line| !line.starts_with("Link Width"))
+        .filter(|line| line.starts_with("Device Max") || line.starts_with("Host Max"))
+        .map(value)
+        .filter(|&n| n > 0)
+        .min()
+        .unwrap_or(0)
 }
 
 /// The number at the end of a "Name : 4" line.
@@ -153,10 +144,6 @@ impl SysInfo {
             let ctx = flag_value(&cmdline, "--ctx").and_then(|v| v.parse().ok());
             let kv = flag_value(&cmdline, "--kv");
             let chunk = flag_value(&cmdline, "--chunk").and_then(|v| v.parse().ok());
-            let profile = match (ctx, kv.as_deref(), chunk) {
-                (Some(c), Some(k), Some(ch)) => cfg.profile_of(c, k, ch).map(|p| p.name.clone()),
-                _ => None,
-            };
             // the projector is loaded when --mmproj names a file
             let vision = flag_value(&cmdline, "--mmproj")
                 .map(|v| v != "none")
@@ -177,6 +164,12 @@ impl SysInfo {
                 Some(v) => v.parse::<u32>().map(|n| n > 0).unwrap_or(true),
                 None => flag_value(&cmdline, "--mtp-model").is_some(),
             };
+            let profile = match (ctx, kv.as_deref(), chunk) {
+                (Some(c), Some(k), Some(ch)) => {
+                    cfg.profile_of(c, k, ch, mtp).map(|p| p.name.clone())
+                }
+                _ => None,
+            };
             info.server = Some(ServerInfo {
                 pid,
                 ctx,
@@ -187,6 +180,18 @@ impl SysInfo {
                 model,
                 lora,
                 mtp,
+                effort: flag_value(&cmdline, "--reasoning-effort").unwrap_or_default(),
+                lora_scales: flag_values(&cmdline, "--lora")
+                    .iter()
+                    .map(|arg| {
+                        arg.rsplit_once(':')
+                            .map_or("1", |(_, scale)| scale)
+                            .to_string()
+                    })
+                    .collect(),
+                drafts: flag_value(&cmdline, "--mtp")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1),
             });
         }
 
@@ -206,7 +211,8 @@ impl SysInfo {
             }
         }
         // what the driver keeps for itself is not ours to use
-        let (reserved, attached) = card_display();
+        let gpu_detail = nvidia_smi("-q");
+        let (reserved, attached) = card_display(&gpu_detail);
         info.vram_reserved = reserved;
         info.display_attached = attached;
         // nvidia-smi is setuid-root, so its process table shows the graphics
@@ -229,10 +235,14 @@ impl SysInfo {
         // its shards
         if !cfg.model.is_empty() {
             info.model_size = crate::models::model_size(std::path::Path::new(&cfg.model));
-            let resident = sh(&format!(
-                "fincore --bytes '{}' 2>/dev/null | awk 'NR==2 {{print $1}}'",
-                cfg.model
-            ));
+            let resident = Command::new("fincore")
+                .args(["--bytes", "--noheadings", "--output", "RES", "--"])
+                .arg(&cfg.model)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
             if let Ok(res) = resident.trim().parse::<u64>()
                 && info.model_size > 0
             {
@@ -279,7 +289,7 @@ impl SysInfo {
         info.pcie_gen_now = p.next().unwrap_or("?").to_string();
         // what the card and the host say they could do, which is more than
         // the driver admits to in the quick answer
-        info.pcie_gen_capable = pcie_link_capability();
+        info.pcie_gen_capable = pcie_link_capability(&gpu_detail);
         let util = nvidia_smi("--query-gpu=utilization.gpu --format=csv,noheader,nounits");
         info.gpu_util = util.trim().parse().unwrap_or(0);
         info.cpu = sh("lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1");
@@ -297,8 +307,7 @@ impl SysInfo {
 /// the display, and says whether a display is attached to the card at
 /// all. The quick answer says neither: it only counts the memory that
 /// some process is using.
-fn card_display() -> (u64, bool) {
-    let long = nvidia_smi("-q");
+fn card_display(long: &str) -> (u64, bool) {
     let mut reserved = 0;
     let mut attached = false;
     let mut in_fb = false;
@@ -367,7 +376,7 @@ impl SysInfo {
 
 /// Pull "--flag value" or "--flag=value" out of a command line.
 fn flag_value(cmdline: &str, flag: &str) -> Option<String> {
-    let parts: Vec<&str> = cmdline.split_whitespace().collect();
+    let parts: Vec<&str> = cmdline.split('\0').collect();
     let mut i = 0;
     while i < parts.len() {
         if parts[i] == flag {
@@ -383,7 +392,7 @@ fn flag_value(cmdline: &str, flag: &str) -> Option<String> {
 
 /// Every value of a flag that may be given more than once.
 fn flag_values(cmdline: &str, flag: &str) -> Vec<String> {
-    let parts: Vec<&str> = cmdline.split_whitespace().collect();
+    let parts: Vec<&str> = cmdline.split('\0').collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -428,7 +437,7 @@ pub fn server_pids() -> Vec<u32> {
         if is_zombie(pid) {
             continue;
         }
-        if !cmdline_of(pid).contains("serve") {
+        if cmdline_of(pid).split('\0').nth(1) != Some("serve") {
             continue;
         }
         pids.push(pid);
@@ -436,13 +445,9 @@ pub fn server_pids() -> Vec<u32> {
     pids
 }
 
-/// The command line of a process, as one line of text.
-pub fn cmdline_of(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+/// Keep the argument boundaries so paths containing spaces remain intact.
+fn cmdline_of(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default()
 }
 
 /// True when the process has already exited (state Z in /proc/<pid>/stat).
@@ -508,92 +513,68 @@ fn check(name: &str, state: CheckState, detail: String, extra: Option<String>) -
     }
 }
 
-/// The same five checks the rs command runs.
+/// Diagnostics for the selected profile, local server and OpenCode.
 pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
 
-    // 1 - the desktop must render on the Intel iGPU
     let gl = sh("glxinfo -B 2>/dev/null | grep -m1 'Device:'");
-    if gl.to_lowercase().contains("intel") {
-        out.push(check(
-            "desktop renderer",
-            CheckState::Pass,
-            gl.trim().to_string(),
-            Some("the desktop renders on the Intel iGPU".into()),
-        ));
-    } else if gl.is_empty() {
-        out.push(check(
-            "desktop renderer",
-            CheckState::Warn,
-            "glxinfo is not available".into(),
-            None,
-        ));
-    } else {
-        out.push(check(
-            "desktop renderer",
-            CheckState::Fail,
-            gl.trim().to_string(),
-            Some("the desktop is NOT on the Intel iGPU".into()),
-        ));
-    }
+    let renderer = gl.trim_start_matches("Device:").trim();
+    let intel = renderer.to_lowercase().contains("intel");
+    out.push(check(
+        "Desktop renderer",
+        if renderer.is_empty() {
+            CheckState::Warn
+        } else if intel {
+            CheckState::Pass
+        } else {
+            CheckState::Fail
+        },
+        if renderer.is_empty() {
+            "Could not detect the renderer with glxinfo".into()
+        } else {
+            renderer.into()
+        },
+        (!intel && !renderer.is_empty()).then(|| "Expected the Intel iGPU".into()),
+    ));
 
-    // 2 - the dGPU should be free unless the model is running
     let info = SysInfo::probe(cfg);
-    let mut detail = format!(
-        "{} MiB of the card are free for the model",
-        info.vram_free()
-    );
+    let gpu = nvidia_smi("--query-gpu=name --format=csv,noheader");
+    let gpu = gpu.lines().next().unwrap_or("");
+    let mut detail = format!("{} MiB free", info.vram_free());
     for (name, mem) in &info.vram_clients {
-        detail.push_str(&format!("  ({name} {mem})"));
+        detail.push_str(&format!(" · {name} {mem}"));
     }
-    if info.kwin_on_dgpu {
-        out.push(check(
-            "RTX 3050",
-            CheckState::Warn,
-            detail,
-            Some("the compositor still has a client on the dGPU - reboot to release it".into()),
-        ));
-    } else {
-        out.push(check(
-            "RTX 3050",
-            CheckState::Pass,
-            detail,
-            Some("no desktop client on the dGPU".into()),
-        ));
-    }
+    out.push(check(
+        if gpu.is_empty() { "NVIDIA GPU" } else { gpu },
+        if info.vram_total == 0 {
+            CheckState::Fail
+        } else if info.kwin_on_dgpu {
+            CheckState::Warn
+        } else {
+            CheckState::Pass
+        },
+        if info.vram_total == 0 {
+            "No memory data from nvidia-smi".into()
+        } else {
+            detail
+        },
+        info.kwin_on_dgpu.then(|| "KWin is using GPU memory".into()),
+    ));
 
-    // 3 - the memory the driver holds for itself
-    //
-    // this is not a framebuffer for a display: the NVIDIA card is never
-    // asked to draw anything on this machine. It is the driver's own
-    // overhead, and it is taken out of the pool before CUDA gets it, so
-    // the model has the card minus this
     if info.vram_reserved > 0 {
         out.push(check(
-            "reserved memory",
+            "Driver reservation",
             CheckState::Pass,
             format!(
-                "{} MiB of the card are held by the driver for itself",
-                info.vram_reserved
+                "{} MiB reserved · {} MiB usable",
+                info.vram_reserved,
+                info.vram_usable()
             ),
-            Some(if info.display_attached {
-                "a display is attached to this card, so the memory is in use".into()
-            } else {
-                "no display is attached to this card, and the memory is still held: it is \
-                 the driver's own overhead and not a framebuffer. 43 MiB of it can be pushed \
-                 back with a key NVIDIA does not support; the card has 3.7 GiB for the model."
-                    .into()
-            }),
+            info.display_attached.then(|| "Display connected".into()),
         ));
     }
 
-    // 3 - the PCIe link to the card
-    //
-    // an idle card drops its link to gen 1, and that is ASPM and it is
-    // fine on its own. What is not fine is a card that is *working* and
-    // still sits on gen 1: only a third of the model fits on this card,
-    // so the rest is fed from the memory over that link on every single
-    // token, and a slow link makes the whole model crawl
+    // PCIe power management can downshift an idle GPU.
     let gen_now = num(&info.pcie_gen_now);
     let negotiated = num(&info.pcie_gen);
     let width_now = num(&info.pcie_width);
@@ -601,112 +582,69 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let capable = info.pcie_gen_capable;
     let busy = info.gpu_util >= 50;
     if capable > 0 && gen_now > 0 {
-        let link = format!("gen {gen_now} x{width_now}");
-        if busy && gen_now < capable {
-            out.push(check(
-                "PCIe link",
+        let link = format!("Gen {gen_now} ×{width_now} · Maximum Gen {capable} ×{width_max}");
+        let (state, note) = if busy && gen_now < capable {
+            (
                 CheckState::Fail,
-                format!(
-                    "{link} while the card is {}% busy - it can do gen {capable}",
-                    info.gpu_util
-                ),
-                Some("the link came back from sleep slower than it was and never recovered - 'sudo nvidia-smi -r' or a reboot puts it back, and the model stays many times slower until it does".into()),
-            ));
+                Some(format!("Low link speed at {}% GPU usage", info.gpu_util)),
+            )
         } else if !busy && negotiated > 0 && negotiated < capable {
-            out.push(check(
-                "PCIe link",
+            (
                 CheckState::Warn,
-                format!(
-                    "{link} - the card and the host both do gen {capable}, and the link says gen {negotiated} is all it can do"
-                ),
-                Some("a card that came back from sleep like this stays slow - 'sudo nvidia-smi -r' or a reboot puts it back".into()),
-            ));
+                Some(format!("Negotiated limit is Gen {negotiated}")),
+            )
         } else {
-            out.push(check(
-                "PCIe link",
-                CheckState::Pass,
-                format!("{link} (the card can do gen {capable} x{width_max})"),
-                Some("the link is where it should be".into()),
-            ));
-        }
+            (CheckState::Pass, None)
+        };
+        out.push(check("PCIe link", state, link, note));
     }
 
-    // 4 - the speed of the last answer, against the speed the profile was
-    // measured at
-    //
-    // this is the check that catches a card that is fed through a slow
-    // link: nothing else in the app would notice
-    let running = info.server.as_ref().and_then(|s| s.profile.clone());
-    let expected = running
+    let stats = crate::stats::fetch(&cfg.addr);
+    if let Some(expected) = info
+        .server
         .as_ref()
-        .and_then(|name| cfg.profiles.iter().find(|p| &p.name == name))
+        .and_then(|s| s.profile.as_deref())
+        .and_then(|name| cfg.profile(name))
         .map(|p| p.decode_tok_s)
-        .unwrap_or(0.0);
-    if let Some(stats) = fetch_stats(cfg.addr.as_str()) {
-        // the speed of the server over the answers that are long enough to
-        // measure: the rate of one short answer says more about the
-        // request than about the server
-        let live = stats.decode_rate();
-        if expected > 0.0 && live > 0.0 {
-            let share = live * 100.0 / expected;
-            if share < 60.0 {
-                out.push(check(
-                    "decode speed",
-                    CheckState::Fail,
-                    format!("{live:.1} tok/s - this profile was measured at {expected:.1} tok/s"),
-                    Some(format!("it is running at {share:.0}% of its speed - the card is being fed over a slow link, see the PCIe check above")),
-                ));
-            } else if share < 85.0 {
-                out.push(check(
-                    "decode speed",
-                    CheckState::Warn,
-                    format!("{live:.1} tok/s - this profile was measured at {expected:.1} tok/s"),
-                    Some(format!("it is running at {share:.0}% of its speed")),
-                ));
+        && expected > 0.
+        && let Some(stats) = &stats
+        && stats.decode_rate() > 0.
+    {
+        let recent = stats.decode_rate();
+        let share = recent * 100. / expected;
+        out.push(check(
+            "Decode speed",
+            if share < 60. {
+                CheckState::Fail
+            } else if share < 85. {
+                CheckState::Warn
             } else {
-                out.push(check(
-                    "decode speed",
-                    CheckState::Pass,
-                    format!("{live:.1} tok/s (this profile was measured at {expected:.1} tok/s)"),
-                    Some("the model answers at the speed it was measured at".into()),
-                ));
-            }
-        }
+                CheckState::Pass
+            },
+            format!("{recent:.1} tok/s · Profile benchmark {expected:.1} tok/s"),
+            (share < 85.)
+                .then(|| format!("{share:.0}% of benchmark. Check PCIe speed under load.")),
+        ));
     }
 
-    // 4 - CUDA
     let version = sh("rustingstrata --version 2>/dev/null");
     let nvcc = std::path::Path::new("/opt/cuda/bin/nvcc").exists() || which("nvcc").is_some();
-    if version.is_empty() {
-        out.push(check(
-            "CUDA",
-            CheckState::Fail,
-            "rustingstrata is not installed".into(),
-            None,
-        ));
-    } else {
-        let gpu = sh("nvidia-smi --query-gpu=name --format=csv,noheader");
-        let state = if gpu.contains("RTX 3050") {
-            CheckState::Pass
-        } else {
+    let toolkit = nvrc_ok(nvcc);
+    out.push(check(
+        "CUDA",
+        if version.is_empty() || gpu.is_empty() || !toolkit {
             CheckState::Fail
-        };
-        out.push(check(
-            "CUDA",
-            state,
-            format!("{version}  ({gpu})"),
-            Some(if nvrc_ok(nvcc) {
-                "the CUDA toolkit (NVRTC) is installed".into()
-            } else {
-                "the CUDA toolkit is missing - the CUDA backend needs NVRTC".into()
-            }),
-        ));
-    }
+        } else {
+            CheckState::Pass
+        },
+        if version.is_empty() {
+            "RustingStrata unavailable".into()
+        } else {
+            version
+        },
+        (!toolkit).then(|| "CUDA toolkit missing. RustingStrata needs NVRTC.".into()),
+    ));
 
-    // 5 - the model files
-    //
-    // what is described here is what the server runs: the profile that is
-    // about to start has a model and adapters of its own
     let serve = cfg
         .profiles
         .iter()
@@ -714,7 +652,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .cloned()
         .unwrap_or_default();
     let model_path = cfg.profile_model(&serve);
-    let model_ok = std::path::Path::new(&model_path).exists();
+    let model_ok = std::path::Path::new(&model_path).is_file();
     let found = cfg.found();
     let shards = found
         .iter()
@@ -724,14 +662,14 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut extra = Vec::new();
     match cfg.profile_mtp_model(&serve) {
         Some(_m) => extra.push(format!(
-            "the draft head is {}",
+            "MTP {}",
             if cfg.mtp_enabled(&serve) { "on" } else { "off" }
         )),
-        None => extra.push("no MTP draft head found".to_string()),
+        None => extra.push("MTP file missing".to_string()),
     }
     let loras = cfg.profile_lora(&serve);
     if loras.is_empty() {
-        extra.push("no adapter is loaded".to_string());
+        extra.push("No adapters".to_string());
     } else {
         let names: Vec<String> = loras
             .iter()
@@ -742,43 +680,49 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                     .unwrap_or_default()
             })
             .collect();
-        extra.push(format!("{} adapter(s): {}", loras.len(), names.join(", ")));
+        extra.push(format!("LoRA ({}) · {}", loras.len(), names.join(", ")));
     }
     if cfg.profile_mmproj_model(&serve).is_none() {
-        extra.push("there is no projector file".to_string());
+        extra.push("No vision projector".to_string());
     }
     out.push(check(
-        "model",
+        "Model files",
         if model_ok {
             CheckState::Pass
         } else {
             CheckState::Fail
         },
         if model_ok {
-            format!("{} ({} shard(s))", cfg.model_id(), shards)
+            format!(
+                "{} · {shards} {}",
+                cfg.profile_model_id(&serve),
+                if shards == 1 { "file" } else { "shards" }
+            )
         } else {
-            cfg.model.clone()
+            format!("Missing model file · {model_path}")
         },
         Some(extra.join(" · ")),
     ));
 
-    // 6 - the server
-    let mut extra = Vec::new();
-    if let Some(s) = &info.server {
-        let profile = s.profile.clone().unwrap_or_else(|| "custom".into());
-        extra.push(format!("running on the {profile} profile (pid {})", s.pid));
-    } else {
-        extra.push("not running - start it from the top bar".into());
-    }
+    let server_detail = match (&info.server, &stats) {
+        (Some(s), Some(_)) => format!(
+            "{} · PID {}",
+            s.profile.as_deref().unwrap_or("Custom"),
+            s.pid
+        ),
+        (Some(s), None) => format!("PID {} · Waiting for stats", s.pid),
+        (None, Some(_)) => "Responding · No local process found".into(),
+        (None, None) => "Offline".into(),
+    };
     out.push(check(
-        "server",
-        if info.server.is_some() {
+        "Server",
+        if stats.is_some() {
             CheckState::Pass
         } else {
             CheckState::Warn
         },
         format!("http://{}", cfg.addr),
-        Some(extra.join(" ")),
+        Some(server_detail),
     ));
 
     // 7 - opencode has to talk to this server
@@ -818,31 +762,31 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let wanted = format!("http://{}/v1", cfg.addr);
     if base_url.is_empty() {
         out.push(check(
-            "opencode",
+            "OpenCode",
             CheckState::Warn,
-            "opencode has no strata provider".into(),
-            Some(format!("{} has none", opencode)),
+            "Strata provider missing".into(),
+            Some(opencode),
         ));
     } else if base_url == wanted {
         out.push(check(
-            "opencode",
+            "OpenCode",
             CheckState::Pass,
             base_url.clone(),
             Some(format!(
-                "the model is {model}{}",
+                "{model}{}",
                 if effort.is_empty() {
                     String::new()
                 } else {
-                    format!(" · the efforts are {effort}")
+                    format!(" · Effort {effort}")
                 }
             )),
         ));
     } else {
         out.push(check(
-            "opencode",
+            "OpenCode",
             CheckState::Fail,
             base_url.clone(),
-            Some(format!("it should point at {wanted}")),
+            Some(format!("Expected {wanted}")),
         ));
     }
 
@@ -852,26 +796,26 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     match (limit, running_ctx) {
         (Some(limit), Some(ctx)) if limit != ctx as u64 => {
             out.push(check(
-                "opencode context",
+                "OpenCode context",
                 CheckState::Warn,
-                format!("opencode allows {limit} tokens, the server has {ctx}"),
-                Some("run 'brain sync' to line them up".into()),
+                format!("OpenCode {limit} · Server {ctx}"),
+                Some("Run brain sync to update OpenCode".into()),
             ));
         }
         (Some(limit), Some(ctx)) => {
             out.push(check(
-                "opencode context",
+                "OpenCode context",
                 CheckState::Pass,
-                format!("opencode allows {limit} tokens, the server has {ctx}"),
+                format!("OpenCode {limit} · Server {ctx}"),
                 None,
             ));
         }
         (None, _) => {
             out.push(check(
-                "opencode context",
+                "OpenCode context",
                 CheckState::Warn,
-                "opencode has no context limit for this model".into(),
-                Some("run 'brain sync' to set it".into()),
+                "Missing context limit".into(),
+                Some("Run brain sync to set the limit".into()),
             ));
         }
         _ => {}
@@ -880,32 +824,36 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     // 9 - opencode has to know what the model can take. The picture comes
     // from a projector file next to the model; without it the server ends
     // the request with "image input needs --mmproj"
-    let running_vision = info.server.as_ref().map(|s| s.vision).unwrap_or(cfg.vision);
+    let running_vision = info
+        .server
+        .as_ref()
+        .map(|s| s.vision)
+        .unwrap_or_else(|| cfg.vision && cfg.profile_mmproj_model(&serve).is_some());
     let told = crate::opencode::takes_images();
     match (running_vision, told) {
         (false, false) => out.push(check(
-            "opencode images",
+            "OpenCode images",
             CheckState::Pass,
-            "opencode knows the model takes text only".into(),
-            Some("an image is described in words instead of being sent".into()),
+            "Text only".into(),
+            None,
         )),
         (true, true) => out.push(check(
-            "opencode images",
+            "OpenCode images",
             CheckState::Pass,
-            "opencode knows the model can see pictures".into(),
-            Some("the encoder runs in the RAM, the card keeps its room".into()),
+            "Text and images".into(),
+            None,
         )),
         (false, true) => out.push(check(
-            "opencode images",
+            "OpenCode images",
             CheckState::Warn,
-            "opencode sends pictures, and the server has no projector".into(),
-            Some("run 'brain sync' to say the model takes text only".into()),
+            "OpenCode accepts images without a server projector".into(),
+            Some("Run brain sync to disable images".into()),
         )),
         (true, false) => out.push(check(
-            "opencode images",
+            "OpenCode images",
             CheckState::Warn,
-            "the server has a projector, but opencode does not send pictures".into(),
-            Some("run 'brain sync' to say the model can see pictures".into()),
+            "Image input disabled in OpenCode".into(),
+            Some("Run brain sync to enable images".into()),
         )),
     }
 
@@ -924,7 +872,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                 return Some(found);
             }
             match (s.ctx, s.kv.as_deref(), s.chunk) {
-                (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk),
+                (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk, s.mtp),
                 _ => None,
             }
         })
@@ -932,22 +880,22 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let wanted_output = running_profile.map(|p| cfg.opencode_output(p));
     match (output, wanted_output) {
         (Some(output), Some(wanted)) if output != wanted as u64 => out.push(check(
-            "opencode output",
+            "OpenCode output",
             CheckState::Warn,
-            format!("opencode allows a reply of {output} tokens, this profile asks for {wanted}"),
-            Some("run 'brain sync' to line them up".into()),
+            format!("OpenCode {output} · Profile {wanted}"),
+            Some("Run brain sync to update OpenCode".into()),
         )),
         (Some(output), Some(_)) => out.push(check(
-            "opencode output",
+            "OpenCode output",
             CheckState::Pass,
-            format!("opencode allows a reply of {output} tokens"),
-            Some("the reasoning and the tool call share this budget".into()),
+            format!("{output} tokens per reply"),
+            None,
         )),
         (None, _) => out.push(check(
-            "opencode output",
+            "OpenCode output",
             CheckState::Warn,
-            "opencode has no output limit for this model".into(),
-            Some("run 'brain sync' to set it".into()),
+            "Missing output limit".into(),
+            Some("Run brain sync to set the limit".into()),
         )),
         (_, None) => {}
     }
@@ -961,7 +909,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let calibration = format!(
         "{}/.cache/rusting_strata/strata-{}.json",
         home(),
-        cfg.model_id()
+        cfg.profile_model_id(&serve)
     );
     let calibrated = std::path::Path::new(&calibration).exists()
         || std::fs::read_dir(format!("{}/.cache/rusting_strata", home()))
@@ -970,13 +918,13 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                 dir.filter_map(|e| e.ok()).any(|e| {
                     e.file_name()
                         .to_str()
-                        .map(|n| n.starts_with(&format!("strata-{}", cfg.model_id())))
+                        .map(|n| n.starts_with(&format!("strata-{}", cfg.profile_model_id(&serve))))
                         .unwrap_or(false)
                 })
             })
             .unwrap_or(false);
     out.push(check(
-        "calibration",
+        "Calibration",
         if calibrated {
             CheckState::Pass
         } else {
@@ -984,9 +932,9 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         },
         calibration.clone(),
         Some(if calibrated {
-            "the chunk size and the shortcuts are calibrated".into()
+            "Calibration found".into()
         } else {
-            "run 'rustingstrata calibrate' to fill it in".into()
+            "Run rustingstrata calibrate".into()
         }),
     ));
 
@@ -1013,50 +961,45 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             .unwrap_or(false)
             && info.server.is_none();
         out.push(check(
-            "adapters",
-            if did_not_fit { CheckState::Fail } else { CheckState::Pass },
-            format!("{} adapter(s): {}", loras.len(), names.join(", ")),
+            "Adapters",
+            if did_not_fit {
+                CheckState::Fail
+            } else {
+                CheckState::Pass
+            },
+            format!("LoRA ({}) · {}", loras.len(), names.join(", ")),
             Some(if did_not_fit {
-                "the model and the adapter did not fit on this card - leave the adapter out, or use a smaller context".to_string()
+                "Out of VRAM. Disable an adapter or reduce the context.".to_string()
             } else {
                 match info.lora_vram_mb {
-                    Some(mb) => format!("they take {mb} MB of VRAM"),
+                    Some(mb) => format!("{mb} MB of VRAM"),
                     None => String::new(),
                 }
             }),
         ));
     }
 
-    // 13 - the draft head
-    match cfg.profile_mtp_model(&serve) {
-        Some(head) => out.push(check(
-            "mtp head",
-            if cfg.mtp_enabled(&serve) {
-                CheckState::Pass
-            } else {
-                CheckState::Warn
-            },
-            head.clone(),
-            Some(if cfg.mtp_enabled(&serve) {
-                "the head is on: it takes about 135 MB of VRAM and the answers come out faster"
-                    .to_string()
-            } else {
-                "the head is off".to_string()
-            }),
-        )),
-        None => out.push(check(
-            "mtp head",
-            CheckState::Warn,
-            "there is no head file next to the model".to_string(),
-            Some("the model was not given one".to_string()),
-        )),
-    }
+    let mtp = cfg.mtp_enabled(&serve);
+    let head = cfg.profile_mtp_model(&serve);
+    out.push(check(
+        "MTP draft head",
+        if mtp && head.is_none() {
+            CheckState::Warn
+        } else {
+            CheckState::Pass
+        },
+        if mtp {
+            head.unwrap_or_else(|| "Missing MTP file".into())
+        } else {
+            "Disabled".into()
+        },
+        None,
+    ));
 
-    // 14 - how much of the card the server takes
     let server_mib: u64 = info.server_vram();
     if server_mib > 0 && info.vram_usable() > 0 {
         // what the driver holds for itself is not ours to give away
-        let free = info.vram_usable().saturating_sub(server_mib);
+        let free = info.vram_free();
         let state = if free >= 512 {
             CheckState::Pass
         } else if free > 0 {
@@ -1064,21 +1007,11 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         } else {
             CheckState::Fail
         };
-        let mut note = format!("{free} MiB left - the server wants 512 MiB of it to stay free");
-        if info.vram_reserved > 0 {
-            note.push_str(&format!(
-                " ({} MiB of the card are held by the driver for itself)",
-                info.vram_reserved
-            ));
-        }
         out.push(check(
-            "vram headroom",
+            "VRAM headroom",
             state,
-            format!(
-                "the server holds {server_mib} MiB of {} MiB",
-                info.vram_usable()
-            ),
-            Some(note),
+            format!("{free} MiB free · Server using {server_mib} MiB"),
+            (free < 512).then(|| "Less than 512 MiB available".into()),
         ));
     }
 
@@ -1103,4 +1036,22 @@ fn which(bin: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcie_uses_the_slower_endpoint() {
+        let data = "GPU Link Info\n Device Max : 4\n Host Max : 3\n Link Width\n Device Max : 16";
+        assert_eq!(pcie_link_capability(data), 3);
+    }
+
+    #[test]
+    fn process_arguments_preserve_spaces_and_repeatable_flags() {
+        let args = "rustingstrata\0serve\0--model\0a b.gguf\0--lora=a b:1\0--lora\0c:1\0";
+        assert_eq!(flag_value(args, "--model").as_deref(), Some("a b.gguf"));
+        assert_eq!(flag_values(args, "--lora"), ["a b:1", "c:1"]);
+    }
 }

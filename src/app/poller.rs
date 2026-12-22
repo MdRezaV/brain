@@ -1,95 +1,91 @@
-//! The poller: a thread of its own that keeps an eye on the server.
-//!
-//! The window never waits for the server. Everything slow - the http calls,
-//! the shell commands that look at the card, the reading of the log file -
-//! happens here, and what is found is handed over through a channel.
+//! Poll server telemetry independently of GPU probes and server shutdown.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 
 use crate::config::Config;
-use crate::stats::{ModelMeta, Stats};
+use crate::server::log::{Progress, Reader, Update};
+use crate::stats::Stats;
 use crate::sys::{Check, SysInfo};
 
-/// What the poller found.
 pub enum Found {
-    /// the server said something about itself
-    Stats(Box<Stats>),
-    /// the model the server answers to
-    Meta(Box<ModelMeta>),
-    /// the machine and the server process
+    Sample(Instant, Option<Box<Stats>>, Progress),
     Machine(Box<SysInfo>),
-    /// the lines of the server log
-    Log(Vec<String>),
-    /// the checks of the doctor
+    Log(Update),
     Doctor(Vec<Check>),
+    Stopped(anyhow::Result<()>),
 }
 
-/// Start the poller.
-///
-/// It runs until the flag is set, and the channel is closed when it stops, so
-/// the window knows there is nothing more to wait for.
-pub fn start(
-    config: Config,
-    tx: Sender<Found>,
-    stop: Arc<AtomicBool>,
-    doctor_wanted: Arc<AtomicBool>,
-) {
+pub enum Work {
+    Refresh(Box<Config>),
+    Doctor(Box<Config>),
+    Stop(u32),
+}
+
+pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<Work>> {
+    let (work, rx) = mpsc::channel();
+    let mut machine = config.clone();
+    let results = tx.clone();
     std::thread::Builder::new()
-        .name("brain-poller".to_string())
+        .name("brain-machine".into())
+        .spawn(move || {
+            loop {
+                let info = SysInfo::probe(&machine);
+                if results
+                    .send_blocking(Found::Machine(Box::new(info)))
+                    .is_err()
+                {
+                    break;
+                }
+                let found = match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(Work::Refresh(config)) => {
+                        machine = *config;
+                        continue;
+                    }
+                    Ok(Work::Doctor(config)) => Found::Doctor(crate::sys::doctor(&config)),
+                    Ok(Work::Stop(pid)) => Found::Stopped(crate::server::stop_pid(pid)),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if results.send_blocking(found).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+    std::thread::Builder::new()
+        .name("brain-stats".into())
         .spawn(move || {
             let client = reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .build()
                 .ok();
-
-            let mut round: u32 = 0;
-            while !stop.load(Ordering::SeqCst) {
-                round += 1;
-
-                // the server, once a second
-                if let Some(client) = &client {
-                    if let Some(stats) = crate::stats::fetch_with(client, &config.addr)
-                        && tx.send_blocking(Found::Stats(Box::new(stats))).is_err()
-                    {
-                        return;
-                    }
-                    // the model list, now and then
-                    if round % 5 == 1
-                        && let Some(meta) = crate::stats::model_meta_with(client, &config.addr)
-                        && tx.send_blocking(Found::Meta(Box::new(meta))).is_err()
-                    {
-                        return;
-                    }
+            let mut log = Reader::default();
+            while !tx.is_closed() {
+                let start = Instant::now();
+                let update = log.poll(&config.log_file);
+                if (update.reset || !update.lines.is_empty())
+                    && tx.send_blocking(Found::Log(update)).is_err()
+                {
+                    break;
                 }
-
-                // the machine and the log: the first time right away, so the
-                // window has something to show, then now and then
-                if round.is_multiple_of(2) || round == 1 {
-                    let info = SysInfo::probe(&config);
-                    if tx.send_blocking(Found::Machine(Box::new(info))).is_err() {
-                        return;
-                    }
-                    let lines = crate::server::tail(&config.log_file, 1000);
-                    if tx.send_blocking(Found::Log(lines)).is_err() {
-                        return;
-                    }
+                let stats = client
+                    .as_ref()
+                    .and_then(|client| crate::stats::fetch_with(client, &config.addr));
+                if stats
+                    .as_ref()
+                    .is_some_and(|s| !s.busy || s.loading || s.unloaded)
+                {
+                    log.clear_progress();
                 }
-
-                // the doctor, when the window asks for it: the checks run
-                // commands that take their time, so they are not run here
-                if doctor_wanted.swap(false, Ordering::SeqCst) {
-                    let checks = crate::sys::doctor(&config);
-                    if tx.send_blocking(Found::Doctor(checks)).is_err() {
-                        return;
-                    }
+                let sample = Found::Sample(Instant::now(), stats.map(Box::new), log.progress());
+                if tx.send_blocking(sample).is_err() {
+                    break;
                 }
-
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(start.elapsed()));
             }
-        })
-        .ok();
+        })?;
+    Ok(work)
 }

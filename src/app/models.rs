@@ -16,36 +16,33 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let running_model = app
         .stats
         .as_ref()
-        .map(|s| s.model.clone())
-        .unwrap_or_default();
+        .filter(|s| !s.unloaded)
+        .map(|s| s.model.as_str());
 
-    // ---- the card --------------------------------------------------------
-
-    // what the card holds, and what is left of it: the driver keeps a piece
-    // for itself, the server takes the rest, and the room that is left
-    // is what the next context has to fit into
     let total = app.info.vram_total;
-    let driver = app.info.vram_reserved;
-    let server = app.info.server_vram();
-    let adapters = app.info.lora_vram_mb.unwrap_or(0);
-    // the adapters are inside what the server holds, so they are only a
-    // piece of it when the server says how big they are
-    let model = server.saturating_sub(adapters);
-    let usable = app.info.vram_usable();
-    let free = usable.saturating_sub(server);
-    let free_color = if free == 0 {
-        theme::danger()
-    } else if free < 512 {
+    let driver = app.info.vram_reserved.min(total);
+    let used = app.info.vram_used.min(total - driver);
+    let server = app.info.server_vram().min(used);
+    let adapters = if app.info.server.as_ref().is_some_and(|s| !s.lora.is_empty()) {
+        app.info.lora_vram_mb.unwrap_or(0).min(server)
+    } else {
+        0
+    };
+    let model = server - adapters;
+    let free = app.info.vram_free();
+    let free_color = if free < 512 {
         theme::warn()
     } else {
-        theme::surface_active()
+        theme::ok()
     };
 
     let card = div()
         .flex()
         .items_center()
-        .gap_6()
-        .p_4()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .flex_shrink_0()
         .w_full()
         .rounded(px(theme::RADIUS_PANEL))
         .bg(theme::surface())
@@ -56,22 +53,22 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .w(px(176.))
+                .w(px(144.))
                 .flex_shrink_0()
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child("The card"),
+                        .child("GPU memory"),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(26.))
+                                .text_size(px(24.))
                                 .font_family(theme::MONO)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if total > 0 {
@@ -90,6 +87,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .text_size(px(12.))
                                 .font_family(theme::MONO)
                                 .text_color(theme::text_muted())
+                                .mt(px(8.))
                                 .child("MiB free"),
                         ),
                 ),
@@ -98,22 +96,27 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             total,
             vec![
                 widgets::Part {
-                    name: "model",
+                    name: "Model",
                     mib: model,
                     color: theme::accent(),
                 },
                 widgets::Part {
-                    name: "adapters",
+                    name: "LoRA",
                     mib: adapters,
                     color: theme::text_dim(),
                 },
                 widgets::Part {
-                    name: "driver",
+                    name: "Driver",
                     mib: driver,
                     color: theme::text_muted(),
                 },
                 widgets::Part {
-                    name: "free",
+                    name: "Other",
+                    mib: used - server,
+                    color: theme::info(),
+                },
+                widgets::Part {
+                    name: "Free",
                     mib: free,
                     color: free_color,
                 },
@@ -131,8 +134,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             let idx = i;
             let path = m.path.to_string_lossy().to_string();
             let picked = path == current;
-            let live = !running_model.is_empty() && m.name.starts_with(&running_model)
-                || running_model.contains(&m.name);
+            let live = running_model == Some(m.name.as_str());
             div()
                 .id(format!("model-{}", m.name))
                 .flex()
@@ -147,7 +149,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 } else {
                     gpui::transparent_black()
                 })
-                .hover(|style| style.bg(theme::surface_raised()))
+                .when(!picked, |d| {
+                    d.hover(|style| style.bg(theme::surface_raised()))
+                })
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.choose_model(idx);
                     cx.notify();
@@ -164,7 +168,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap_1()
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -194,12 +198,12 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         ),
                 )
                 .when(!m.quant().is_empty(), |d| d.child(widgets::tag(m.quant())))
-                .when(picked, |d| {
+                .when(picked || live, |d| {
                     d.child(
                         div()
                             .text_size(px(12.))
-                            .text_color(theme::text())
-                            .child("in use"),
+                            .text_color(if live { theme::ok() } else { theme::accent() })
+                            .child(if live { "Running" } else { "Selected" }),
                     )
                 })
                 .into_any_element()
@@ -209,7 +213,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let models_body: AnyElement = if models.is_empty() {
         widgets::empty(
             IconName::Box,
-            format!("no models in {}", app.config.models_dir),
+            format!("No GGUF files in {}", app.config.models_dir),
         )
     } else {
         div()
@@ -222,7 +226,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let models_panel = widgets::panel(
         "Base models",
-        Some("the base models that are on disk".to_string()),
+        Some(app.config.models_dir.clone()),
         models_body,
     );
 
@@ -250,7 +254,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap_1()
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -281,10 +285,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let strength = app.config.lora_scale;
     let adapters_body: AnyElement = if adapters.is_empty() {
-        widgets::empty(
-            IconName::Layers,
-            format!("no adapters in {}", app.config.lora_dir),
-        )
+        widgets::empty(IconName::Layers, "No adapters found")
     } else {
         div()
             .flex()
@@ -295,8 +296,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     };
 
     let adapters_panel = widgets::panel(
-        "Adapters",
-        Some("they take the room the context needs".to_string()),
+        "LoRA adapters",
+        Some(app.config.lora_dir.clone()),
         div().flex().flex_col().gap_3().child(adapters_body).child(
             div()
                 .flex()
@@ -323,6 +324,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .ghost()
                                 .compact()
                                 .icon(Icon::new(IconName::Minus))
+                                .accessibility_label("Decrease strength")
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.scale_lora(-0.05);
                                     cx.notify();
@@ -342,6 +344,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .ghost()
                                 .compact()
                                 .icon(Icon::new(IconName::Plus))
+                                .accessibility_label("Increase strength")
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.scale_lora(0.05);
                                     cx.notify();
@@ -353,34 +356,25 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     // ---- the draft head and the projector ----------------------------------
 
-    let mtp_file = app.config.mtp_model();
-    let mmproj_file = app.config.mmproj_model();
-
-    let mtp_note = match &mtp_file {
-        Some(f) => format!(
-            "{} · {} draft",
-            std::path::Path::new(f)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            app.config.mtp_drafts
-        ),
-        None => "there is no head file".to_string(),
+    let family = app.config.profile_family(app.profile());
+    let mtp_file = crate::models::mtp_for(&app.models, &family);
+    let mmproj_file = crate::models::mmproj_for(&app.models, &family);
+    let mtp_note = match mtp_file {
+        Some(_) if !app.profile().mtp => format!("Disabled for {}", app.profile().name),
+        Some(m) => match app.config.mtp_drafts {
+            1 => format!("1 draft · {}", m.name),
+            n => format!("{n} drafts · {}", m.name),
+        },
+        None => "No MTP file found".into(),
     };
-    let vision_note = match &mmproj_file {
-        Some(f) => format!(
-            "{} · the encoder stays in the memory",
-            std::path::Path::new(f)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        ),
-        None => "there is no projector file".to_string(),
+    let vision_note = match mmproj_file {
+        Some(m) => format!("CPU · {}", m.name),
+        None => "No mmproj file found".into(),
     };
 
     let switches = widgets::panel(
-        "Draft head and projector",
-        Some("both are asked for when the server starts".to_string()),
+        "Model options",
+        Some("Apply on start".into()),
         div()
             .flex()
             .flex_col()
@@ -401,7 +395,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap_1()
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -420,7 +414,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     )
                     .child(widgets::pixel_switch(
                         "mtp",
-                        app.config.mtp,
+                        app.config.mtp_enabled(app.profile()),
                         cx.listener(|this, _event, _window, cx| {
                             this.toggle_mtp();
                             cx.notify();
@@ -443,7 +437,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap_1()
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -476,10 +470,19 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .flex_col()
         .gap_3()
         .p_4()
-        .w_full()
+        .size_full()
+        // Let the page scroll when the memory legend wraps on small windows.
+        .min_h(px(496.))
         .child(card)
-        .child(models_panel)
-        .child(adapters_panel)
-        .child(switches)
+        .child(div().min_h(px(128.)).flex_1().child(models_panel))
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .h(px(208.))
+                .flex_shrink_0()
+                .child(div().flex_1().min_w_0().child(adapters_panel))
+                .child(div().flex_1().min_w_0().child(switches)),
+        )
         .into_any_element()
 }

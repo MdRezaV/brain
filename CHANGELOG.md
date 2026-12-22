@@ -5,32 +5,26 @@ versions follow [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Live prefill and decode rates in the footer and separate 60-second graphs on Profiles.
+- Current log throughput in `brain status` and a `brain doctor` command for terminal diagnostics.
+
 ### Changed
 
-- the window is drawn on the Intel iGPU, like the rest of the desktop: the NVIDIA card is
-  for the model alone and carries no graphics at all, so every MiB of it is the model's
-- the window is drawn in pixels: [Geist Pixel](https://github.com/vercel/geist-font) for
-  every word, square corners on every panel, row, button and light, and marks that are
-  drawn square by square
-- the palette is Dark Mocha: a warm, sophisticated dark theme with earthy brown surfaces,
-  peach accents and creamy typography - the peach for the things that matter, the gold for the
-  second action, and four colours that only ever carry a meaning
-- the things that stand off the page stand off it hard: the cards and the buttons sit on a
-  block of espresso four pixels down and to the right, with no blur at all
-- the switches sweep: the knob moves along the track instead of sitting in a box
-- the pages with a list keep their header still and scroll inside the panel
-- the window carries the name `brain.desktop`, so the desktop bar shows the mark of the
-  app in the task bar and in the switcher
+- The window defaults to the Intel iGPU and uses the `brain.desktop` app ID.
+- Labelled pixel icons, charcoal panels and a consistent blue and peach palette distinguish
+  prefill from decode. Selecting a profile saves the default immediately.
+- Server polling runs independently of GPU probes, diagnostics and shutdown.
 
 ### Fixed
 
-- the doctor called the memory the driver holds a framebuffer for a display, and told the
-  user to switch `nvidia-drm` off to get it back. It is neither: the 306 MiB are the
-  driver's own overhead, they are held with no display and no graphics stack as well, and
-  CUDA sees 3790 MiB of the 4096 MiB either way. The check says so now, and it says how
-  much of it can be pushed back (43 MiB, with a key NVIDIA does not support)
-- the font family of the window was falling back to the system face
-- the window title was empty outside the window itself
+- Handle unloaded models, missing timings, counter resets and stale progress reports.
+- Match running profiles by draft head and detect changes to launch settings.
+- Keep CLI overrides when saving a profile.
+- Account for driver reservations and other GPU processes when reporting free VRAM.
+- Follow new log lines and keep cleared entries hidden without truncating the server log.
+- Restore the pixel font and window title.
 
 ## [0.2.0]
 

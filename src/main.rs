@@ -1,8 +1,4 @@
-//! brain - a monitor and a switch for the local RustingStrata server.
-//!
-//! Without a command it opens the window. The commands are the same ones the
-//! tool has always had: they start and stop the server and say what it is
-//! doing, without a window in the way.
+//! Desktop monitor and CLI for RustingStrata.
 
 mod app;
 mod config;
@@ -27,11 +23,31 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str());
 
-    // the commands that do not open the window
+    // Handle help and malformed options before touching a running server.
+    if matches!(command, Some("help")) || has_flag(&args, "--help") || has_flag(&args, "-h") {
+        usage();
+        return Ok(());
+    }
+    if let Some((name, options)) = args.split_first() {
+        validate_options(name, options)?;
+    }
     match command {
         Some("serve") => return serve(&Cli::new()?, &args[1..]),
         Some("stop") => return stop(),
         Some("status") => return status(&Cli::new()?),
+        Some("doctor") => {
+            for check in sys::doctor(&Config::load()?) {
+                println!("{:<5?}  {} · {}", check.state, check.name, check.detail);
+                if let Some(extra) = check.extra.filter(|s| !s.is_empty()) {
+                    println!("       {extra}");
+                }
+            }
+            return Ok(());
+        }
+        Some("--version") | Some("-V") => {
+            println!("brain {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("profiles") => {
             list_profiles(&Cli::new()?);
             return Ok(());
@@ -41,14 +57,10 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some("sync") => return sync(&Cli::new()?),
-        Some("help") | Some("--help") | Some("-h") => {
-            usage();
-            return Ok(());
-        }
         Some("gui") => return gui(&args[1..]),
         None => {}
         Some(other) => {
-            eprintln!("brain: '{other}' is not a command");
+            eprintln!("brain: unknown command '{other}'");
             usage();
             std::process::exit(1);
         }
@@ -71,9 +83,9 @@ fn gui(args: &[String]) -> Result<()> {
     // loads the driver.
     let renderer = gpu::Renderer::from_text(&config.renderer);
     match gpu::select(renderer) {
-        gpu::Renderer::Nvidia => eprintln!("brain: the window is drawn by the NVIDIA card"),
-        gpu::Renderer::Intel => eprintln!("brain: the window is drawn by the Intel iGPU"),
-        gpu::Renderer::Auto => eprintln!("brain: the window follows the session's renderer"),
+        gpu::Renderer::Nvidia => eprintln!("brain: NVIDIA renderer"),
+        gpu::Renderer::Intel => eprintln!("brain: Intel renderer"),
+        gpu::Renderer::Auto => eprintln!("brain: using the session renderer"),
     }
 
     // the page to open on: "brain gui --page logs"
@@ -82,7 +94,7 @@ fn gui(args: &[String]) -> Result<()> {
             Some(tab) => tab,
             None => {
                 eprintln!("brain: '{name}' is not a page");
-                eprintln!("brain: the pages are: profiles, models, requests, logs, doctor");
+                eprintln!("Choose profiles, models, requests, logs or doctor");
                 std::process::exit(1);
             }
         },
@@ -119,18 +131,16 @@ fn gui(args: &[String]) -> Result<()> {
 
                 // the box the log page filters with
                 let filter = cx.new(|cx: &mut Context<InputState>| {
-                    InputState::new(window, cx).placeholder("Search")
+                    InputState::new(window, cx).placeholder("Search logs")
                 });
                 cx.new(|cx: &mut Context<app::Brain>| {
-                    let mut brain = match app::Brain::new(config.clone(), filter, tab) {
+                    match app::Brain::new(config.clone(), filter, tab, cx) {
                         Ok(brain) => brain,
                         Err(e) => {
                             eprintln!("brain: {e}");
                             std::process::exit(1);
                         }
-                    };
-                    brain.wire(cx);
-                    brain
+                    }
                 })
             })
             .detach_and_log_err(cx);
@@ -167,49 +177,50 @@ impl Cli {
     fn vision(&self) -> bool {
         match self.info.server.as_ref() {
             Some(srv) => srv.vision,
-            None => self.config.vision,
+            None => {
+                self.config.vision
+                    && self
+                        .config
+                        .profile_mmproj_model(self.serve_profile())
+                        .is_some()
+            }
         }
-    }
-
-    /// How many reply tokens opencode may ask for.
-    fn opencode_output(&self) -> u32 {
-        self.config.opencode_output(self.serve_profile())
     }
 }
 
 fn usage() {
     println!(
         "\
-brain - the local LLM server on your own GPU
+brain — RustingStrata monitor
 
-  brain                     open the window
-  brain gui --page logs     open the window on that page
-  brain serve               start the server (the default profile)
-  brain serve --context 32K start it with another context
-  brain stop                stop the server
-  brain status              what the server is doing right now
-  brain profiles            the context profiles and their measured speeds
-  brain models              the models, the adapters and the draft head
-  brain sync                write the running context into the opencode config
+  brain                      Open the desktop app
+  brain gui --page <name>    Open profiles, models, requests, logs or doctor
+  brain serve                Start the default profile
+  brain serve --context 32K  Start with a different context
+  brain stop                 Stop the server
+  brain status               Show server state, memory and throughput
+  brain doctor               Run system checks
+  brain profiles             List profiles and benchmarks
+  brain models               List model files, adapters and draft heads
+  brain sync                 Update OpenCode limits and input types
 
-  --context <n>   the context length: 16K, 32K, 64K, 96K, 128K (or a number)
-  --effort <e>    the reasoning effort: none, off, minimal, low, medium,
-                  high, xhigh, max
-  --kv <f>        the KV cache format: f16, q8, q4, q2
-  --chunk <n>     the prefill chunk in tokens
-  --model <m>     the model to run: a name or a path to a .gguf file
-  --lora <a>      load an adapter (a name or a path); may be given twice
-  --no-lora       load no adapter at all
-  --lora-scale <f> how strong the adapters are (1 is the full strength)
-  --mtp           use the MTP draft head
-  --no-mtp        leave out the MTP draft head (frees about 135 MB of VRAM,
-                  and the answers come out a little slower)
-  --mtp-drafts <n>  how many tokens the draft head writes ahead
-  --vision        load the vision projector, so the server can read a
-                  picture (the encoder stays in the RAM, it costs no VRAM)
-  --no-vision     start without the projector
-  --save          make this profile the one 'brain serve' uses from now on
-  --dry-run       print what would be started and stop
+Options for brain serve
+
+  --context <n>     Profile name or context size, e.g. Q4-64K or 65536
+  --effort <e>      none, off, minimal, low, medium, high, xhigh or max
+  --kv <format>     KV cache format, e.g. f16, q8, q4 or q2
+  --chunk <n>       Prefill chunk size in tokens
+  --model <file>    Model name or GGUF path
+  --lora <file>     Adapter name or path. Repeat to combine adapters.
+  --no-lora         Disable adapters
+  --lora-scale <f>  Adapter strength from 0 to 2
+  --mtp             Enable the MTP draft head
+  --no-mtp          Disable MTP
+  --mtp-drafts <n>  Draft tokens per step
+  --vision          Enable image input using the CPU projector
+  --no-vision       Disable image input
+  --save            Save overrides to the chosen profile
+  --dry-run         Show launch settings without starting a server
 "
     );
 }
@@ -228,27 +239,13 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
     if has_flag(args, "--no-vision") {
         vision = false;
     }
-    if vision && cli.config.mmproj_model().is_none() {
-        eprintln!("brain: there is no projector file next to the model");
-        eprintln!(
-            "brain: it would be an mmproj-*.gguf in {}",
-            cli.config.models_dir
-        );
-        std::process::exit(1);
-    }
-
     // ---- the model --------------------------------------------------------
     if let Some(value) = flag(args, "--model").or_else(|| flag(args, "-m")) {
         match find_model(cli, &value) {
-            Some(path) => {
-                if path != config.model {
-                    println!("the model: {}", model_name(&path));
-                }
-                config.model = path;
-            }
+            Some(path) => config.model = path,
             None => {
-                eprintln!("brain: '{value}' is not a model we know");
-                eprintln!("brain: the ones we have are:");
+                eprintln!("brain: unknown model '{value}'");
+                eprintln!("Available options");
                 for m in cli.config.found() {
                     if m.kind == crate::models::Kind::Base {
                         eprintln!("  {}", m.name);
@@ -275,8 +272,8 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                 }
             }
             None => {
-                eprintln!("brain: '{value}' is not an adapter we know");
-                eprintln!("brain: the ones we have are:");
+                eprintln!("brain: unknown adapter '{value}'");
+                eprintln!("Available options");
                 for a in cli.config.found_adapters() {
                     eprintln!("  {}", a.name);
                 }
@@ -290,9 +287,9 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
     }
     if let Some(value) = flag(args, "--lora-scale") {
         match value.parse::<f64>() {
-            Ok(scale) => config.lora_scale = scale.clamp(0.0, 2.0),
-            Err(_) => {
-                eprintln!("brain: '{value}' is not a strength");
+            Ok(scale) if scale.is_finite() => config.lora_scale = scale.clamp(0.0, 2.0),
+            _ => {
+                eprintln!("brain: invalid adapter strength '{value}'");
                 std::process::exit(1);
             }
         }
@@ -304,7 +301,6 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
     }
     if has_flag(args, "--no-mtp") {
         config.mtp = false;
-        profile.mtp = false;
     }
     if let Some(value) = flag(args, "--mtp-drafts") {
         match value.parse::<u32>() {
@@ -318,18 +314,10 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
 
     if let Some(value) = flag(args, "--context").or_else(|| flag(args, "-c")) {
         match cli.config.profile_for_context(&value) {
-            Some(p) => {
-                if p.ctx != profile.ctx {
-                    println!(
-                        "the {} profile: ctx {} · kv {} · chunk {}",
-                        p.name, p.ctx, p.kv, p.chunk
-                    );
-                }
-                profile = p;
-            }
+            Some(p) => profile = p,
             None => {
-                eprintln!("brain: '{value}' is not a context we know");
-                eprintln!("brain: the ones we have are:");
+                eprintln!("brain: unknown profile or context size '{value}'");
+                eprintln!("Available options");
                 for p in &cli.config.profiles {
                     eprintln!("  {:<6} ctx {}", p.name, p.ctx);
                 }
@@ -337,11 +325,30 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             }
         }
     }
+    if flag(args, "--model").or_else(|| flag(args, "-m")).is_some() {
+        profile.model = None;
+    }
+    if has_flag(args, "--lora") || has_flag(args, "--no-lora") {
+        profile.lora = None;
+    }
+    if vision && config.profile_mmproj_model(&profile).is_none() {
+        anyhow::ensure!(
+            !has_flag(args, "--vision"),
+            "No mmproj file in {}",
+            config.models_dir
+        );
+        vision = false;
+    }
+    if has_flag(args, "--mtp") {
+        profile.mtp = true;
+    }
     if let Some(effort) = flag(args, "--effort") {
         profile.effort = effort;
     }
     if let Some(kv) = flag(args, "--kv") {
         profile.kv = kv;
+        profile.k = None;
+        profile.v = None;
     }
     if has_flag(args, "--no-mtp") {
         profile.mtp = false;
@@ -350,7 +357,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         match chunk.parse::<u32>() {
             Ok(n) => profile.chunk = n,
             Err(_) => {
-                eprintln!("brain: '{chunk}' is not a chunk size");
+                eprintln!("brain: invalid prefill chunk size '{chunk}'");
                 std::process::exit(1);
             }
         }
@@ -358,11 +365,11 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
 
     if has_flag(args, "--dry-run") {
         println!(
-            "would start the {} profile:\n  ctx {} · kv {} · chunk {} · effort {}",
+            "Profile {}\n  ctx {} · kv {} · chunk {} · effort {}",
             profile.name, profile.ctx, profile.kv, profile.chunk, profile.effort
         );
-        println!("  model: {}", model_name(&config.model_path()));
-        let loras = config.active_loras();
+        println!("  model: {}", config.profile_model_id(&profile));
+        let loras = config.profile_lora(&profile);
         if loras.is_empty() {
             println!("  lora: none");
         } else {
@@ -386,7 +393,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             } else {
                 "off"
             },
-            match config.mtp_model() {
+            match config.profile_mtp_model(&profile) {
                 Some(m) => format!(
                     " ({})",
                     std::path::Path::new(&m)
@@ -394,26 +401,35 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default()
                 ),
-                None => " (there is no head file)".to_string(),
+                None => " (file missing)".to_string(),
             }
         );
-        match (vision, config.mmproj_model()) {
-            (true, Some(p)) => println!("  vision: {p} (the encoder stays in the RAM)"),
-            (true, None) => println!("  vision: asked for, but there is no projector file"),
-            (false, Some(_)) => println!("  vision: off - the model cannot see pictures"),
-            (false, None) => println!("  vision: off - there is no projector file"),
+        match (vision, config.profile_mmproj_model(&profile)) {
+            (true, Some(p)) => println!("  vision: {p} (CPU)"),
+            (true, None) => println!("  vision: projector missing"),
+            (false, Some(_)) => println!("  vision: off"),
+            (false, None) => println!("  vision: off (no projector)"),
         }
         if !profile.works {
-            println!("  but this format does not run on this card");
+            println!("  Unsupported KV format on this GPU");
         }
         return Ok(());
     }
 
     if !profile.works {
-        eprintln!("brain: the {} KV does not run on this card", profile.kv);
-        eprintln!("brain: its CUDA kernels never finish compiling here.");
-        eprintln!("brain: use one of the Q2, Q4 or Q8 profiles instead.");
+        eprintln!("brain: unsupported KV format {} on this GPU", profile.kv);
         std::process::exit(1);
+    }
+
+    anyhow::ensure!(
+        std::path::Path::new(&config.profile_model(&profile)).is_file(),
+        "Missing model file. Use --model or update ~/.config/brain/config.toml"
+    );
+
+    if has_flag(args, "--save")
+        && let Some(saved) = config.profiles.iter_mut().find(|p| p.name == profile.name)
+    {
+        *saved = profile.clone();
     }
 
     // a server that runs another profile has to go first: the context
@@ -423,63 +439,44 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         // the projector is part of what the server is: a server without it
         // cannot read a picture, so it has to be restarted for it. The same
         // goes for the model, the adapters and the draft head.
-        let the_same = running.as_deref() == Some(profile.name.as_str())
-            && srv.vision == vision
-            && srv.model.as_deref()
-                == Some(
-                    crate::models::first_shard(std::path::Path::new(
-                        &config.profile_model(&profile),
-                    ))
-                    .as_str(),
-                )
-            && srv.mtp == config.mtp_enabled(&profile)
-            && srv.lora == config.profile_lora(&profile);
+        let the_same = srv.matches(&config, &profile, vision);
         if the_same {
-            println!(
-                "the server is already running on this profile (pid {})",
-                srv.pid
-            );
+            println!("Already running (PID {})", srv.pid);
             // what runs is what is remembered, so the next start comes back
             // to this state
             remember(&mut config, &profile, vision);
             return Ok(());
         }
         println!(
-            "the server runs on {} - stopping it and switching to {}",
+            "Switching from {} to {}",
             running.as_deref().unwrap_or("another profile"),
             profile.name
         );
-        server::stop();
-    }
-
-    if has_flag(args, "--save") {
-        if let Err(e) = cli.config.save_profile(&profile) {
-            eprintln!("brain: could not save the config: {e}");
-        } else {
-            println!("the {} profile is now the default", profile.name);
-        }
+        server::stop_pid(srv.pid)?;
     }
 
     let pid = server::start(&config, &profile, vision)?;
     println!(
-        "started the {} profile (pid {pid})\n  ctx {} · kv {} · chunk {} · effort {}\n  model {}\n  http://{}/\n  the model takes about a minute to load\n  the log: {}",
+        "Starting {} (PID {pid})\n  ctx {} · kv {} · chunk {} · effort {}\n  model {}\n  http://{}/\n  log {}",
         profile.name,
         profile.ctx,
         profile.kv,
         profile.chunk,
         profile.effort,
-        model_name(&config.model_path()),
+        config.profile_model_id(&profile),
         config.addr,
         config.log_file
     );
     // opencode has to know the new context, or it cuts the prompt short
     let output = config.opencode_output(&profile);
-    match opencode::sync(profile.ctx, output, vision, &config.model_id()) {
-        Ok(()) => println!(
-            "  opencode now allows {} tokens\n  and a reply of up to {output} tokens",
-            profile.ctx
-        ),
-        Err(e) => println!("  opencode was not updated: {e}"),
+    match opencode::sync(
+        profile.ctx,
+        output,
+        vision,
+        &config.profile_model_id(&profile),
+    ) {
+        Ok(()) => println!("  OpenCode · {} context · {output} output", profile.ctx),
+        Err(e) => println!("  OpenCode sync failed. {e}"),
     }
     // what runs is what is remembered, so the next start - of the app or of
     // the server - comes back to this state
@@ -493,15 +490,10 @@ fn remember(config: &mut Config, profile: &Profile, vision: bool) {
     config.serve_profile = profile.name.clone();
     config.vision = vision;
     if let Err(e) = config.save() {
-        println!("  the settings were not remembered: {e}");
+        println!("  Failed to save settings. {e}");
         return;
     }
-    println!("  {} is now the profile", profile.name);
-    println!(
-        "  the vision projector is {}",
-        if vision { "on" } else { "off" }
-    );
-    println!("  the model is {}", model_name(&config.model_path()));
+    println!("  Default profile · {}", profile.name);
 }
 
 /// Tell opencode which context the server runs with, how long a reply may
@@ -516,11 +508,29 @@ fn sync(cli: &Cli) -> Result<()> {
         std::process::exit(1);
     };
     let image = cli.vision();
-    let output = cli.opencode_output();
-    match opencode::sync(ctx, output, image, &cli.config.model_id()) {
+    let profile = cli
+        .info
+        .server
+        .as_ref()
+        .and_then(|srv| srv.profile.as_deref())
+        .and_then(|name| cli.config.profile(name))
+        .unwrap_or_else(|| cli.serve_profile());
+    let output = cli.config.opencode_output(profile);
+    let model = cli
+        .info
+        .server
+        .as_ref()
+        .and_then(|s| s.model.as_deref())
+        .map(|path| crate::models::name_of(std::path::Path::new(path)))
+        .unwrap_or_else(|| cli.config.profile_model_id(profile));
+    match opencode::sync(ctx, output, image, &model) {
         Ok(()) => println!(
-            "opencode now allows {ctx} tokens\n  and a reply of up to {output} tokens\n  and knows the model takes {}",
-            if image { "pictures too" } else { "text only" }
+            "OpenCode · {ctx} context · {output} output · {}",
+            if image {
+                "text and images"
+            } else {
+                "text only"
+            }
         ),
         Err(e) => {
             eprintln!("brain: {e}");
@@ -532,47 +542,49 @@ fn sync(cli: &Cli) -> Result<()> {
 
 /// Stop the server.
 fn stop() -> Result<()> {
-    if server::stop() {
-        println!("the server is stopped");
+    if server::stop()? {
+        println!("Server stopped");
     } else {
-        println!("no server was running");
+        println!("Server already stopped");
     }
     Ok(())
 }
 
 /// What the server is doing, in one screen of text.
 fn status(cli: &Cli) -> Result<()> {
+    let stats = stats::fetch(&cli.config.addr);
     match &cli.info.server {
-        Some(srv) => {
-            println!(
-                "the server runs (pid {}) on the {} profile",
-                srv.pid,
-                srv.profile.clone().unwrap_or_else(|| "custom".into())
-            );
-        }
-        None => {
-            println!("no server is running");
-        }
+        Some(srv) => println!(
+            "Server running · PID {} · {}",
+            srv.pid,
+            srv.profile.as_deref().unwrap_or("Custom")
+        ),
+        None if stats.is_some() => println!("Server responding at {}", cli.config.addr),
+        None => println!("Server offline"),
     }
-    // the card, whatever the server is doing: the memory that is there
-    // for the model, and what the driver holds back
     if cli.info.vram_usable() > 0 {
-        let mut line = format!(
-            "  card       {} of {} free for the model",
-            crate::sys::mib(cli.info.vram_free()),
-            crate::sys::mib(cli.info.vram_usable())
-        );
-        if cli.info.vram_reserved > 0 {
-            line.push_str(&format!(
-                " ({} MiB are held by the driver for itself)",
-                cli.info.vram_reserved
-            ));
-        }
-        println!("{line}");
-    }
-    if let Some(st) = stats::fetch(&cli.config.addr) {
         println!(
-            "  model      {}\n  context    {}\n  device     {} ({})\n  vram       {} of {}\n  experts    {} on the card · {} on the cpu\n  requests   {} · {} prompt tokens · {} reply tokens\n  up         {}",
+            "  GPU        {} free of {} usable · {} MiB reserved",
+            crate::sys::mib(cli.info.vram_free()),
+            crate::sys::mib(cli.info.vram_usable()),
+            cli.info.vram_reserved
+        );
+    }
+    if let Some(st) = stats {
+        if st.busy && !st.loading && !st.unloaded {
+            use server::log::{Progress, Reader};
+            let mut reader = Reader::default();
+            reader.poll(&cli.config.log_file);
+            match reader.progress() {
+                Progress::Prefill(rate) if st.live_tokens == 0 => {
+                    println!("  live       prefill {rate:.1} tok/s")
+                }
+                Progress::Decode(rate) => println!("  live       decode {rate:.1} tok/s"),
+                _ => println!("  live       {} generated tokens", st.live_tokens),
+            }
+        }
+        println!(
+            "  model      {}\n  context    {}\n  device     {} ({})\n  vram       {} of {}\n  experts    {} GPU · {} CPU\n  requests   {} · {} prompt tokens · {} reply tokens\n  uptime     {}",
             st.model,
             st.ctx,
             st.device,
@@ -588,7 +600,7 @@ fn status(cli: &Cli) -> Result<()> {
         );
         if let Some(r) = st.recent.last() {
             println!(
-                "  last       {} tokens at {:.1} tok/s decode, {:.0} tok/s prefill",
+                "  last       {} tokens · {:.1} tok/s decode · {:.1} tok/s prefill",
                 r.completion_tokens,
                 r.decode_tok_s(),
                 r.prefill_tok_s()
@@ -637,7 +649,7 @@ fn list_profiles(cli: &Cli) {
 
 /// The models, the adapters and the draft head that are on disk.
 fn list_models(cli: &Cli) {
-    println!("the models in {}", cli.config.models_dir);
+    println!("Models · {}", cli.config.models_dir);
     for m in cli.config.found() {
         let kind = match m.kind {
             crate::models::Kind::Base => "model",
@@ -651,15 +663,15 @@ fn list_models(cli: &Cli) {
             m.size as f64 / 1073741824.0
         );
     }
-    println!("\nthe adapters in {}", cli.config.lora_dir);
+    println!("\nAdapters · {}", cli.config.lora_dir);
     for a in cli.config.found_adapters() {
         println!("  {:<52} {:>8.0} MiB", a.name, a.size as f64 / 1048576.0);
     }
     let active = cli.config.active_loras();
     if active.is_empty() {
-        println!("\nno adapter is loaded");
+        println!("\nNo adapters selected");
     } else {
-        println!("\nthe loaded adapters (x{})", cli.config.lora_scale);
+        println!("\nSelected adapters (×{})", cli.config.lora_scale);
         for path in active {
             let name = std::path::Path::new(&path)
                 .file_stem()
@@ -675,6 +687,34 @@ fn list_models(cli: &Cli) {
 // ---------------------------------------------------------------------------
 
 /// Is the flag in the list?
+fn validate_options(command: &str, args: &[String]) -> Result<()> {
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        match (command, option.as_str()) {
+            (
+                "serve",
+                "--dry-run" | "--save" | "--vision" | "--no-vision" | "--mtp" | "--no-mtp"
+                | "--no-lora",
+            ) => continue,
+            ("gui", "--page" | "-p")
+            | (
+                "serve",
+                "--context" | "-c" | "--model" | "-m" | "--effort" | "--kv" | "--chunk" | "--lora"
+                | "--lora-scale" | "--mtp-drafts",
+            ) => {
+                anyhow::ensure!(
+                    args.next().is_some_and(
+                        |v| !v.is_empty() && (!v.starts_with('-') || v.parse::<f64>().is_ok())
+                    ),
+                    "{option} requires a value"
+                );
+            }
+            _ => anyhow::bail!("Unexpected argument '{option}' for brain {command}"),
+        }
+    }
+    Ok(())
+}
+
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
@@ -704,24 +744,31 @@ fn flags(args: &[String], name: &str) -> Vec<String> {
     out
 }
 
+// The server starts in HOME, and saved paths must work from any directory.
+fn launch_file(value: &str) -> Option<String> {
+    let path = std::path::absolute(value).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    path.into_os_string().into_string().ok()
+}
+
 /// A model we know: by path, or by name.
 fn find_model(cli: &Cli, value: &str) -> Option<String> {
-    let path = std::path::Path::new(value);
-    if path.exists() {
-        return Some(value.to_string());
+    if let Some(path) = launch_file(value) {
+        return Some(path);
     }
     cli.config
         .found()
         .into_iter()
-        .find(|m| m.name == value)
+        .find(|m| m.name == value && m.kind == models::Kind::Base)
         .map(|m| m.path.to_string_lossy().to_string())
 }
 
 /// An adapter we know: by path, or by name.
 fn find_adapter(cli: &Cli, value: &str) -> Option<String> {
-    let path = std::path::Path::new(value);
-    if path.exists() {
-        return Some(value.to_string());
+    if let Some(path) = launch_file(value) {
+        return Some(path);
     }
     cli.config
         .found_adapters()
@@ -730,10 +777,44 @@ fn find_adapter(cli: &Cli, value: &str) -> Option<String> {
         .map(|a| a.path.to_string_lossy().to_string())
 }
 
-/// The name of a model file, without the folder and without the suffix.
-fn model_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_stem()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_launch_files_survive_a_change_of_directory() {
+        let path = launch_file("./Cargo.toml").unwrap();
+        assert_eq!(
+            std::path::Path::new(&path),
+            std::path::absolute("Cargo.toml").unwrap()
+        );
+        assert!(launch_file(".").is_none());
+    }
+
+    #[test]
+    fn validate_cli_before_changing_servers() {
+        for line in [
+            "--dryrun",
+            "--context",
+            "--chunk --dry-run",
+            "--lora --save",
+        ] {
+            let args = line
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            assert!(validate_options("serve", &args).is_err());
+        }
+        assert!(validate_options("stop", &["--dry-run".into()]).is_err());
+        let valid = [
+            "-c",
+            "64K",
+            "--chunk",
+            "0",
+            "--lora",
+            "my file",
+            "--dry-run",
+        ];
+        assert!(validate_options("serve", &valid.map(String::from)).is_ok());
+    }
 }

@@ -1,9 +1,9 @@
-//! The doctor: whether this machine can run the model.
+//! Hardware, server and OpenCode diagnostics.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Styled, div, px};
-use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{Disableable, Icon};
 use gpui_kit_assets::IconName;
 
 use crate::app::Brain;
@@ -13,8 +13,8 @@ use crate::theme;
 pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     app.update_doctor();
 
-    let checks = app.doctor.clone();
-    let (passed, warned, failed) = counts(&checks);
+    let checks = &app.doctor;
+    let (passed, warned, failed) = counts(checks);
 
     let summary = div()
         .flex()
@@ -42,10 +42,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ));
 
     let body: AnyElement = if checks.is_empty() {
-        widgets::empty(
-            IconName::Stethoscope,
-            "the checks are running - they take a moment",
-        )
+        widgets::empty(IconName::Stethoscope, "Checking system…")
     } else {
         div()
             .flex()
@@ -65,7 +62,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .px_2()
                     .py(px(8.))
                     .rounded(px(theme::RADIUS_TAG))
-                    .bg(theme::surface_raised())
+                    .border_b_1()
+                    .border_color(theme::border_soft())
                     .child(widgets::sign_badge(sign, color))
                     .child(
                         div()
@@ -73,7 +71,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap_1()
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -103,18 +101,21 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     };
 
     let panel = widgets::panel_with(
-        "The checks",
-        Some("each check runs a command on this machine".into()),
+        "System checks",
+        None,
         Some(
             Button::new("run-doctor")
                 .secondary()
                 .compact()
-                .shadow(theme::hard_shadow())
+                .disabled(app.doctor_pending)
                 .icon(Icon::new(IconName::RefreshCw))
-                .label("Run again")
+                .label(if app.doctor_pending {
+                    "Checking…"
+                } else {
+                    "Run again"
+                })
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.doctor_at = None;
-                    this.doctor_pending = false;
                     this.update_doctor();
                     cx.notify();
                 }))

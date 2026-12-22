@@ -4,12 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// One way to run the server.
-///
-/// The profiles are the whole point of the tool: the 4 GB card cannot hold
-/// a long KV cache and the expert cache at the same time, so every context
-/// length is a different trade. The measured speeds are the numbers we got
-/// on this machine, so the choice is made with facts.
+/// Server settings and benchmark results for one context size.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     /// the key of the profile, like "Q2-160K"
@@ -97,6 +92,17 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn display_note(&self) -> &str {
+        match self.note.as_str() {
+            "with the draft head"
+            | "the smallest context, with the draft head"
+            | "without the draft head, so the card has the room" => "",
+            "the most context the card takes" => "Largest tested context",
+            "the quickest decode" => "Fastest measured decode",
+            note => note,
+        }
+    }
+
     /// The name the user sees: Q2-160K-24tps-90.0%
     ///
     /// A profile the tuner made carries its speed in the name already, so
@@ -303,7 +309,7 @@ impl Default for Config {
                     decode_tok_s: 38.2,
                     quality_pct: 97.4,
                     works: true,
-                    note: "the smallest context, with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-16K-0".into(),
@@ -321,7 +327,7 @@ impl Default for Config {
                     decode_tok_s: 30.3,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-32K".into(),
@@ -339,7 +345,7 @@ impl Default for Config {
                     decode_tok_s: 38.3,
                     quality_pct: 97.4,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-32K-0".into(),
@@ -357,7 +363,7 @@ impl Default for Config {
                     decode_tok_s: 30.2,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-48K".into(),
@@ -375,7 +381,7 @@ impl Default for Config {
                     decode_tok_s: 38.2,
                     quality_pct: 97.4,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-48K-0".into(),
@@ -393,7 +399,7 @@ impl Default for Config {
                     decode_tok_s: 30.0,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-64K".into(),
@@ -411,7 +417,7 @@ impl Default for Config {
                     decode_tok_s: 37.6,
                     quality_pct: 97.4,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-64K-0".into(),
@@ -429,7 +435,7 @@ impl Default for Config {
                     decode_tok_s: 30.0,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-96K".into(),
@@ -447,7 +453,7 @@ impl Default for Config {
                     decode_tok_s: 37.4,
                     quality_pct: 97.4,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-96K-0".into(),
@@ -465,7 +471,7 @@ impl Default for Config {
                     decode_tok_s: 29.5,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-128K".into(),
@@ -483,7 +489,7 @@ impl Default for Config {
                     decode_tok_s: 37.2,
                     quality_pct: 97.4,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-128K-0".into(),
@@ -501,7 +507,7 @@ impl Default for Config {
                     decode_tok_s: 29.2,
                     quality_pct: 97.4,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q2-160K-0".into(),
@@ -519,7 +525,7 @@ impl Default for Config {
                     decode_tok_s: 29.1,
                     quality_pct: 97.4,
                     works: true,
-                    note: "the most context the card takes".into(),
+                    note: "Largest tested context".into(),
                 },
                 Profile {
                     name: "Q4-16K".into(),
@@ -537,7 +543,7 @@ impl Default for Config {
                     decode_tok_s: 39.1,
                     quality_pct: 100.0,
                     works: true,
-                    note: "the quickest decode".into(),
+                    note: "Fastest measured decode".into(),
                 },
                 Profile {
                     name: "Q4-16K-0".into(),
@@ -555,7 +561,7 @@ impl Default for Config {
                     decode_tok_s: 30.9,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-32K".into(),
@@ -573,7 +579,7 @@ impl Default for Config {
                     decode_tok_s: 38.6,
                     quality_pct: 100.0,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-32K-0".into(),
@@ -591,7 +597,7 @@ impl Default for Config {
                     decode_tok_s: 30.5,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-48K".into(),
@@ -609,7 +615,7 @@ impl Default for Config {
                     decode_tok_s: 37.9,
                     quality_pct: 100.0,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-48K-0".into(),
@@ -627,7 +633,7 @@ impl Default for Config {
                     decode_tok_s: 30.2,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-64K".into(),
@@ -645,7 +651,7 @@ impl Default for Config {
                     decode_tok_s: 37.5,
                     quality_pct: 100.0,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-64K-0".into(),
@@ -663,7 +669,7 @@ impl Default for Config {
                     decode_tok_s: 30.2,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-96K".into(),
@@ -681,7 +687,7 @@ impl Default for Config {
                     decode_tok_s: 37.5,
                     quality_pct: 100.0,
                     works: true,
-                    note: "with the draft head".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-96K-0".into(),
@@ -699,7 +705,7 @@ impl Default for Config {
                     decode_tok_s: 29.1,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
                 Profile {
                     name: "Q4-128K-0".into(),
@@ -717,7 +723,7 @@ impl Default for Config {
                     decode_tok_s: 29.1,
                     quality_pct: 100.0,
                     works: true,
-                    note: "without the draft head, so the card has the room".into(),
+                    note: String::new(),
                 },
             ],
         }
@@ -736,7 +742,7 @@ fn parse_tokens_decimal(value: &str) -> Option<u32> {
     };
     let number: f64 = digits.trim().parse().ok()?;
     let tokens = number * multiplier as f64;
-    if tokens <= 0.0 {
+    if !tokens.is_finite() || tokens.round() < 1. || tokens.round() > u32::MAX as f64 {
         return None;
     }
     Some(tokens.round() as u32)
@@ -758,7 +764,7 @@ fn parse_tokens(value: &str) -> Option<u32> {
     };
     let number: f64 = digits.trim().parse().ok()?;
     let tokens = number * multiplier as f64;
-    if tokens <= 0.0 {
+    if !tokens.is_finite() || tokens.round() < 1. || tokens.round() > u32::MAX as f64 {
         return None;
     }
     Some(tokens.round() as u32)
@@ -769,28 +775,17 @@ impl Config {
         PathBuf::from(format!("{}/.config/brain/config.toml", home()))
     }
 
-    /// The profiles in the config file.
-    ///
-    /// The table in the file is the one that counts, so a hand-made change
-    /// is picked up while the app is open. Only the profiles are taken: the
-    /// rest of the config belongs to the app that is running.
+    /// Reload the whole profile table or leave the current one intact.
     pub fn profiles_from_file() -> Vec<Profile> {
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
-            return Vec::new();
-        };
-        let Ok(file) = text.parse::<toml::Table>() else {
-            return Vec::new();
-        };
-        let Some(tables) = file.get("profiles").and_then(|p| p.as_array()) else {
-            return Vec::new();
-        };
-        tables
-            .iter()
-            .filter_map(|t| {
-                let text = toml::to_string(t).ok()?;
-                toml::from_str::<Profile>(&text).ok()
-            })
-            .collect()
+        #[derive(Deserialize)]
+        struct Table {
+            profiles: Vec<Profile>,
+        }
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|text| toml::from_str::<Table>(&text).ok())
+            .map(|table| table.profiles)
+            .unwrap_or_default()
     }
 
     /// Read ~/.config/brain/config.toml, falling back to the built-in
@@ -803,26 +798,23 @@ impl Config {
             let _ = std::fs::write(&path, toml::to_string_pretty(&cfg)?);
             return Ok(cfg);
         }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(toml::from_str(&text).unwrap_or_else(|e| {
-                eprintln!(
-                    "brain: {} is invalid ({e}), using the defaults",
-                    path.display()
-                );
-                Config::default()
-            })),
+        // A parse error must never trigger migration writes to the original file.
+        let loaded = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(toml::from_str::<Config>(&text)?));
+        match loaded {
+            Ok(mut cfg) => {
+                cfg.fill_in_the_gaps();
+                Ok(cfg)
+            }
             Err(e) => {
                 eprintln!(
-                    "brain: cannot read {} ({e}), using the defaults",
+                    "brain: could not load {} ({e}). Using defaults.",
                     path.display()
                 );
                 Ok(Config::default())
             }
         }
-        .map(|mut cfg| {
-            cfg.fill_in_the_gaps();
-            cfg
-        })
     }
 
     /// An older config file has no effort and no measured speeds: fill them
@@ -834,7 +826,6 @@ impl Config {
     fn fill_in_the_gaps(&mut self) {
         let defaults = Config::default();
         let mut changed = false;
-        let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
         for p in self.profiles.iter_mut() {
             let Some(d) = defaults.profile(&p.name) else {
                 continue;
@@ -880,8 +871,8 @@ impl Config {
         }
         // an old file points at a model that is not there any more, so the
         // model is looked for again when the file is gone
-        if !text.contains("lora_dir") {
-            self.lora_dir = defaults.lora_dir.clone();
+        if self.lora_dir.is_empty() {
+            self.lora_dir = default_lora_dir(&self.models_dir);
             changed = true;
         }
         if self.model.is_empty() || !std::path::Path::new(&self.model).exists() {
@@ -893,12 +884,6 @@ impl Config {
         }
 
         // ---- the adapters -------------------------------------------------
-        // an old file has no list at all: no adapter is loaded, the same as
-        // the defaults
-        if !text.contains("lora =") {
-            self.lora = defaults.lora.clone();
-            changed = true;
-        }
         // an adapter whose file is gone is taken off the list
         let before = self.lora.len();
         self.lora
@@ -1000,8 +985,8 @@ impl Config {
 
     /// Remember this profile as the one the server runs with.
     pub fn set_serve_profile(&mut self, name: &str) -> Result<()> {
-        self.serve_profile = name.to_string();
-        self.save()
+        let old = std::mem::replace(&mut self.serve_profile, name.to_string());
+        self.save().inspect_err(|_| self.serve_profile = old)
     }
 
     /// Remember whether the server should load the vision projector.
@@ -1040,23 +1025,13 @@ impl Config {
         self.save()
     }
 
-    /// Make this profile the one the server starts with.
-    pub fn save_profile(&self, profile: &Profile) -> Result<()> {
-        let mut cfg = self.clone();
-        for p in cfg.profiles.iter_mut() {
-            if p.name == profile.name {
-                *p = profile.clone();
-            }
-        }
-        cfg.serve_profile = profile.name.clone();
-        cfg.save()
-    }
-
     /// Which profile is a running server using? (matched on its flags)
-    pub fn profile_of(&self, ctx: u32, kv: &str, chunk: u32) -> Option<&Profile> {
+    pub fn profile_of(&self, ctx: u32, kv: &str, chunk: u32, mtp: bool) -> Option<&Profile> {
+        // Several profiles differ only in whether they use the draft head.
         self.profiles
             .iter()
-            .find(|p| p.ctx == ctx && p.kv == kv && p.chunk == chunk)
+            .filter(|p| p.ctx == ctx && p.kv == kv && p.chunk == chunk)
+            .min_by_key(|p| (p.mtp != mtp, p.name != self.serve_profile))
     }
 
     /// How many reply tokens opencode may ask for on this profile.
@@ -1090,42 +1065,6 @@ impl Config {
             return "model".to_string();
         };
         crate::models::group_name(name)
-    }
-
-    /// The family of the model: its name without the quantisation.
-    pub fn model_family(&self) -> String {
-        let id = self.model_id();
-        for q in [
-            "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0", "Q4_0", "F16", "BF16",
-        ] {
-            if let Some(rest) = id.strip_suffix(q)
-                && rest.ends_with('-')
-            {
-                return rest.trim_end_matches('-').to_string();
-            }
-        }
-        id
-    }
-
-    /// The MTP draft head that belongs to the model.
-    ///
-    /// The heads are named after the model they belong to, so the one that
-    /// carries the family of the model is the one that fits.
-    pub fn mtp_model(&self) -> Option<String> {
-        let found = self.found();
-        let head = crate::models::mtp_for(&found, &self.model_family())?;
-        Some(head.path.to_string_lossy().to_string())
-    }
-
-    /// The vision projector, if there is one.
-    ///
-    /// The model itself has no vision tower: the picture comes from a
-    /// separate projector file next to it (mmproj-*.gguf). Without it the
-    /// server refuses an image with "image input needs --mmproj".
-    pub fn mmproj_model(&self) -> Option<String> {
-        let found = self.found();
-        let projector = crate::models::mmproj_for(&found, &self.model_family())?;
-        Some(projector.path.to_string_lossy().to_string())
     }
 
     /// The adapters that are loaded.
@@ -1210,6 +1149,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_mtp_variants() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.profile_of(32768, "q4", 512, true).unwrap().name,
+            "Q4-32K"
+        );
+        assert_eq!(
+            cfg.profile_of(32768, "q4", 512, false).unwrap().name,
+            "Q4-32K-0"
+        );
+    }
 
     #[test]
     fn the_output_limit_follows_the_context() {

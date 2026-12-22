@@ -1,5 +1,7 @@
 //! Starting and stopping the RustingStrata server.
 
+pub mod log;
+
 use crate::config::{Config, Profile};
 use anyhow::{Context, Result};
 use std::fs::OpenOptions;
@@ -146,66 +148,43 @@ fn spawn_detached(mut cmd: Command) -> Result<u32> {
     Ok(pid)
 }
 
-/// Ask the server to stop. It finishes the request that is in flight and
-/// frees the card before it goes.
-pub fn ask_to_stop() {
-    signal(&["-TERM"]);
-}
-
-/// Make the server go now, without waiting for the request in flight.
-pub fn kill() {
-    signal(&["-KILL"]);
-}
-
-/// Send a signal to every server that is running.
-///
-/// Only the servers are signalled: rustingstrata has other commands, and
-/// a calibration or a benchmark of the user's is not ours to kill.
-fn signal(flags: &[&str]) {
-    for pid in crate::sys::server_pids() {
-        let _ = Command::new("kill")
-            .arg(flags[0])
+/// Stop only the process the user selected. Never escalate a signal to a
+/// replacement server that started while the old one was unloading.
+pub fn stop_pid(pid: u32) -> Result<()> {
+    for (signal, attempts, ms) in [("-TERM", 30, 500), ("-KILL", 40, 250)] {
+        if !crate::sys::server_pids().contains(&pid) {
+            return Ok(());
+        }
+        let status = Command::new("kill")
+            .arg(signal)
             .arg(pid.to_string())
-            .status();
+            .status()?;
+        anyhow::ensure!(
+            status.success() || !crate::sys::server_pids().contains(&pid),
+            "Failed to send {signal} to PID {pid}"
+        );
+        for _ in 0..attempts {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            if !crate::sys::server_pids().contains(&pid) {
+                return Ok(());
+            }
+        }
     }
+    anyhow::bail!("Server PID {pid} is still running")
 }
 
-/// Stop a running server and wait until the card is free again.
-///
-/// The server unloads the model before it exits, which takes a moment. If
-/// it takes too long it is killed: the driver frees the VRAM either way.
-pub fn stop() -> bool {
-    let running = crate::sys::server_pid().is_some();
-    if !running {
-        return false;
+pub fn stop() -> Result<bool> {
+    let pids = crate::sys::server_pids();
+    for &pid in &pids {
+        stop_pid(pid)?;
     }
-    ask_to_stop();
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if crate::sys::server_pid().is_none() {
-            return true;
-        }
-    }
-    kill();
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        if crate::sys::server_pid().is_none() {
-            return true;
-        }
-    }
-    true
+    Ok(!pids.is_empty())
 }
 
 /// The last lines of the server log.
 pub fn tail(path: &str, lines: usize) -> Vec<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    let mut all: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-    if all.len() > lines {
-        all = all.split_off(all.len() - lines);
-    }
+    let mut all = log::Reader::default().poll(path).lines;
+    all.drain(..all.len().saturating_sub(lines));
     all
 }
 

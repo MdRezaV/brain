@@ -1,14 +1,9 @@
-//! The pieces the pages are built from.
-//!
-//! Every page is put together from these, so the panels, the numbers and the
-//! little marks look the same wherever they show up. Everything here is small:
-//! the window is a toolkit, not a wall of cards.
+//! Shared controls, pixel art and charts.
 
-use gpui::AnimationExt;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, PathBuilder, Pixels,
-    Point, SharedString, SpringAnimation, SpringConfig, Styled, Window, canvas, div, px,
+    AnyElement, App, Bounds, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString,
+    Styled, Window, canvas, div, fill, point, px, size,
 };
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
@@ -16,7 +11,7 @@ use gpui_kit_assets::IconName;
 use crate::theme;
 
 /// The size every interface icon is drawn at.
-pub const ICON: f32 = 14.;
+pub const ICON: f32 = 16.;
 
 /// A panel with a title bar and a body.
 pub fn panel(
@@ -47,20 +42,20 @@ pub fn panel_with(
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
-        .shadow(theme::hard_shadow())
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .px_3()
-                .h(px(32.))
+                .h(px(40.))
                 .flex_shrink_0()
                 .border_b_1()
-                .border_color(theme::border_soft())
+                .border_color(theme::border())
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(14.))
+                        .truncate()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .child(title),
@@ -83,7 +78,7 @@ pub fn panel_with(
                 // the body scrolls on its own: the title bar of the panel
                 // stays where it is, and only the writing below it moves
                 .id(body_id)
-                .p_4()
+                .p_3()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -93,7 +88,7 @@ pub fn panel_with(
         )
 }
 
-/// A number with the label under it. Small enough to sit in a row.
+/// Metric label and value.
 pub fn figure(
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
@@ -112,7 +107,7 @@ pub fn figure(
         )
         .child(
             div()
-                .text_size(px(15.))
+                .text_size(px(16.))
                 .font_family(theme::MONO)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
@@ -127,7 +122,7 @@ pub fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>) -> imp
         .items_center()
         .justify_between()
         .gap_4()
-        .py(px(3.))
+        .py(px(4.))
         .border_b_1()
         .border_color(theme::border_soft())
         .child(
@@ -147,8 +142,7 @@ pub fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>) -> imp
         )
 }
 
-/// A quiet piece of meta text. It is not a pill: it is a line of small
-/// writing that says what the thing is.
+/// Secondary text.
 pub fn tag(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(px(12.))
@@ -157,7 +151,7 @@ pub fn tag(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// The lamp: the one mark that says something is running.
+/// Square status indicator.
 pub fn lamp(color: Hsla) -> impl IntoElement {
     div().size(px(6.)).bg(color).flex_shrink_0()
 }
@@ -269,38 +263,100 @@ pub enum Sign {
     Fail,
 }
 
-/// A picture made of squares.
-///
-/// The cells are the filled squares of the grid and the grid is `n` squares
-/// wide. The picture is `size` pixels across, so every square is a whole
-/// number of pixels and the edges stay sharp.
-pub fn pixels(cells: &[(u8, u8)], n: u8, size: f32, color: Hsla) -> impl IntoElement {
-    let cells = cells.to_vec();
-    let unit = size / n as f32;
+/// Ten logical pixels per side, drawn at 2x in the navigation rail.
+pub fn nav_icon(tab: super::Tab, color: Hsla) -> impl IntoElement {
+    use super::Tab;
+    let rows: [u16; 10] = match tab {
+        Tab::Profiles => [
+            0b0011000000,
+            0b1111111111,
+            0b0011000000,
+            0b0000001100,
+            0b1111111111,
+            0b0000001100,
+            0b0001100000,
+            0b1111111111,
+            0b0001100000,
+            0,
+        ],
+        Tab::Models => [
+            0b0010110100,
+            0b0111111110,
+            0b1100000011,
+            0b0101111010,
+            0b1101001011,
+            0b1101001011,
+            0b0101111010,
+            0b1100000011,
+            0b0111111110,
+            0b0010110100,
+        ],
+        Tab::Requests => [
+            0,
+            0b0001000000,
+            0b0001100000,
+            0b0010100100,
+            0b0010100110,
+            0b1110111011,
+            0b0000011000,
+            0b0000010000,
+            0b0000010000,
+            0,
+        ],
+        Tab::Logs => [
+            0b1111111111,
+            0b1000000001,
+            0b1010000001,
+            0b1001000001,
+            0b1000100001,
+            0b1001000001,
+            0b1010011101,
+            0b1000000001,
+            0b1111111111,
+            0,
+        ],
+        Tab::Doctor => [
+            0b0001111000,
+            0b0110000110,
+            0b0100000010,
+            0b1000110001,
+            0b1001111001,
+            0b1001111001,
+            0b1000110001,
+            0b0100000010,
+            0b0110000110,
+            0b0001111000,
+        ],
+    };
     canvas(
-        move |_bounds, _window, _cx| (cells.clone(), unit),
-        move |bounds, (cells, unit), window, _cx| {
-            let unit = px(unit);
-            for (x, y) in cells {
-                let x0 = bounds.origin.x + x as f32 * unit;
-                let y0 = bounds.origin.y + y as f32 * unit;
-                let mut square = PathBuilder::fill();
-                square.add_polygon(
-                    &[
-                        Point::new(x0, y0),
-                        Point::new(x0 + unit, y0),
-                        Point::new(x0 + unit, y0 + unit),
-                        Point::new(x0, y0 + unit),
-                    ],
-                    true,
-                );
-                if let Ok(p) = square.build() {
-                    window.paint_path(p, color);
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for (y, row) in rows.iter().enumerate() {
+                for x in 0..10 {
+                    if row & (1 << (9 - x)) != 0 {
+                        let origin = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
+                        window.paint_quad(fill(Bounds::new(origin, size(px(2.), px(2.))), color));
+                    }
                 }
             }
         },
     )
-    .size(px(size))
+    .size(px(20.))
+}
+
+/// Render a grid of whole pixel cells without path antialiasing.
+fn pixels(cells: &'static [(u8, u8)], n: u8, width: f32, color: Hsla) -> impl IntoElement {
+    let unit = px(width / n as f32);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for &(x, y) in cells {
+                let origin = bounds.origin + point(unit * x as f32, unit * y as f32);
+                window.paint_quad(fill(Bounds::new(origin, size(unit, unit)), color));
+            }
+        },
+    )
+    .size(px(width))
 }
 
 /// The mark of the app, drawn at the size it is wanted.
@@ -330,11 +386,7 @@ pub fn sign_badge(which: Sign, color: Hsla) -> impl IntoElement {
         .child(sign(which, color))
 }
 
-/// A switch that sweeps: a track with a square knob that slides across it.
-///
-/// The kit's switch is a rounded track with a round thumb, and with square
-/// corners that is a smudge. This one is drawn in pixels, and the knob
-/// travels from one end of the track to the other when it is turned on.
+/// Square switch with a fixed two-pixel inset.
 pub fn pixel_switch(
     id: impl Into<ElementId>,
     checked: bool,
@@ -353,18 +405,7 @@ pub fn pixel_switch(
         theme::text_dim()
     });
 
-    // the knob sweeps: the spring keeps its speed when the switch is turned
-    // back before it has finished travelling. A switch that has just been
-    // drawn starts where it belongs, so only a turn is a sweep.
-    let knob = knob.with_spring(
-        "knob",
-        SpringAnimation::new(SpringConfig::new(300., 30., 1.)).to(px(if checked {
-            RIGHT
-        } else {
-            LEFT
-        })),
-        |el, x| el.left(x),
-    );
+    let knob = knob.left(px(if checked { RIGHT } else { LEFT }));
 
     div()
         .id(id)
@@ -389,7 +430,7 @@ pub fn pixel_switch(
         .child(knob)
 }
 
-/// An empty state: a line that says there is nothing here yet.
+/// Empty state.
 pub fn empty(icon: IconName, text: impl Into<SharedString>) -> AnyElement {
     div()
         .flex()
@@ -397,11 +438,11 @@ pub fn empty(icon: IconName, text: impl Into<SharedString>) -> AnyElement {
         .items_center()
         .justify_center()
         .gap_3()
-        .py(px(24.))
+        .py(px(12.))
         .w_full()
         .child(
             Icon::new(icon)
-                .size(px(18.))
+                .size(px(ICON))
                 .text_color(theme::text_muted()),
         )
         .child(
@@ -427,6 +468,7 @@ pub enum Col {
 /// A cell of a table head.
 pub fn th(width: Col, text: impl Into<SharedString>) -> AnyElement {
     let cell = div()
+        .truncate()
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_muted())
@@ -445,6 +487,7 @@ pub fn th(width: Col, text: impl Into<SharedString>) -> AnyElement {
 /// A cell of a table, in the machine font so the columns line up.
 pub fn td(width: Col, text: impl Into<SharedString>, color: Hsla) -> AnyElement {
     let cell = div()
+        .truncate()
         .font_family(theme::MONO)
         .text_size(px(12.))
         .text_color(color)
@@ -480,104 +523,128 @@ pub fn rate(tok_s: f64) -> String {
     format!("{tok_s:.1} tok/s")
 }
 
-// ---- the two drawn things -----------------------------------------------
+pub fn optional_rate(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".into(), rate)
+}
 
-/// The trace of the live speed: the one chart of the window.
-///
-/// It sits on a muted grid, the area under it is a quiet wash of the accent
-/// and the line itself is the accent. Nothing else in the window is drawn.
-pub fn trace(values: Vec<f32>, color: Hsla, height: f32) -> impl IntoElement {
-    let draw = values.clone();
-    canvas(
-        move |bounds, _window, _cx| {
-            let max = draw.iter().copied().fold(0.0f32, f32::max);
-            let span = if max > 0.0 { max * 1.2 } else { 1.0 };
-            let step = bounds.size.width / (draw.len().saturating_sub(1) as f32).max(1.0);
-            let points: Vec<Point<Pixels>> = draw
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let x = bounds.origin.x + step * i as f32;
-                    let t = (v / span).clamp(0.0, 1.0);
-                    let y = bounds.origin.y + bounds.size.height - t * bounds.size.height;
-                    Point::new(x, y)
-                })
-                .collect();
-            (points, bounds)
-        },
-        move |_bounds, (points, bounds), window, _cx| {
-            let bottom = bounds.origin.y + bounds.size.height;
-            let top = bounds.origin.y;
-
-            // the grid: three quiet lines that say what the height means
-            for step in 0..3 {
-                let y = top + bounds.size.height * (step as f32 / 2.0);
-                let mut line = PathBuilder::stroke(px(1.));
-                line.move_to(Point::new(bounds.origin.x, y));
-                line.line_to(Point::new(bounds.origin.x + bounds.size.width, y));
-                if let Ok(p) = line.build() {
-                    window.paint_path(p, theme::border());
+/// A fixed 60-second grid. Each column represents one second. The two
+/// phases have separate scales because prefill can be much faster.
+pub fn live_rate(
+    label: &'static str,
+    current: Option<f64>,
+    values: [f32; super::live::SECONDS],
+    color: Hsla,
+) -> impl IntoElement {
+    let peak = values.iter().copied().fold(0.0f32, f32::max);
+    let value = current.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
+    let chart = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let mut rect = |x: f32, y: f32, w: f32, h: f32, tint| {
+                let origin = bounds.origin + point(px(x), px(y));
+                window.paint_quad(fill(Bounds::new(origin, size(px(w), px(h))), tint));
+            };
+            for i in 0..=4 {
+                rect(
+                    ((width - 1.) * i as f32 / 4.).round(),
+                    0.,
+                    1.,
+                    height,
+                    theme::border_soft(),
+                );
+            }
+            for i in 0..=2 {
+                rect(
+                    0.,
+                    ((height - 1.) * i as f32 / 2.).round(),
+                    width,
+                    1.,
+                    theme::border(),
+                );
+            }
+            let step = width / values.len() as f32;
+            for (i, &v) in values.iter().enumerate() {
+                if v <= 0. {
+                    continue;
                 }
-            }
-
-            if points.len() < 2 {
-                return;
-            }
-
-            // the line steps down the way a screen of pixels draws a line:
-            // across, then down, never across and down at the same time
-            let mut steps: Vec<Point<Pixels>> = Vec::with_capacity(points.len() * 2);
-            steps.push(points[0]);
-            for point in &points[1..] {
-                let last = *steps.last().unwrap();
-                steps.push(Point::new(point.x, last.y));
-                steps.push(*point);
-            }
-
-            // the area under the line: the quiet parts stay quiet, so the
-            // shape reads as the bursts of work and not as a rule
-            let mut fill = PathBuilder::fill();
-            fill.move_to(steps[0]);
-            for point in &steps[1..] {
-                fill.line_to(*point);
-            }
-            fill.line_to(Point::new(bounds.origin.x + bounds.size.width, bottom));
-            fill.line_to(Point::new(bounds.origin.x, bottom));
-            fill.close();
-            if let Ok(p) = fill.build() {
-                window.paint_path(p, color.alpha(0.14));
-            }
-
-            // the line itself
-            let mut stroke = PathBuilder::stroke(px(1.5));
-            stroke.move_to(steps[0]);
-            for point in &steps[1..] {
-                stroke.line_to(*point);
-            }
-            if let Ok(p) = stroke.build() {
-                window.paint_path(p, color);
-            }
-
-            // the last point, so the eye knows where it is now: a square of
-            // pixels, like everything else in here
-            let last = points[points.len() - 1];
-            let mut dot = PathBuilder::fill();
-            dot.add_polygon(
-                &[
-                    Point::new(last.x - px(3.), last.y - px(3.)),
-                    Point::new(last.x + px(3.), last.y - px(3.)),
-                    Point::new(last.x + px(3.), last.y + px(3.)),
-                    Point::new(last.x - px(3.), last.y + px(3.)),
-                ],
-                true,
-            );
-            if let Ok(p) = dot.build() {
-                window.paint_path(p, color);
+                let x = (step * i as f32).round();
+                let w = ((step * (i + 1) as f32).round() - x - 1.).max(1.);
+                let h = ((height - 4.) * v / peak / 2.).round().max(1.) * 2.;
+                rect(x, height - h, w, h, color.alpha(0.4));
+                rect(x, height - h, w, 2., color);
             }
         },
     )
-    .h(px(height))
     .w_full()
+    .h(px(36.));
+
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w(px(108.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(lamp(color))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::text_dim())
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .text_color(if current.is_some() {
+                                    color
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(value),
+                        )
+                        .child(div().mt(px(8.)).child(tag("tok/s"))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(chart)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(tag(if peak > 0. {
+                            format!("Peak {peak:.1}")
+                        } else {
+                            "Peak —".into()
+                        }))
+                        .child(tag("60 s")),
+                ),
+        )
 }
 
 /// One piece of the card's memory.
@@ -596,7 +663,7 @@ pub fn meter(total: u64, parts: Vec<Part>) -> impl IntoElement {
     let bar = div()
         .flex()
         .w_full()
-        .h(px(8.))
+        .h(px(12.))
         .rounded(px(theme::RADIUS_TAG))
         .overflow_hidden()
         .bg(theme::border_soft())
@@ -618,7 +685,7 @@ pub fn meter(total: u64, parts: Vec<Part>) -> impl IntoElement {
                 .text_size(px(12.))
                 .font_family(theme::MONO)
                 .text_color(theme::text_muted())
-                .child(format!("{} MiB in all", count(total))),
+                .child(format!("{} MiB total", count(total))),
         )
         .children(
             parts

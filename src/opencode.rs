@@ -1,24 +1,4 @@
-//! Keeping the opencode configuration in step with the server.
-//!
-//! opencode refuses a prompt that is longer than the context its model
-//! allows, so the limit in opencode.json has to follow the context the
-//! server was started with. When the server runs on a 160k profile and
-//! opencode still thinks the model has 32k, the agent quietly loses the
-//! beginning of every conversation.
-//!
-//! The second thing opencode has to know is what the model can take. The
-//! model on this card is a text model and there is no vision projector
-//! next to it, so the server refuses an image with "image input needs
-//! --mmproj". opencode has to be told that before it sends one, which is
-//! what `capabilities.input` is for.
-//!
-//! The third thing is how long a reply may be. opencode sends the output
-//! limit as max_tokens, and the reasoning tokens come out of the same
-//! budget. A cap that is too small cuts a tool call in the middle of its
-//! arguments: the server ends with "length", opencode cannot parse the
-//! arguments and throws the call away. The limit has to follow the
-//! profile, so the same number that goes with the context goes with the
-//! output.
+//! Keep the Strata provider in OpenCode aligned with the running server.
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -70,24 +50,7 @@ fn model() -> Option<Value> {
     models.as_object()?.values().next().cloned()
 }
 
-/// Set the context the opencode model allows, how long a reply may be, what
-/// the model can take, and the name it goes by.
-///
-/// Only these things change: everything else in the file stays as it was,
-/// key order included.
-///
-/// `image` says whether the server has a vision projector. Without one
-/// the model cannot look at a picture, and opencode has to know that
-/// before it sends one.
-///
-/// `output` is the most reply tokens opencode may ask for. It is sent as
-/// max_tokens, and the reasoning tokens are taken out of the same budget,
-/// so a cap that is too small leaves no room for the arguments of a tool
-/// call.
-///
-/// `model_id` is the name the server answers to. opencode sends the name
-/// of the model in the request, so when another model is loaded the name
-/// has to follow it.
+/// Update the Strata model without changing other providers.
 pub fn sync(ctx: u32, output: u32, image: bool, model_id: &str) -> Result<()> {
     let path = config_path();
     let text =
@@ -95,6 +58,19 @@ pub fn sync(ctx: u32, output: u32, image: bool, model_id: &str) -> Result<()> {
     let mut json: Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
 
+    update_model(&mut json, ctx, output, image, model_id)?;
+    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&json)?))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+fn update_model(
+    json: &mut Value,
+    ctx: u32,
+    output: u32,
+    image: bool,
+    model_id: &str,
+) -> Result<()> {
     let models = json
         .get_mut("providers")
         .and_then(|p| p.get_mut("strata"))
@@ -102,50 +78,72 @@ pub fn sync(ctx: u32, output: u32, image: bool, model_id: &str) -> Result<()> {
         .and_then(|m| m.as_object_mut())
         .context("opencode has no strata provider")?;
 
-    // the first model is the one that is changed
-    let Some(first) = models.keys().next().cloned() else {
-        anyhow::bail!("opencode has no model to change");
+    // The first entry is active. Reuse an existing target if present so
+    // switching profiles never overwrites a second model with the same ID.
+    let first = models
+        .keys()
+        .next()
+        .cloned()
+        .context("No Strata models in OpenCode")?;
+    let target = if model_id.is_empty() {
+        first.as_str()
+    } else {
+        model_id
     };
-    let Some(model) = models.get_mut(&first) else {
-        anyhow::bail!("opencode has no model to change");
+    let source = if models.contains_key(target) {
+        target
+    } else {
+        first.as_str()
     };
-    if !model.is_object() {
-        anyhow::bail!("opencode has no model to change");
-    }
-    let obj = model.as_object_mut().expect("an object");
+    let obj = models
+        .get_mut(source)
+        .and_then(Value::as_object_mut)
+        .context("Invalid Strata model")?;
 
-    // the context the model allows
-    let limit = obj
-        .entry("limit")
-        .or_insert_with(|| Value::Object(Default::default()));
-    if limit.is_object() {
-        limit["context"] = Value::from(ctx);
-        // how long a reply may be: opencode sends this as max_tokens
-        limit["output"] = Value::from(output);
-    }
+    let limit = obj.entry("limit").or_insert_with(|| serde_json::json!({}));
+    anyhow::ensure!(limit.is_object(), "Invalid OpenCode model limit");
+    limit["context"] = Value::from(ctx);
+    limit["output"] = Value::from(output);
 
-    // what the model can take: a picture only when the server has the
-    // projector for it
     let caps = obj
         .entry("capabilities")
-        .or_insert_with(|| Value::Object(Default::default()));
-    if caps.is_object() {
-        let caps = caps.as_object_mut().expect("an object");
-        let mut input = vec![Value::from("text")];
-        if image {
-            input.push(Value::from("image"));
-        }
-        caps.insert("input".into(), Value::Array(input));
-        caps.insert("output".into(), Value::Array(vec![Value::from("text")]));
-    }
+        .or_insert_with(|| serde_json::json!({}));
+    anyhow::ensure!(caps.is_object(), "Invalid OpenCode model capabilities");
+    caps["input"] = if image {
+        serde_json::json!(["text", "image"])
+    } else {
+        serde_json::json!(["text"])
+    };
+    caps["output"] = serde_json::json!(["text"]);
 
-    // the name of the model follows the model that runs
-    if !model_id.is_empty() && model_id != first {
-        let moved = models.remove(&first).expect("the model");
-        models.insert(model_id.to_string(), moved);
+    if target != first {
+        let model = models
+            .shift_remove(source)
+            .context("Missing Strata model")?;
+        models.shift_insert(0, target.to_string(), model);
     }
-
-    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&json)?))
-        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn switching_to_an_existing_model_preserves_both_entries() {
+        let mut config = json!({"providers":{"strata":{"models":{
+            "first":{"label":"keep"},"second":{"label":"active"}
+        }}}});
+        update_model(&mut config, 65536, 16384, true, "second").unwrap();
+        let models = &config["providers"]["strata"]["models"];
+        assert_eq!(models.as_object().unwrap().keys().next().unwrap(), "second");
+        assert_eq!(models["first"], json!({"label":"keep"}));
+        assert_eq!(models["second"]["label"], "active");
+        assert_eq!(models["second"]["limit"]["context"], 65536);
+        assert_eq!(
+            models["second"]["capabilities"]["input"],
+            json!(["text", "image"])
+        );
+    }
 }
