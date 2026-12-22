@@ -289,7 +289,9 @@ for the scripts.
 | `Q4-64K-0` | 65536 | q4 | 512 | off | 398 tok/s | 30.2 tok/s | 100.0% |
 | `Q4-96K` | 98304 | q4 | 256 | on | 259 tok/s | 37.5 tok/s | 100.0% |
 | `Q4-96K-0` | 98304 | q4 | 512 | off | 397 tok/s | 29.1 tok/s | 100.0% |
-| `Q4-128K-0` | 131072 | q4 | 256 | off | 259 tok/s | 29.1 tok/s | 100.0% |
+| `Q4-128K-0` | 131072 | q4 | 128 | off | 259 tok/s | 29.1 tok/s | 100.0% |
+
+The rates above for `Q4-128K-0` were measured with a 256-token chunk. The profile now uses 128 tokens per chunk to fit the 4 GB RTX 3050 with 328 MiB reserved. Existing profiles keep their saved chunk size.
 
 ## Build
 

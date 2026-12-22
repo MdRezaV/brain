@@ -713,7 +713,7 @@ impl Default for Config {
                     kv: "q4".into(),
                     k: None,
                     v: None,
-                    chunk: 256,
+                    chunk: 128,
                     effort: "high".into(),
                     output: None,
                     mtp: false,
@@ -723,7 +723,7 @@ impl Default for Config {
                     decode_tok_s: 29.1,
                     quality_pct: 100.0,
                     works: true,
-                    note: String::new(),
+                    note: "Rates measured with chunk 256. Chunk 128 fits the 4 GB RTX 3050.".into(),
                 },
             ],
         }
@@ -775,17 +775,25 @@ impl Config {
         PathBuf::from(format!("{}/.config/brain/config.toml", home()))
     }
 
-    /// Reload the whole profile table or leave the current one intact.
-    pub fn profiles_from_file() -> Vec<Profile> {
+    /// Re-read profiles before launching or saving a selection. The CLI may
+    /// have edited the file while the window was open.
+    pub fn reload_profiles(&mut self, selected: &str) -> Result<usize> {
+        self.replace_profiles(&std::fs::read_to_string(Self::path())?, selected)
+    }
+
+    fn replace_profiles(&mut self, text: &str, selected: &str) -> Result<usize> {
         #[derive(Deserialize)]
         struct Table {
             profiles: Vec<Profile>,
         }
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| toml::from_str::<Table>(&text).ok())
-            .map(|table| table.profiles)
-            .unwrap_or_default()
+        let table: Table = toml::from_str(text)?;
+        let index = table
+            .profiles
+            .iter()
+            .position(|p| p.name == selected)
+            .with_context(|| format!("Profile {selected} is missing from config.toml"))?;
+        self.profiles = table.profiles;
+        Ok(index)
     }
 
     /// Read ~/.config/brain/config.toml, falling back to the built-in
@@ -1149,6 +1157,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_picks_up_chunk_changes_and_preserves_selection_by_name() {
+        let mut cfg = Config::default();
+        let name = "Q4-128K-0";
+        let mut disk = cfg.clone();
+        disk.profiles.reverse();
+        assert_eq!(disk.profile(name).unwrap().chunk, 128);
+        cfg.profiles
+            .iter_mut()
+            .find(|p| p.name == name)
+            .unwrap()
+            .chunk = 256;
+        let index = cfg
+            .replace_profiles(&toml::to_string(&disk).unwrap(), name)
+            .unwrap();
+        assert_eq!(cfg.profiles[index].name, name);
+        assert_eq!(cfg.profiles[index].chunk, 128);
+        assert!(cfg.replace_profiles("profiles = []", name).is_err());
+        assert_eq!(cfg.profiles[index].name, name);
+    }
 
     #[test]
     fn distinguishes_mtp_variants() {

@@ -229,16 +229,23 @@ impl Brain {
         self.info.server.as_ref()?.profile.as_deref()
     }
 
-    fn refresh(&mut self) {
-        let fresh = Config::profiles_from_file();
-        if !fresh.is_empty() {
-            self.selected = fresh
-                .iter()
-                .position(|p| p.name == self.config.serve_profile)
-                .unwrap_or(0);
-            self.config.profiles = fresh;
-            self.reveal_profile = true;
+    fn reload_profiles(&mut self) -> bool {
+        let name = self.profile().name.clone();
+        match self.config.reload_profiles(&name) {
+            Ok(index) => {
+                self.selected = index;
+                self.reveal_profile = true;
+                true
+            }
+            Err(e) => {
+                self.say(format!("Could not reload profiles. {e}"), false);
+                false
+            }
         }
+    }
+
+    fn refresh(&mut self) {
+        self.reload_profiles();
         self.models = self.config.found();
         self.adapters = self.config.found_adapters();
         self.doctor_at = None;
@@ -267,7 +274,7 @@ impl Brain {
     }
 
     fn start_server(&mut self) {
-        if self.stopping {
+        if self.stopping || !self.reload_profiles() {
             return;
         }
         let profile = self.profile().clone();
@@ -347,6 +354,13 @@ impl Brain {
             return;
         };
         let name = profile.name.clone();
+        if !self.reload_profiles() {
+            return;
+        }
+        let Some(index) = self.config.profiles.iter().position(|p| p.name == name) else {
+            self.say(format!("Profile {name} was removed"), false);
+            return;
+        };
         if let Err(e) = self.config.set_serve_profile(&name) {
             self.say(format!("Could not save profile. {e}"), false);
             return;
