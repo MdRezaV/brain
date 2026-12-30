@@ -30,7 +30,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     };
     let model = server - adapters;
     let free = app.info.vram_free();
-    let free_color = if free < 512 {
+    let reserve = app.config.vram_margin_mb;
+    let warn_floor = reserve.max(512);
+    let free_color = if free < warn_floor {
         theme::warn()
     } else {
         theme::ok()
@@ -90,7 +92,13 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .mt(px(8.))
                                 .child("MiB free"),
                         ),
-                ),
+                )
+                .when(reserve > 0, |d| {
+                    d.child(widgets::tag(format!(
+                        "Reserve {} MiB",
+                        widgets::count(reserve)
+                    )))
+                }),
         )
         .child(div().flex_1().min_w_0().child(widgets::meter(
             total,
@@ -196,6 +204,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     m.shards_label(),
                                 )),
                         ),
+                )
+                .when(
+                    crate::server::Engine::for_model(&m.path) == crate::server::Engine::LlamaServer,
+                    |d| d.child(widgets::tag("llama.cpp")),
                 )
                 .when(!m.quant().is_empty(), |d| d.child(widgets::tag(m.quant())))
                 .when(picked || live, |d| {
@@ -373,6 +385,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         Some(m) => format!("CPU · {}", m.name),
         None => "No mmproj file found".into(),
     };
+    let opencode_note = if app.opencode_active {
+        "Active · reverts on stop"
+    } else if app.config.opencode_auto && app.pending_opencode.is_some() {
+        "Waiting for server ready…"
+    } else if app.config.opencode_auto {
+        "Configure on ready · revert on stop"
+    } else {
+        "Off · manual brain sync"
+    };
 
     let switches = widgets::panel(
         "Model options",
@@ -464,7 +485,532 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             cx.notify();
                         }),
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_2()
+                    .py(px(8.))
+                    .rounded(px(theme::RADIUS_TAG))
+                    .bg(theme::surface_raised())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child("OpenCode auto-config"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family(theme::MONO)
+                                    .truncate()
+                                    .text_color(theme::text_muted())
+                                    .child(opencode_note),
+                            ),
+                    )
+                    .child(widgets::pixel_switch(
+                        "opencode-auto",
+                        app.config.opencode_auto,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.toggle_opencode_auto();
+                            cx.notify();
+                        }),
+                    )),
             ),
+    );
+
+    let sampling = app.config.sampling.clone();
+    let step_opt_f64 = |id: &'static str,
+                        label: &'static str,
+                        value: Option<f64>,
+                        default_val: f64,
+                        step: f64,
+                        min: f64,
+                        max: f64,
+                        getter: fn(&crate::config::SamplingConfig) -> Option<f64>,
+                        setter: fn(&mut crate::config::SamplingConfig, Option<f64>),
+                        cx: &mut Context<Brain>| {
+        let text = value
+            .map(crate::config::SamplingConfig::format_f64)
+            .unwrap_or_else(|| "Auto".into());
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_TAG))
+            .bg(theme::surface_raised())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_dim())
+                    .truncate()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(widgets::chip(
+                        format!("samp-{id}-auto"),
+                        "Auto",
+                        value.is_none(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_sampling(format!("{label}: Auto (GGUF default)"), |s| {
+                                setter(s, None);
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new(format!("samp-{id}-down"))
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Minus))
+                            .accessibility_label(format!("Decrease {label}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let base = getter(&this.config.sampling).unwrap_or(default_val);
+                                let next = ((base - step) * 100.0).round() / 100.0;
+                                let clamped = next.clamp(min, max);
+                                let shown = crate::config::SamplingConfig::format_f64(clamped);
+                                this.update_sampling(format!("{label}: {shown}"), |s| {
+                                    setter(s, Some(clamped));
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_center()
+                            .text_size(px(12.))
+                            .font_family(theme::MONO)
+                            .text_color(if value.is_some() {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(text),
+                    )
+                    .child(
+                        Button::new(format!("samp-{id}-up"))
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Plus))
+                            .accessibility_label(format!("Increase {label}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let base = getter(&this.config.sampling).unwrap_or(default_val);
+                                let next = ((base + step) * 100.0).round() / 100.0;
+                                let clamped = next.clamp(min, max);
+                                let shown = crate::config::SamplingConfig::format_f64(clamped);
+                                this.update_sampling(format!("{label}: {shown}"), |s| {
+                                    setter(s, Some(clamped));
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    let top_k_row = {
+        let value = sampling.top_k;
+        let text = value
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "Auto".into());
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_TAG))
+            .bg(theme::surface_raised())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_dim())
+                    .child("Top-K"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(widgets::chip(
+                        "samp-topk-auto",
+                        "Auto",
+                        value.is_none(),
+                        cx.listener(|this, _, _, cx| {
+                            this.update_sampling("Top-K: Auto (GGUF default)", |s| {
+                                s.top_k = None;
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new("samp-topk-down")
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Minus))
+                            .accessibility_label("Decrease Top-K")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let base = this.config.sampling.top_k.unwrap_or(20);
+                                let next = base.saturating_sub(5);
+                                this.update_sampling(format!("Top-K: {next}"), |s| {
+                                    s.top_k = Some(next);
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_center()
+                            .text_size(px(12.))
+                            .font_family(theme::MONO)
+                            .text_color(if value.is_some() {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(text),
+                    )
+                    .child(
+                        Button::new("samp-topk-up")
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Plus))
+                            .accessibility_label("Increase Top-K")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let base = this.config.sampling.top_k.unwrap_or(20);
+                                let next = (base + 5).min(200);
+                                this.update_sampling(format!("Top-K: {next}"), |s| {
+                                    s.top_k = Some(next);
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    let penalty_last_n_row = {
+        let presets: &[(&str, Option<i32>)] = &[
+            ("Auto", None),
+            ("0", Some(0)),
+            ("64", Some(64)),
+            ("128", Some(128)),
+            ("256", Some(256)),
+            ("All", Some(-1)),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_TAG))
+            .bg(theme::surface_raised())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_dim())
+                    .truncate()
+                    .child("Penalty last-N"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .children(presets.iter().map(|&(label, val)| {
+                        widgets::chip(
+                            format!("samp-lastn-{label}"),
+                            label,
+                            sampling.penalty_last_n == val,
+                            cx.listener(move |this, _, _, cx| {
+                                this.update_sampling(format!("Penalty last-N: {label}"), |s| {
+                                    s.penalty_last_n = val;
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .into_any_element()
+    };
+
+    let force_sampling_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py(px(6.))
+        .rounded(px(theme::RADIUS_TAG))
+        .bg(theme::surface_raised())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child("Force sampling"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(theme::MONO)
+                        .truncate()
+                        .text_color(theme::text_muted())
+                        .child("Ignore client request overrides"),
+                ),
+        )
+        .child(widgets::pixel_switch(
+            "samp-force",
+            sampling.force_sampling,
+            cx.listener(|this, _, _, cx| {
+                let next = !this.config.sampling.force_sampling;
+                this.update_sampling(
+                    if next {
+                        "Force sampling enabled"
+                    } else {
+                        "Force sampling disabled"
+                    },
+                    |s| s.force_sampling = next,
+                );
+                cx.notify();
+            }),
+        ))
+        .into_any_element();
+
+    let preset_qwen = crate::config::SamplingConfig {
+        temp: Some(0.6),
+        top_k: Some(20),
+        top_p: Some(0.95),
+        min_p: Some(0.0),
+        presence_penalty: Some(1.5),
+        ..crate::config::SamplingConfig::default()
+    };
+    let preset_greedy = crate::config::SamplingConfig {
+        temp: Some(0.0),
+        ..crate::config::SamplingConfig::default()
+    };
+    let preset_creative = crate::config::SamplingConfig {
+        temp: Some(1.0),
+        top_k: Some(40),
+        top_p: Some(0.95),
+        min_p: Some(0.05),
+        ..crate::config::SamplingConfig::default()
+    };
+
+    let sampling_actions = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(widgets::chip(
+            "samp-preset-auto",
+            "Auto",
+            sampling.is_auto(),
+            cx.listener(|this, _, _, cx| {
+                this.update_sampling("Sampling reset to Auto (GGUF defaults)", |s| {
+                    *s = crate::config::SamplingConfig::default();
+                });
+                cx.notify();
+            }),
+        ))
+        .child(widgets::chip(
+            "samp-preset-qwen",
+            "Qwen",
+            sampling.approx_eq(&preset_qwen),
+            cx.listener(move |this, _, _, cx| {
+                let p = preset_qwen.clone();
+                this.update_sampling("Applied Qwen sampling preset", |s| *s = p);
+                cx.notify();
+            }),
+        ))
+        .child(widgets::chip(
+            "samp-preset-greedy",
+            "Greedy",
+            sampling.approx_eq(&preset_greedy),
+            cx.listener(move |this, _, _, cx| {
+                let p = preset_greedy.clone();
+                this.update_sampling("Applied Greedy sampling preset", |s| *s = p);
+                cx.notify();
+            }),
+        ))
+        .child(widgets::chip(
+            "samp-preset-creative",
+            "Creative",
+            sampling.approx_eq(&preset_creative),
+            cx.listener(move |this, _, _, cx| {
+                let p = preset_creative.clone();
+                this.update_sampling("Applied Creative sampling preset", |s| *s = p);
+                cx.notify();
+            }),
+        ));
+
+    let sampling_left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(step_opt_f64(
+            "temp",
+            "Temperature",
+            sampling.temp,
+            0.7,
+            0.05,
+            0.0,
+            2.0,
+            |s| s.temp,
+            |s, v| s.temp = v,
+            cx,
+        ))
+        .child(step_opt_f64(
+            "think-temp",
+            "Think temp",
+            sampling.think_temp,
+            0.6,
+            0.05,
+            0.0,
+            2.0,
+            |s| s.think_temp,
+            |s, v| s.think_temp = v,
+            cx,
+        ))
+        .child(step_opt_f64(
+            "answer-temp",
+            "Answer temp",
+            sampling.answer_temp,
+            0.7,
+            0.05,
+            0.0,
+            2.0,
+            |s| s.answer_temp,
+            |s, v| s.answer_temp = v,
+            cx,
+        ))
+        .child(top_k_row)
+        .child(step_opt_f64(
+            "top-p",
+            "Top-P",
+            sampling.top_p,
+            0.95,
+            0.05,
+            0.0,
+            1.0,
+            |s| s.top_p,
+            |s, v| s.top_p = v,
+            cx,
+        ))
+        .child(step_opt_f64(
+            "min-p",
+            "Min-P",
+            sampling.min_p,
+            0.05,
+            0.01,
+            0.0,
+            1.0,
+            |s| s.min_p,
+            |s, v| s.min_p = v,
+            cx,
+        ));
+
+    let sampling_right = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(step_opt_f64(
+            "pres",
+            "Presence penalty",
+            sampling.presence_penalty,
+            1.5,
+            0.1,
+            0.0,
+            2.0,
+            |s| s.presence_penalty,
+            |s, v| s.presence_penalty = v,
+            cx,
+        ))
+        .child(step_opt_f64(
+            "freq",
+            "Frequency penalty",
+            sampling.frequency_penalty,
+            0.1,
+            0.1,
+            0.0,
+            2.0,
+            |s| s.frequency_penalty,
+            |s, v| s.frequency_penalty = v,
+            cx,
+        ))
+        .child(step_opt_f64(
+            "repeat",
+            "Repeat penalty",
+            sampling.repeat_penalty,
+            1.1,
+            0.05,
+            1.0,
+            2.0,
+            |s| s.repeat_penalty,
+            |s, v| s.repeat_penalty = v,
+            cx,
+        ))
+        .child(penalty_last_n_row)
+        .child(step_opt_f64(
+            "dry",
+            "DRY multiplier",
+            sampling.dry_multiplier,
+            0.8,
+            0.1,
+            0.0,
+            2.0,
+            |s| s.dry_multiplier,
+            |s, v| s.dry_multiplier = v,
+            cx,
+        ))
+        .child(force_sampling_row);
+
+    let sampling_panel = widgets::panel_with(
+        "Sampling parameters",
+        Some("Apply on serve & bench · Auto = GGUF default".into()),
+        Some(sampling_actions.into_any_element()),
+        div()
+            .flex()
+            .gap_3()
+            .w_full()
+            .child(sampling_left)
+            .child(sampling_right),
     );
 
     div()
@@ -472,19 +1018,31 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .flex_col()
         .gap_3()
         .p_4()
-        .size_full()
-        // Let the page scroll when the memory legend wraps on small windows.
-        .min_h(px(496.))
+        .w_full()
         .child(card)
-        .child(div().min_h(px(128.)).flex_1().child(models_panel))
+        .child(
+            div()
+                .h(px(184.))
+                .w_full()
+                .flex_shrink_0()
+                .child(models_panel),
+        )
         .child(
             div()
                 .flex()
                 .gap_3()
-                .h(px(208.))
+                .h(px(256.))
+                .w_full()
                 .flex_shrink_0()
                 .child(div().flex_1().min_w_0().child(adapters_panel))
                 .child(div().flex_1().min_w_0().child(switches)),
+        )
+        .child(
+            div()
+                .h(px(336.))
+                .w_full()
+                .flex_shrink_0()
+                .child(sampling_panel),
         )
         .into_any_element()
 }

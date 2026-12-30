@@ -142,6 +142,41 @@ pub fn kv(label: impl Into<SharedString>, value: impl Into<SharedString>) -> imp
         )
 }
 
+/// Square selectable chip control matching the pixel visual language.
+pub fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(3.))
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .bg(if active {
+            theme::accent().alpha(0.18)
+        } else {
+            theme::surface_raised()
+        })
+        .text_size(px(11.))
+        .font_family(theme::MONO)
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_dim()
+        })
+        .cursor_pointer()
+        .hover(|d| d.border_color(theme::text_dim()).text_color(theme::text()))
+        .on_click(on_click)
+        .child(label.into())
+}
+
 /// Secondary text.
 pub fn tag(text: impl Into<SharedString>) -> impl IntoElement {
     div()
@@ -279,6 +314,18 @@ pub fn nav_icon(tab: super::Tab, color: Hsla) -> impl IntoElement {
             0b0001100000,
             0,
         ],
+        Tab::Tune => [
+            0b0000110000,
+            0b0000110000,
+            0b0001111000,
+            0b0011111100,
+            0b1111001111,
+            0b1111001111,
+            0b0011111100,
+            0b0001111000,
+            0b0000110000,
+            0b0000110000,
+        ],
         Tab::Models => [
             0b0010110100,
             0b0111111110,
@@ -290,6 +337,18 @@ pub fn nav_icon(tab: super::Tab, color: Hsla) -> impl IntoElement {
             0b1100000011,
             0b0111111110,
             0b0010110100,
+        ],
+        Tab::Power => [
+            0b0000111100,
+            0b0001111000,
+            0b0011110000,
+            0b0111111110,
+            0b0111111100,
+            0b0000111000,
+            0b0001110000,
+            0b0011100000,
+            0b0110000000,
+            0b0100000000,
         ],
         Tab::Requests => [
             0,

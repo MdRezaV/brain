@@ -1,5 +1,7 @@
 //! Poll server telemetry independently of GPU probes and server shutdown.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,7 @@ use crate::config::Config;
 use crate::server::log::{Progress, Reader, Update};
 use crate::stats::Stats;
 use crate::sys::{Check, SysInfo};
+use crate::tuner::{TuneDepth, TuneEvent, TuneMode};
 
 pub enum Found {
     Sample(Instant, Option<Box<Stats>>, Progress),
@@ -16,12 +19,15 @@ pub enum Found {
     Log(Update),
     Doctor(Vec<Check>),
     Stopped(anyhow::Result<()>),
+    Tune(TuneEvent),
+    PowerApplied(anyhow::Result<String>),
 }
 
 pub enum Work {
     Refresh(Box<Config>),
     Doctor(Box<Config>),
     Stop(u32),
+    ApplyPower(Vec<String>, String),
 }
 
 pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<Work>> {
@@ -46,6 +52,9 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
                     }
                     Ok(Work::Doctor(config)) => Found::Doctor(crate::sys::doctor(&config)),
                     Ok(Work::Stop(pid)) => Found::Stopped(crate::server::stop_pid(pid)),
+                    Ok(Work::ApplyPower(cmds, ok_msg)) => Found::PowerApplied(
+                        crate::power::run_privileged_commands(&cmds).map(|()| ok_msg),
+                    ),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
@@ -88,4 +97,30 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
             }
         })?;
     Ok(work)
+}
+
+/// Spawn a cancellable background auto-tune thread that streams `TuneEvent`s back to the UI.
+pub fn start_tune(
+    config: Config,
+    mode: TuneMode,
+    depth: TuneDepth,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Found>,
+) -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("brain-tuner".into())
+        .spawn(move || {
+            let emit_tx = tx.clone();
+            let res = crate::tuner::run_tune(config, mode, depth, cancel, move |event| {
+                let _ = emit_tx.send_blocking(Found::Tune(event));
+            });
+            if let Err(e) = res {
+                let _ = tx.send_blocking(Found::Tune(TuneEvent::Finished {
+                    summary: format!("Auto-tune error: {e}"),
+                    ok: false,
+                    cancelled: false,
+                }));
+            }
+        })?;
+    Ok(())
 }

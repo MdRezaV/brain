@@ -119,6 +119,11 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// True once the server has finished loading a model and can serve requests.
+    pub fn is_ready(&self) -> bool {
+        !self.loading && !self.unloaded && !self.model.is_empty()
+    }
+
     /// Prefer longer completions to reduce the effect of per-request overhead.
     pub fn decode_rate(&self) -> f64 {
         for floor in [128, 32, 0] {
@@ -186,16 +191,89 @@ pub fn fetch(addr: &str) -> Option<Stats> {
 }
 
 /// Read the server's own state with a client of our own.
+///
+/// Tries RustingStrata's `/api/stats` first, then falls back to `llama-server`'s
+/// `/health`, `/props`, and `/slots` endpoints.
 pub fn fetch_with(client: &reqwest::blocking::Client, addr: &str) -> Option<Stats> {
     let url = format!("http://{addr}/api/stats");
-    client
-        .get(&url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()
+    if let Ok(resp) = client.get(&url).send()
+        && resp.status().is_success()
+        && let Ok(stats) = resp.json::<Stats>()
+    {
+        return Some(stats);
+    }
+    fetch_llama_server(client, addr)
+}
+
+fn fetch_llama_server(client: &reqwest::blocking::Client, addr: &str) -> Option<Stats> {
+    let health = client.get(format!("http://{addr}/health")).send().ok()?;
+    let code = health.status().as_u16();
+    if code == 503 {
+        return Some(Stats {
+            backend: "llama.cpp".into(),
+            loading: true,
+            ..Stats::default()
+        });
+    }
+    if code != 200 {
+        return None;
+    }
+
+    let mut model = String::new();
+    let mut ctx = 0u64;
+    if let Ok(resp) = client.get(format!("http://{addr}/props")).send()
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<serde_json::Value>()
+    {
+        model = json
+            .get("model_alias")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                json.get("model_path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| crate::models::name_of(std::path::Path::new(p)))
+            })
+            .unwrap_or_default();
+        ctx = json
+            .get("default_generation_settings")
+            .and_then(|v| v.get("n_ctx"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+    }
+
+    let mut busy = false;
+    let mut slots = 0u64;
+    if let Ok(resp) = client.get(format!("http://{addr}/slots")).send()
+        && resp.status().is_success()
+        && let Ok(arr) = resp.json::<Vec<serde_json::Value>>()
+    {
+        slots = arr.len() as u64;
+        busy = arr.iter().any(|s| {
+            s.get("is_processing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        if ctx == 0 {
+            ctx = arr
+                .first()
+                .and_then(|s| s.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+        }
+    }
+
+    Some(Stats {
+        backend: "llama.cpp".into(),
+        busy,
+        loading: false,
+        unloaded: false,
+        model,
+        ctx,
+        slots,
+        ..Stats::default()
+    })
 }
 
 /// Turn a number of seconds into "2d 4h" or "12m 30s".
@@ -262,6 +340,38 @@ mod tests {
         assert!(!s.busy);
         assert!(s.model.is_empty());
         assert!(serde_json::from_str::<Stats>(r#"{"busy":2}"#).unwrap().busy);
+    }
+
+    #[test]
+    fn is_ready_requires_loaded_model() {
+        let ready = Stats {
+            model: "Qwen4".into(),
+            loading: false,
+            unloaded: false,
+            ..Stats::default()
+        };
+        assert!(ready.is_ready());
+        assert!(
+            !(Stats {
+                loading: true,
+                ..ready.clone()
+            })
+            .is_ready()
+        );
+        assert!(
+            !(Stats {
+                unloaded: true,
+                ..ready.clone()
+            })
+            .is_ready()
+        );
+        assert!(
+            !(Stats {
+                model: String::new(),
+                ..ready
+            })
+            .is_ready()
+        );
     }
 
     #[test]

@@ -1,13 +1,16 @@
 //! Live throughput and launch profiles.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Hsla, IntoElement, Styled, div, px, rgb};
+use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, Styled, div, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::Input;
 use gpui_component::{Disableable, Icon};
 use gpui_kit_assets::IconName;
 
 use crate::app::{Brain, ctx_text, widgets};
+use crate::config::Profile;
 use crate::theme;
+use crate::tuner::TuneMode;
 
 /// Keep the full identifier for selection, persistence and server matching.
 pub(super) fn display_name(name: &str) -> &str {
@@ -207,7 +210,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let list_panel = div()
         .flex()
         .flex_col()
-        .w(px(324.))
+        .w(px(336.))
         .flex_shrink_0()
         .bg(theme::surface())
         .border_1()
@@ -226,7 +229,19 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .child(sort_button("sort-profile", "Profile", Order::Profile, cx))
                 .child(sort_button("sort-context", "Context", Order::Context, cx))
                 .child(sort_button("sort-prefill", "Prefill", Order::Prefill, cx))
-                .child(sort_button("sort-decode", "Decode", Order::Decode, cx)),
+                .child(sort_button("sort-decode", "Decode", Order::Decode, cx))
+                .child(
+                    Button::new("new-profile")
+                        .ghost()
+                        .compact()
+                        .icon(Icon::new(IconName::Plus))
+                        .tooltip("Create a new custom profile")
+                        .accessibility_label("New profile")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.begin_new_profile(window, cx);
+                            cx.notify();
+                        })),
+                ),
         )
         .child(
             div()
@@ -241,26 +256,112 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .children(rows),
         );
 
+    let detail: AnyElement = if let Some(draft) = app.editing_profile.clone() {
+        render_editor(app, &draft, cx)
+    } else {
+        render_detail(app, &context, &prefill, &decode, cx)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .size_full()
+        .child(strip)
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .flex_1()
+                .min_h_0()
+                .child(list_panel)
+                .child(div().flex_1().min_w_0().child(detail)),
+        )
+        .into_any_element()
+}
+
+fn render_detail(
+    app: &Brain,
+    context: &Scale,
+    prefill: &Scale,
+    decode: &Scale,
+    cx: &mut Context<Brain>,
+) -> AnyElement {
     let p = app.profile();
     let running = app.running_profile() == Some(p.name.as_str());
-    let action = app.info.server.as_ref().and_then(|srv| {
-        if srv.matches(&app.config, p, app.vision_enabled()) {
-            return None;
-        }
-        Some(
+    let profile_name = p.name.clone();
+    let ext_profile_name = p.name.clone();
+    let bench_profile_name = p.name.clone();
+    let model_ready = !app.config.profile_model(p).is_empty()
+        && std::path::Path::new(&app.config.profile_model(p)).is_file();
+
+    let mut actions = div().flex().items_center().gap_1();
+    actions = actions
+        .child(
+            Button::new("edit-profile")
+                .ghost()
+                .compact()
+                .label("Edit")
+                .tooltip("Edit all settings for this profile")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.begin_edit_profile(window, cx);
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("tune-this-profile")
+                .secondary()
+                .compact()
+                .disabled(app.tune.running || app.stopping || !model_ready)
+                .label("Tune")
+                .tooltip("Auto-tune chunks and MTP drafts for this profile")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_tune(TuneMode::SingleProfile(profile_name.clone()));
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("ext-tune-this-profile")
+                .secondary()
+                .compact()
+                .disabled(app.tune.running || app.stopping || !model_ready)
+                .label("Ext Tune")
+                .tooltip("Extended tune: keep KV, context & VRAM reserve fixed; test chunk, KV placement, MTP, PLE, Spec & CPU tuning for this profile's goal")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_tune(TuneMode::ExtendedProfile(ext_profile_name.clone()));
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("bench-this-profile")
+                .secondary()
+                .compact()
+                .disabled(app.tune.running || app.stopping || !model_ready)
+                .label("Bench")
+                .tooltip("Benchmark this profile with its current settings")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_tune(TuneMode::BenchProfile(bench_profile_name.clone()));
+                    cx.notify();
+                })),
+        );
+
+    if let Some(srv) = app.info.server.as_ref()
+        && !srv.matches(&app.config, p, app.vision_enabled())
+    {
+        actions = actions.child(
             Button::new("run-profile")
                 .primary()
                 .compact()
                 .icon(Icon::new(IconName::Play))
-                .label(if running { "Restart" } else { "Switch profile" })
+                .label(if running { "Restart" } else { "Switch" })
                 .disabled(app.stopping || !p.works)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.start_server();
                     cx.notify();
-                }))
-                .into_any_element(),
-        )
-    });
+                })),
+        );
+    }
 
     let measured = |speed: f64| widgets::optional_rate((speed > 0.).then_some(speed));
     let figures = div()
@@ -302,57 +403,123 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         (Some(k), Some(v)) => format!("K {k} · V {v}"),
         _ => p.kv.to_uppercase(),
     };
-    let detail = widgets::panel_with(
-        display_name(&p.name).to_owned(),
-        Some(
-            if running {
-                "Running · Default"
+    let kv_label = match p.kv_host.as_deref().filter(|s| !s.is_empty()) {
+        Some(host) => format!("{kv} · Host RAM ({host})"),
+        None => format!("{kv} · GPU VRAM"),
+    };
+    let effective_margin = app.config.effective_vram_margin(p);
+    let margin_label = match p.vram_margin_mb {
+        Some(0) => "Engine default (override)".into(),
+        Some(mb) => format!("{} MiB (override)", widgets::count(mb)),
+        None if effective_margin > 0 => {
+            format!("{} MiB (global)", widgets::count(effective_margin))
+        }
+        None => "Engine default (512 MiB)".into(),
+    };
+    let mtp_label = if app.config.mtp_enabled(p) {
+        format!("On (×{} drafts)", app.config.effective_mtp_drafts(p))
+    } else {
+        "Off".into()
+    };
+    let mut subtitle_parts = Vec::new();
+    if let Some(goal) = p.goal_label() {
+        subtitle_parts.push(goal);
+    }
+    if running {
+        subtitle_parts.push("Running");
+    }
+    subtitle_parts.push("Default");
+
+    let mut rows = div()
+        .flex()
+        .flex_col()
+        .child(widgets::kv("KV cache", kv_label))
+        .child(widgets::kv(
+            "Prefill chunk",
+            format!("{} tokens", widgets::count(p.chunk as u64)),
+        ))
+        .child(widgets::kv("VRAM reserve", margin_label))
+        .child(widgets::kv("MTP draft head", mtp_label))
+        .child(widgets::kv(
+            "Reasoning",
+            if p.effort.is_empty() || p.effort == "none" {
+                "Default".into()
             } else {
-                "Default"
-            }
-            .into(),
-        ),
-        action,
+                p.effort.clone()
+            },
+        ))
+        .child(widgets::kv(
+            "Output limit",
+            format!(
+                "{} tokens",
+                widgets::count(app.config.opencode_output(p) as u64)
+            ),
+        ))
+        .child(widgets::kv(
+            "OpenCode",
+            if app.opencode_active {
+                "Configured · reverts on stop"
+            } else if app.config.opencode_auto && app.pending_opencode.is_some() {
+                "Waiting for ready"
+            } else if app.config.opencode_auto {
+                "Auto on ready"
+            } else {
+                "Manual"
+            },
+        ));
+
+    if let Some(ple) = p.ple_rows.as_deref().filter(|s| !s.is_empty()) {
+        rows = rows.child(widgets::kv("PLE n-gram rows", ple.to_string()));
+    }
+    if let Some(par) = p.parallel.filter(|&n| n > 1) {
+        rows = rows.child(widgets::kv("Parallel slots", format!("{par} concurrent")));
+    }
+    if let Some(spec) = p
+        .spec_type
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        rows = rows.child(widgets::kv("Speculative lookup", spec.to_string()));
+    }
+    if p.pin || p.prefill_cpu || p.fast_cpu {
+        let mut flags = Vec::new();
+        if p.pin {
+            flags.push("CPU pin");
+        }
+        if p.prefill_cpu {
+            flags.push("Prefill CPU");
+        }
+        if p.fast_cpu {
+            flags.push("Fast CPU");
+        }
+        rows = rows.child(widgets::kv("CPU tuning", flags.join(" · ")));
+    }
+    if let Some(vram) = p.vram_used_mb {
+        rows = rows.child(widgets::kv("Peak VRAM", crate::sys::mib(vram)));
+    }
+    if let Some(gpu) = p.tuned_gpu.as_deref().filter(|s| !s.is_empty()) {
+        rows = rows.child(widgets::kv(
+            if p.is_measured() {
+                "Benchmarked on"
+            } else {
+                "Generated for"
+            },
+            gpu.to_string(),
+        ));
+    }
+    rows = rows.child(widgets::kv("Model", app.config.profile_model_id(p)));
+
+    widgets::panel_with(
+        display_name(&p.name).to_owned(),
+        Some(subtitle_parts.join(" · ")),
+        Some(actions.into_any_element()),
         div()
             .flex()
             .flex_col()
             .gap_3()
             .flex_shrink_0()
             .child(figures)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(widgets::kv("KV cache", kv))
-                    .child(widgets::kv(
-                        "Prefill chunk",
-                        format!("{} tokens", widgets::count(p.chunk as u64)),
-                    ))
-                    .child(widgets::kv(
-                        "Reasoning",
-                        if p.effort.is_empty() || p.effort == "none" {
-                            "Default".into()
-                        } else {
-                            p.effort.clone()
-                        },
-                    ))
-                    .child(widgets::kv(
-                        "MTP draft head",
-                        if app.config.mtp_enabled(p) {
-                            "On"
-                        } else {
-                            "Off"
-                        },
-                    ))
-                    .child(widgets::kv(
-                        "Output limit",
-                        format!(
-                            "{} tokens",
-                            widgets::count(app.config.opencode_output(p) as u64)
-                        ),
-                    ))
-                    .child(widgets::kv("Model", app.config.profile_model_id(p))),
-            )
+            .child(rows)
             .when(!p.display_note().is_empty(), |d| {
                 d.child(widgets::tag(p.display_note().to_owned()))
             })
@@ -369,29 +536,511 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             div()
                                 .text_size(px(13.))
                                 .text_color(theme::text())
-                                .child("Unsupported GPU kernels for this profile"),
+                                .child("Profile did not fit or failed on this GPU"),
                         ),
                 )
             }),
-    );
+    )
+    .into_any_element()
+}
 
-    div()
+fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyElement {
+    let row = |label: &'static str, controls: AnyElement| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme::border_soft())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_dim())
+                    .flex_shrink_0()
+                    .child(label),
+            )
+            .child(controls)
+    };
+
+    let goals: &[(&str, &str)] = &[
+        ("balanced", "Balanced"),
+        ("max-speed", "Speed"),
+        ("max-prefill", "Prefill"),
+        ("max-context", "Context"),
+        ("max-quality", "Quality"),
+        ("custom", "Custom"),
+    ];
+    let contexts_k: &[u32] = &[
+        16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 384, 512, 768, 1024,
+    ];
+    let kvs: &[&str] = &["f16", "q8", "q4", "q2", "turbo4", "turbo3"];
+    let chunks: &[u32] = &[128, 256, 512, 1024, 2048, 4096];
+    let efforts: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+    let margins: &[(&str, Option<u64>)] = &[
+        ("Global", None),
+        ("Off", Some(0)),
+        ("512M", Some(512)),
+        ("1G", Some(1024)),
+        ("2G", Some(2048)),
+        ("3G", Some(3072)),
+        ("4G", Some(4096)),
+    ];
+    let ple_opts: &[(&str, Option<&str>)] = &[
+        ("Auto", Some("auto")),
+        ("RAM", Some("ram")),
+        ("Disk", Some("disk")),
+    ];
+    let spec_opts: &[(&str, Option<&str>)] = &[
+        ("Off", None),
+        ("Suffix", Some("suffix")),
+        ("Ngram", Some("ngram-cache")),
+    ];
+
+    let can_delete = app.editing_original_name.is_some() && app.config.profiles.len() > 1;
+    let is_new = app.editing_original_name.is_none();
+
+    let header_actions = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .when(!is_new, |d| {
+            d.child(
+                Button::new("dup-profile")
+                    .ghost()
+                    .compact()
+                    .label("Duplicate")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.duplicate_profile(window, cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(can_delete, |d| {
+            d.child(
+                Button::new("del-profile")
+                    .danger()
+                    .compact()
+                    .label("Delete")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.delete_selected_profile();
+                        cx.notify();
+                    })),
+            )
+        })
+        .child(
+            Button::new("cancel-edit")
+                .ghost()
+                .compact()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_edit_profile();
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("save-edit")
+                .primary()
+                .compact()
+                .label("Save")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_edited_profile(cx);
+                    cx.notify();
+                })),
+        );
+
+    let body = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
-        .size_full()
-        .child(strip)
-        .child(
+        .gap_1()
+        .child(row(
+            "Name",
             div()
                 .flex()
-                .gap_3()
-                .flex_1()
-                .min_h_0()
-                .child(list_panel)
-                .child(div().flex_1().min_w_0().child(detail)),
-        )
-        .into_any_element()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Input::new(&app.profile_name_input)
+                        .w(px(220.))
+                        .h(px(28.))
+                        .bordered(true),
+                )
+                .child(widgets::chip(
+                    "ed-auto-name",
+                    "Auto",
+                    app.editing_auto_name,
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_editing_auto_name(window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+        ))
+        .child(row(
+            "Goal",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .flex_wrap()
+                .children(goals.iter().map(|&(key, label)| {
+                    widgets::chip(
+                        format!("ed-goal-{key}"),
+                        label,
+                        draft.goal == key,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.goal = key.into();
+                                this.apply_auto_profile_name(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "Context",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .flex_wrap()
+                .children(contexts_k.iter().map(|&k| {
+                    widgets::chip(
+                        format!("ed-ctx-{k}"),
+                        format!("{k}K"),
+                        draft.ctx == k * 1024,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.ctx = k * 1024;
+                                this.apply_auto_profile_name(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "KV format",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .flex_wrap()
+                .children(kvs.iter().map(|&kv| {
+                    widgets::chip(
+                        format!("ed-kv-{kv}"),
+                        kv.to_uppercase(),
+                        draft.kv.eq_ignore_ascii_case(kv),
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.kv = kv.into();
+                                d.k = None;
+                                d.v = None;
+                                d.quality_pct = Profile::quality_for_kv(kv);
+                                this.apply_auto_profile_name(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "KV placement",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(widgets::chip(
+                    "ed-kvhost-gpu",
+                    "GPU VRAM",
+                    draft.kv_host.is_none(),
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(ref mut d) = this.editing_profile {
+                            d.kv_host = None;
+                            this.apply_auto_profile_name(window, cx);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(widgets::chip(
+                    "ed-kvhost-all",
+                    "Host RAM (all)",
+                    draft.kv_host.as_deref() == Some("all"),
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(ref mut d) = this.editing_profile {
+                            d.kv_host = Some("all".into());
+                            this.apply_auto_profile_name(window, cx);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .into_any_element(),
+        ))
+        .child(row(
+            "Prefill chunk",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .flex_wrap()
+                .children(chunks.iter().map(|&c| {
+                    widgets::chip(
+                        format!("ed-chunk-{c}"),
+                        c.to_string(),
+                        draft.chunk == c,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.chunk = c;
+                                this.apply_auto_profile_name(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "MTP & drafts",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(widgets::pixel_switch(
+                    "ed-mtp-toggle",
+                    draft.mtp,
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(ref mut d) = this.editing_profile {
+                            d.mtp = !d.mtp;
+                            if d.mtp && d.mtp_drafts.is_none() {
+                                d.mtp_drafts = Some(1);
+                            }
+                            this.apply_auto_profile_name(window, cx);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .children([1u32, 2, 3, 4].into_iter().map(|n| {
+                    let active = draft.mtp && draft.mtp_drafts.unwrap_or(1) == n;
+                    widgets::chip(
+                        format!("ed-drafts-{n}"),
+                        format!("×{n}"),
+                        active,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.mtp = true;
+                                d.mtp_drafts = Some(n);
+                                this.apply_auto_profile_name(window, cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "VRAM reserve",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .flex_wrap()
+                .children(margins.iter().map(|&(label, val)| {
+                    widgets::chip(
+                        format!("ed-margin-{label}"),
+                        label,
+                        draft.vram_margin_mb == val,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.vram_margin_mb = val;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "Reasoning",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .children(efforts.iter().map(|&e| {
+                    widgets::chip(
+                        format!("ed-effort-{e}"),
+                        e,
+                        draft.effort.eq_ignore_ascii_case(e),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.effort = e.into();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "PLE / Spec / Parallel",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .flex_wrap()
+                .children(ple_opts.iter().map(|&(label, val)| {
+                    let active = draft.ple_rows.as_deref() == val
+                        || (val == Some("auto") && draft.ple_rows.is_none());
+                    widgets::chip(
+                        format!("ed-ple-{label}"),
+                        format!("PLE:{label}"),
+                        active,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.ple_rows = val.map(String::from);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .children(spec_opts.iter().map(|&(label, val)| {
+                    widgets::chip(
+                        format!("ed-spec-{label}"),
+                        format!("Spec:{label}"),
+                        draft.spec_type.as_deref() == val,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.spec_type = val.map(String::from);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .children([1u32, 2, 4].into_iter().map(|n| {
+                    widgets::chip(
+                        format!("ed-par-{n}"),
+                        format!("×{n} slot"),
+                        draft.parallel.unwrap_or(1) == n,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut d) = this.editing_profile {
+                                d.parallel = if n == 1 { None } else { Some(n) };
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        ))
+        .child(row(
+            "CPU tuning",
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(theme::text_dim())
+                                .child("Pin cores"),
+                        )
+                        .child(widgets::pixel_switch(
+                            "ed-pin-toggle",
+                            draft.pin,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut d) = this.editing_profile {
+                                    d.pin = !d.pin;
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_dim())
+                                .child("Prefill CPU"),
+                        )
+                        .child(widgets::pixel_switch(
+                            "ed-pcpu-toggle",
+                            draft.prefill_cpu,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut d) = this.editing_profile {
+                                    d.prefill_cpu = !d.prefill_cpu;
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_dim())
+                                .child("Fast CPU"),
+                        )
+                        .child(widgets::pixel_switch(
+                            "ed-fcpu-toggle",
+                            draft.fast_cpu,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(ref mut d) = this.editing_profile {
+                                    d.fast_cpu = !d.fast_cpu;
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        ));
+
+    let shown_name = {
+        let trimmed = draft.name.trim();
+        if trimmed.is_empty() {
+            "Untitled"
+        } else {
+            trimmed
+        }
+    };
+    widgets::panel_with(
+        if is_new {
+            format!("New · {shown_name}")
+        } else {
+            format!("Edit · {shown_name}")
+        },
+        Some("Rich profile settings".into()),
+        Some(header_actions.into_any_element()),
+        body,
+    )
+    .into_any_element()
 }
 
 #[cfg(test)]

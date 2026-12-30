@@ -5,7 +5,144 @@ pub mod log;
 use crate::config::{Config, Profile};
 use anyhow::{Context, Result};
 use std::fs::OpenOptions;
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+pub const LLAMA_SERVER_BIN: &str = "llama-puli";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    #[default]
+    RustingStrata,
+    LlamaServer,
+}
+
+impl Engine {
+    pub fn for_model(path: &Path) -> Self {
+        if crate::models::is_tq1_g(path) {
+            Self::LlamaServer
+        } else {
+            Self::RustingStrata
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustingStrata => "rustingstrata",
+            Self::LlamaServer => "llama-puli",
+        }
+    }
+}
+
+pub fn llama_server_cmd() -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let local = Path::new(&home).join(".local/bin").join(LLAMA_SERVER_BIN);
+        if local.is_file() {
+            return local.to_string_lossy().to_string();
+        }
+    }
+    LLAMA_SERVER_BIN.to_string()
+}
+
+pub fn map_llama_kv(kv: &str) -> &'static str {
+    match kv.to_ascii_lowercase().as_str() {
+        "f16" | "bf16" => "f16",
+        "q8" | "q8_0" => "q8_0",
+        _ => "q4_0",
+    }
+}
+
+pub fn split_addr(addr: &str) -> (&str, &str) {
+    match addr.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() => (host, port),
+        _ => ("127.0.0.1", "8080"),
+    }
+}
+
+/// Cap `llama-puli` context on 12 GB GPUs so full-size SWA KV cache (`--swa-full`)
+/// stays resident in VRAM alongside the repacked TQ2_G weights and desktop apps.
+pub fn llama_effective_ctx(ctx: u32) -> u32 {
+    ctx.min(65536)
+}
+
+/// Build the CLI arguments for `llama-puli` (CUDA TQ2_G backend).
+pub fn llama_server_args(cfg: &Config, profile: &Profile) -> Vec<String> {
+    use crate::config::SamplingConfig;
+    let (host, port) = split_addr(&cfg.addr);
+    let (k_src, v_src) = match (&profile.k, &profile.v) {
+        (Some(k), Some(v)) => (k.as_str(), v.as_str()),
+        _ => (profile.kv.as_str(), profile.kv.as_str()),
+    };
+    let batch = profile.chunk.clamp(128, 2048);
+    let ubatch = profile.chunk.clamp(128, 256);
+    let mut args = vec![
+        "--host".into(),
+        host.into(),
+        "--port".into(),
+        port.into(),
+        "--ctx-size".into(),
+        llama_effective_ctx(profile.ctx).to_string(),
+        "--swa-full".into(),
+        "--n-gpu-layers".into(),
+        "999".into(),
+        "--flash-attn".into(),
+        "on".into(),
+        "--cache-type-k".into(),
+        map_llama_kv(k_src).into(),
+        "--cache-type-v".into(),
+        map_llama_kv(v_src).into(),
+        "--batch-size".into(),
+        batch.to_string(),
+        "--ubatch-size".into(),
+        ubatch.to_string(),
+        "--jinja".into(),
+        "--slots".into(),
+        "--parallel".into(),
+        profile.parallel.unwrap_or(1).max(1).to_string(),
+    ];
+    if matches!(profile.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
+        args.push("--reasoning-effort".into());
+        args.push(profile.effort.clone());
+    }
+    let s = &cfg.sampling;
+    if let Some(v) = s.temp {
+        args.push("--temp".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.top_k {
+        args.push("--top-k".into());
+        args.push(v.to_string());
+    }
+    if let Some(v) = s.top_p {
+        args.push("--top-p".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.min_p {
+        args.push("--min-p".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.presence_penalty {
+        args.push("--presence-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.frequency_penalty {
+        args.push("--frequency-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.repeat_penalty {
+        args.push("--repeat-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.penalty_last_n {
+        args.push("--repeat-last-n".into());
+        args.push(v.to_string());
+    }
+    if let Some(v) = s.dry_multiplier {
+        args.push("--dry-multiplier".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    args
+}
 
 /// Start the server in its own session so it survives the window closing and
 /// does not get the terminal's Ctrl-C. Its output goes to the log file.
@@ -15,6 +152,132 @@ use std::process::{Command, Stdio};
 /// system RAM has plenty. The flag is always given, because the server
 /// would otherwise pick up a projector file next to the model on its own
 /// and take the VRAM it needs for the context.
+/// Build the engine-tuning arguments shared by `rustingstrata serve` and `rustingstrata bench`.
+pub fn engine_args(cfg: &Config, profile: &Profile) -> Vec<String> {
+    let mut args = vec![
+        "--backend".to_string(),
+        "cuda".to_string(),
+        "--device".to_string(),
+        "0".to_string(),
+        "--gpu".to_string(),
+        "--ctx".to_string(),
+        profile.ctx.to_string(),
+        "--chunk".to_string(),
+        profile.chunk.to_string(),
+    ];
+    for flag in profile.kv_flags() {
+        args.push(flag);
+    }
+    let vram_margin = cfg.effective_vram_margin(profile);
+    if vram_margin > 0 {
+        args.push("--vram-margin".to_string());
+        args.push(vram_margin.to_string());
+    }
+    if cfg.ram_margin_mb > 0 {
+        args.push("--ram-margin".to_string());
+        args.push(cfg.ram_margin_mb.to_string());
+    }
+    if let Some(cache_ram) = cfg.cache_ram_mb {
+        args.push("--cache-ram".to_string());
+        args.push(cache_ram.to_string());
+    }
+    if let Some(kv_host) = profile.kv_host.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--kv-host".to_string());
+        args.push(kv_host.to_string());
+    }
+    if let Some(ple_rows) = profile.ple_rows.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--ple-rows".to_string());
+        args.push(ple_rows.to_string());
+    }
+    if let Some(spec) = profile
+        .spec_type
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "none")
+    {
+        args.push("--spec-type".to_string());
+        args.push(spec.to_string());
+    }
+    if profile.pin {
+        args.push("--pin".to_string());
+    }
+    if profile.prefill_cpu {
+        args.push("--prefill-cpu".to_string());
+    }
+    if profile.fast_cpu {
+        args.push("--fast-cpu".to_string());
+    }
+    // the MTP draft head
+    if cfg.mtp_enabled(profile) {
+        if let Some(mtp) = cfg.profile_mtp_model(profile) {
+            args.push("--mtp".to_string());
+            args.push(cfg.effective_mtp_drafts(profile).to_string());
+            args.push("--mtp-model".to_string());
+            args.push(mtp);
+        }
+    } else {
+        // the server finds the head next to the model on its own, so it has
+        // to be told to leave it out
+        args.push("--mtp".to_string());
+        args.push("0".to_string());
+    }
+    args
+}
+
+/// Build the sampling CLI arguments shared by `rustingstrata serve` and `rustingstrata bench`.
+/// Omitted (`None`) fields let the GGUF's `general.sampling.*` defaults apply.
+pub fn sampling_args(s: &crate::config::SamplingConfig) -> Vec<String> {
+    use crate::config::SamplingConfig;
+    let mut args = Vec::new();
+    if let Some(v) = s.temp {
+        args.push("--temp".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.think_temp {
+        args.push("--think-temp".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.answer_temp {
+        args.push("--answer-temp".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.top_k {
+        args.push("--top-k".into());
+        args.push(v.to_string());
+    }
+    if let Some(v) = s.top_p {
+        args.push("--top-p".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.min_p {
+        args.push("--min-p".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.presence_penalty {
+        args.push("--presence-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.frequency_penalty {
+        args.push("--frequency-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.repeat_penalty {
+        args.push("--repeat-penalty".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if let Some(v) = s.penalty_last_n {
+        args.push("--penalty-last-n".into());
+        args.push(v.to_string());
+    }
+    if let Some(v) = s.dry_multiplier {
+        args.push("--dry-multiplier".into());
+        args.push(SamplingConfig::format_f64(v));
+    }
+    if s.force_sampling {
+        args.push("--force-sampling".into());
+    }
+    args
+}
+
 pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     if let Some(parent) = std::path::Path::new(&cfg.log_file).parent() {
         std::fs::create_dir_all(parent)
@@ -29,30 +292,43 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     let mut cmd = Command::new("setsid");
     // the model the profile runs: its own, or the one the config names
     let model = cfg.profile_model(profile);
+    let model_path = crate::models::first_shard(Path::new(&model));
+    let engine = Engine::for_model(Path::new(&model_path));
+    if engine == Engine::LlamaServer {
+        cmd.arg(llama_server_cmd())
+            .arg("--model")
+            .arg(&model_path)
+            .arg("--alias")
+            .arg(cfg.profile_model_id(profile));
+        for arg in llama_server_args(cfg, profile) {
+            cmd.arg(arg);
+        }
+        cmd.stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .stdin(Stdio::null());
+        clear_proxy(&mut cmd);
+        return spawn_detached(cmd, engine.label());
+    }
     cmd.arg("rustingstrata")
         .arg("serve")
         .arg("--model")
         // a split model is given by its first shard: the server finds the
         // other shards itself
-        .arg(crate::models::first_shard(std::path::Path::new(&model)))
+        .arg(&model_path)
         // the name the model answers to, so the server, opencode and this
         // tool all call it the same
         .arg("--alias")
         .arg(cfg.profile_model_id(profile))
-        .arg("--backend")
-        .arg("cuda")
-        .arg("--device")
-        .arg("0")
-        .arg("--gpu")
-        .arg("--ctx")
-        .arg(profile.ctx.to_string())
-        .arg("--chunk")
-        .arg(profile.chunk.to_string())
         .arg("--addr")
         .arg(&cfg.addr);
-    // the KV format: one flag, or one for each half when they differ
-    for flag in profile.kv_flags() {
-        cmd.arg(flag);
+    for arg in engine_args(cfg, profile) {
+        cmd.arg(arg);
+    }
+    for arg in sampling_args(&cfg.sampling) {
+        cmd.arg(arg);
+    }
+    if let Some(parallel) = profile.parallel.filter(|&n| n > 1) {
+        cmd.arg("--parallel").arg(parallel.to_string());
     }
     if !profile.effort.is_empty() && profile.effort != "none" {
         cmd.arg("--reasoning-effort").arg(&profile.effort);
@@ -65,17 +341,6 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
             lora,
             crate::config::scale_text(cfg.lora_scale)
         ));
-    }
-    // the MTP draft head
-    if cfg.mtp_enabled(profile) {
-        if let Some(mtp) = cfg.profile_mtp_model(profile) {
-            cmd.arg("--mtp").arg(cfg.mtp_drafts.max(1).to_string());
-            cmd.arg("--mtp-model").arg(mtp);
-        }
-    } else {
-        // the server finds the head next to the model on its own, so it has
-        // to be told to leave it out
-        cmd.arg("--mtp").arg("0");
     }
     // the vision projector
     match (vision, cfg.profile_mmproj_model(profile)) {
@@ -98,7 +363,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     // with one in the way
     clear_proxy(&mut cmd);
 
-    spawn_detached(cmd)
+    spawn_detached(cmd, engine.label())
 }
 
 /// Take the proxy out of the environment of the server.
@@ -106,7 +371,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
 /// `LD_PRELOAD` with a proxy library is the dangerous one: it is loaded into
 /// the server itself. The rest only tells a library where the proxy is, and
 /// the server never makes a request of its own.
-fn clear_proxy(cmd: &mut Command) {
+pub(crate) fn clear_proxy(cmd: &mut Command) {
     for name in [
         "LD_PRELOAD",
         "PROXYCHAINS_CONF_FILE",
@@ -136,8 +401,8 @@ fn clear_proxy(cmd: &mut Command) {
 ///
 /// The wait is in a thread of its own, so the window is never held up by
 /// it, and the command is still free to outlive the window.
-fn spawn_detached(mut cmd: Command) -> Result<u32> {
-    let mut child = cmd.spawn().context("spawning rustingstrata")?;
+fn spawn_detached(mut cmd: Command, label: &str) -> Result<u32> {
+    let mut child = cmd.spawn().with_context(|| format!("spawning {label}"))?;
     let pid = child.id();
     std::thread::Builder::new()
         .name("brain-server-watch".to_string())
@@ -181,6 +446,35 @@ pub fn stop() -> Result<bool> {
     Ok(!pids.is_empty())
 }
 
+/// Poll `/api/stats` until the server reports ready, or fail early if the server dies.
+pub fn wait_ready(
+    addr: &str,
+    launched_pid: u32,
+    timeout: std::time::Duration,
+) -> Result<crate::stats::Stats> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .context("building readiness HTTP client")?;
+    let start = std::time::Instant::now();
+    let grace = std::time::Duration::from_secs(1);
+    while start.elapsed() < timeout {
+        if let Some(stats) = crate::stats::fetch_with(&client, addr)
+            && stats.is_ready()
+        {
+            return Ok(stats);
+        }
+        if start.elapsed() >= grace
+            && !crate::sys::is_pid_running(launched_pid)
+            && crate::sys::server_pids().is_empty()
+        {
+            anyhow::bail!("Server exited before becoming ready");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    anyhow::bail!("Timed out waiting for server to become ready")
+}
+
 /// The last lines of the server log.
 pub fn tail(path: &str, lines: usize) -> Vec<String> {
     let mut all = log::Reader::default().poll(path).lines;
@@ -204,7 +498,7 @@ mod tests {
             .stderr(Stdio::null())
             .stdin(Stdio::null());
 
-        let pid = spawn_detached(cmd).expect("the command starts");
+        let pid = spawn_detached(cmd, "test").expect("the command starts");
         let _ = Command::new("kill")
             .arg("-TERM")
             .arg(pid.to_string())
@@ -234,5 +528,114 @@ mod tests {
             !crate::sys::is_zombie(pid) || !children.contains(&pid.to_string()),
             "the process is still there"
         );
+    }
+
+    #[test]
+    fn engine_args_emit_rich_profile_and_reserve_flags() {
+        let cfg = Config {
+            vram_margin_mb: 2048,
+            ram_margin_mb: 4096,
+            mtp: false,
+            ..Config::default()
+        };
+        let profile = crate::config::Profile {
+            name: "Rich".into(),
+            ctx: 131072,
+            kv: "q4".into(),
+            chunk: 1024,
+            kv_host: Some("all".into()),
+            ple_rows: Some("disk".into()),
+            spec_type: Some("suffix".into()),
+            pin: true,
+            prefill_cpu: true,
+            fast_cpu: true,
+            ..crate::config::Profile::default()
+        };
+        let args = engine_args(&cfg, &profile);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--vram-margin", "2048"));
+        assert!(has_pair("--ram-margin", "4096"));
+        assert!(has_pair("--kv-host", "all"));
+        assert!(has_pair("--ple-rows", "disk"));
+        assert!(has_pair("--spec-type", "suffix"));
+        assert!(args.iter().any(|a| a == "--pin"));
+        assert!(args.iter().any(|a| a == "--prefill-cpu"));
+        assert!(args.iter().any(|a| a == "--fast-cpu"));
+    }
+
+    #[test]
+    fn sampling_args_emits_only_configured_flags() {
+        let empty = crate::config::SamplingConfig::default();
+        assert!(sampling_args(&empty).is_empty());
+
+        let s = crate::config::SamplingConfig {
+            temp: Some(0.6),
+            think_temp: Some(0.7),
+            answer_temp: Some(0.5),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: Some(0.05),
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.2),
+            repeat_penalty: Some(1.1),
+            penalty_last_n: Some(128),
+            dry_multiplier: Some(0.8),
+            force_sampling: true,
+        };
+        let args = sampling_args(&s);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--temp", "0.6"));
+        assert!(has_pair("--think-temp", "0.7"));
+        assert!(has_pair("--answer-temp", "0.5"));
+        assert!(has_pair("--top-k", "20"));
+        assert!(has_pair("--top-p", "0.95"));
+        assert!(has_pair("--min-p", "0.05"));
+        assert!(has_pair("--presence-penalty", "1.5"));
+        assert!(has_pair("--frequency-penalty", "0.2"));
+        assert!(has_pair("--repeat-penalty", "1.1"));
+        assert!(has_pair("--penalty-last-n", "128"));
+        assert!(has_pair("--dry-multiplier", "0.8"));
+        assert!(args.iter().any(|a| a == "--force-sampling"));
+    }
+
+    #[test]
+    fn llama_server_args_emit_gpu_kv_and_sampling_flags() {
+        let cfg = Config {
+            addr: "127.0.0.1:9000".into(),
+            sampling: crate::config::SamplingConfig {
+                temp: Some(1.0),
+                top_k: Some(64),
+                top_p: Some(0.95),
+                ..crate::config::SamplingConfig::default()
+            },
+            ..Config::default()
+        };
+        let profile = Profile {
+            name: "32K".into(),
+            ctx: 32768,
+            kv: "q4".into(),
+            chunk: 1024,
+            effort: "high".into(),
+            ..Profile::default()
+        };
+        let args = llama_server_args(&cfg, &profile);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--host", "127.0.0.1"));
+        assert!(has_pair("--port", "9000"));
+        assert!(has_pair("--ctx-size", "32768"));
+        assert!(args.iter().any(|a| a == "--swa-full"));
+        assert!(has_pair("--n-gpu-layers", "999"));
+        assert!(has_pair("--flash-attn", "on"));
+        assert!(has_pair("--cache-type-k", "q4_0"));
+        assert!(has_pair("--cache-type-v", "q4_0"));
+        assert!(has_pair("--batch-size", "1024"));
+        assert!(has_pair("--ubatch-size", "256"));
+        assert_eq!(llama_effective_ctx(131072), 65536);
+        assert!(has_pair("--reasoning-effort", "high"));
+        assert!(has_pair("--temp", "1"));
+        assert!(has_pair("--top-k", "64"));
+        assert!(has_pair("--top-p", "0.95"));
+        assert!(args.iter().any(|a| a == "--jinja"));
+        assert!(args.iter().any(|a| a == "--slots"));
     }
 }

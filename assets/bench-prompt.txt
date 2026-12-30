@@ -1,0 +1,619 @@
+# Section 1: Multi-Turn Software Engineering Debugging Session (Rust / Tokio / GPUI)
+
+User: Our desktop app polls a local HTTP stats endpoint every 500ms from a background thread and forwards updates over a `std::sync::mpsc` channel to the UI event loop. Occasionally, right after the server restarts, the live throughput graph spikes to 4,200 tok/s for a single frame and then drops back to zero. I checked the server logs and the actual decode rate never went above 58 tok/s. Where should I look first?
+
+Assistant: A single-frame spike right across a server restart is almost always a counter delta computed across two different server lifetimes. Suppose the previous request ended with `tokens_generated = 1840` at `t = 12.0s`. When the server restarts, the new process either resets counters to zero or serves a fresh request with `tokens_generated = 12` at `t = 12.5s`. If your delta logic uses wrapping arithmetic, unsigned subtraction clamped poorly, or fails to reset the baseline when `server_pid` or `request_id` changes, you get a bogus rate.
+
+Let's check the three failure modes in order:
+1. Monotonicity check: if `current_tokens < previous_tokens`, treat it as a counter reset and discard the delta for that tick instead of emitting a rate.
+2. Timebase mismatch: always compute elapsed time using `std::time::Instant` rather than wall-clock `SystemTime`, and clamp `dt` to a sane floor (for example, `>= 50ms`). If a delayed poll drains two queued samples back-to-back and computes `dt = 0.002s`, even 8 tokens produces `4000 tok/s`.
+3. Process identity: include the server PID or startup timestamp in your poller snapshot. When it changes, clear the ring buffer and reset `last_sample = None`.
+
+User: Good catch on #2. We use `Instant::now()` when the UI receives the message, not when the HTTP request completed! When the main thread stalls during a window resize, two updates arrive 2ms apart. Should I stamp `Instant::now()` on the poller thread right after parsing the JSON?
+
+Assistant: Yes. Stamp the monotonic `Instant` immediately after the HTTP response body is received on the poller thread, before sending it through the channel. Better yet, if the backend exposes a cumulative decode duration in milliseconds, prefer the backend's own clock for instantaneous rates and use the poller's `Instant` only as a fallback.
+
+User: We also noticed that when the background `reqwest::blocking::Client` times out after 2 seconds while the server is loading weights, the UI briefly says "Offline" even though the process is still alive and allocating VRAM.
+
+Assistant: Separate *process liveness* from *HTTP readiness*. Have your state model distinguish three states: `Starting { pid, stage }`, `Ready(Stats)`, and `Offline`. While the process PID exists (via `/proc/<pid>` or `kill -0`) and `/api/stats` is either unreachable or returns `ready: false`, stay in `Starting` and surface the latest line from the server log tail. Only transition to `Offline` when no server PID is present.
+
+---
+
+# Section 2: Production-Style Rust Parser & Code Review
+
+```rust
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateSample {
+    pub seq: u64,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub expert_hit_rate: Option<f32>,
+    pub mtp_accepted: u32,
+    pub mtp_total: u32,
+    pub finish_reason: FinishReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Cut,
+    ToolCalls,
+    Unknown,
+}
+
+impl FromStr for FinishReason {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "stop" | "eos" => Self::Stop,
+            "length" | "max_tokens" => Self::Length,
+            "cut" | "abort" | "cancelled" => Self::Cut,
+            "tool_calls" | "function_call" => Self::ToolCalls,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    pub line: usize,
+    pub reason: String,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.reason)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parses key=value summary lines emitted by an inference server log.
+/// Example:
+/// `prompt=486 tok -> 121 tok in 3.22 s, decode 37.6 tok/s, prefill 143.9 tok/s, expert hit rate 66.4%, MTP drafts accepted 56/80 (70.0%), finish=stop`
+pub fn parse_kv_metrics(input: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for token in input.split(|c: char| c == ',' || c.is_whitespace()) {
+        if let Some((k, v)) = token.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().trim_matches('"');
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val.to_string());
+            }
+        }
+    }
+    map
+}
+
+pub fn rolling_percentile(values: &[f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() || !quantile.is_finite() {
+        return None;
+    }
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f64::total_cmp);
+    let q = quantile.clamp(0.0, 1.0);
+    let rank = q * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        Some(sorted[lo])
+    } else {
+        let frac = rank - lo as f64;
+        Some(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
+    }
+}
+
+pub fn summarize_latency_window(samples: &[RateSample]) -> String {
+    let mut decode_rates = Vec::with_capacity(samples.len());
+    let mut hit_rates = Vec::new();
+    let mut mtp_ok: u64 = 0;
+    let mut mtp_all: u64 = 0;
+
+    for s in samples {
+        if s.decode_ms > 0.0 && s.completion_tokens > 0 {
+            decode_rates.push(s.completion_tokens as f64 / (s.decode_ms / 1000.0));
+        }
+        if let Some(hr) = s.expert_hit_rate {
+            hit_rates.push(hr as f64);
+        }
+        mtp_ok += s.mtp_accepted as u64;
+        mtp_all += s.mtp_total as u64;
+    }
+
+    let p50 = rolling_percentile(&decode_rates, 0.50).unwrap_or(0.0);
+    let p95 = rolling_percentile(&decode_rates, 0.95).unwrap_or(0.0);
+    let mean_hr = if hit_rates.is_empty() {
+        0.0
+    } else {
+        hit_rates.iter().sum::<f64>() / hit_rates.len() as f64
+    };
+    let mtp_pct = if mtp_all == 0 {
+        0.0
+    } else {
+        (mtp_ok as f64 / mtp_all as f64) * 100.0
+    };
+
+    format!(
+        "decode p50={p50:.1} p95={p95:.1} tok/s | expert_hit={mean_hr:.1}% | mtp_accept={mtp_pct:.1}% ({mtp_ok}/{mtp_all})"
+    )
+}
+```
+
+Code Review Notes:
+- In `parse_kv_metrics`, splitting on commas and whitespace breaks quoted values containing spaces (e.g., `model="Qwen 4 35B"`). A small state-machine scanner tracking `in_quotes` would preserve them without pulling in a regex crate.
+- In `rolling_percentile`, `f64::total_cmp` correctly avoids panics if NaN were present, and filtering `!v.is_finite()` up front is even cleaner. Consider returning `Result<Option<f64>, ParseError>` if callers should treat negative latencies as invalid data rather than silently ignoring them.
+- `summarize_latency_window` computes weighted MTP acceptance (`sum(accepted) / sum(total)`), which is statistically sound—unlike averaging per-request percentages where a 1-token request would weigh the same as a 2,000-token coding response.
+
+---
+
+# Section 3: Python Data Engineering, PyTorch & SQL Query Analysis
+
+```python
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+import torch
+import torch.nn.functional as F
+
+
+@dataclass(frozen=True)
+class RouterDiagnostics:
+    active_experts: int
+    total_experts: int
+    entropy_nats: float
+    gini_load: float
+    top_k_mass: float
+
+
+def compute_router_diagnostics(
+    router_logits: torch.Tensor,
+    top_k: int = 8,
+) -> RouterDiagnostics:
+    """Measure load balance and routing sparsity for a Mixture-of-Experts layer.
+
+    Args:
+        router_logits: Tensor of shape (num_tokens, num_experts).
+        top_k: Number of experts selected per token.
+    """
+    if router_logits.ndim != 2:
+        raise ValueError(f"Expected 2D logits, got shape {tuple(router_logits.shape)}")
+
+    num_tokens, num_experts = router_logits.shape
+    probs = F.softmax(router_logits.float(), dim=-1)
+    topk_vals, topk_idx = torch.topk(probs, k=min(top_k, num_experts), dim=-1)
+
+    counts = torch.bincount(topk_idx.reshape(-1), minlength=num_experts).float()
+    total_assignments = float(counts.sum().item())
+    if total_assignments == 0.0:
+        return RouterDiagnostics(0, num_experts, 0.0, 0.0, 0.0)
+
+    dist = counts / total_assignments
+    nonzero = dist[dist > 0]
+    entropy = float(-(nonzero * nonzero.log()).sum().item())
+
+    sorted_dist, _ = torch.sort(dist)
+    index = torch.arange(1, num_experts + 1, device=dist.device, dtype=dist.dtype)
+    gini = float(((2.0 * index - num_experts - 1.0) * sorted_dist).sum().item() / num_experts)
+    top_k_mass = float(topk_vals.sum(dim=-1).mean().item())
+
+    return RouterDiagnostics(
+        active_experts=int((counts > 0).sum().item()),
+        total_experts=num_experts,
+        entropy_nats=round(entropy, 4),
+        gini_load=round(max(0.0, min(1.0, gini)), 4),
+        top_k_mass=round(top_k_mass, 4),
+    )
+
+
+def cosine_warmup_lr(
+    step: int,
+    warmup_steps: int,
+    total_steps: int,
+    max_lr: float,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    if step < 0:
+        raise ValueError("step must be non-negative")
+    if step < warmup_steps:
+        return max_lr * (step + 1) / max(1, warmup_steps)
+    if step >= total_steps:
+        return max_lr * min_lr_ratio
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return max_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+```
+
+PostgreSQL Schema & Performance Query:
+
+```sql
+CREATE TABLE inference_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    started_at      TIMESTAMPTZ NOT NULL,
+    model_alias     TEXT NOT NULL,
+    profile_name    TEXT NOT NULL,
+    prompt_tokens   INTEGER NOT NULL CHECK (prompt_tokens >= 0),
+    cached_tokens   INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
+    output_tokens   INTEGER NOT NULL CHECK (output_tokens >= 0),
+    prefill_tok_s   DOUBLE PRECISION,
+    decode_tok_s    DOUBLE PRECISION,
+    expert_hit_pct  REAL,
+    mtp_accepted    INTEGER NOT NULL DEFAULT 0,
+    mtp_total       INTEGER NOT NULL DEFAULT 0,
+    finish_reason   TEXT NOT NULL
+);
+
+CREATE INDEX idx_inf_req_model_time
+    ON inference_requests (model_alias, started_at DESC)
+    INCLUDE (decode_tok_s, expert_hit_pct, output_tokens);
+
+WITH hourly AS (
+    SELECT
+        date_trunc('hour', started_at) AS bucket,
+        profile_name,
+        count(*) AS req_count,
+        sum(output_tokens) AS total_out_tok,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY decode_tok_s) AS p50_decode,
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY decode_tok_s) AS p95_decode,
+        avg(expert_hit_pct) AS avg_hit_pct,
+        CASE
+            WHEN sum(mtp_total) > 0
+                THEN round((100.0 * sum(mtp_accepted)::numeric / sum(mtp_total)), 1)
+            ELSE NULL
+        END AS mtp_accept_pct
+    FROM inference_requests
+    WHERE started_at >= now() - interval '7 days'
+      AND output_tokens >= 32
+      AND finish_reason IN ('stop', 'length', 'tool_calls')
+    GROUP BY 1, 2
+)
+SELECT
+    bucket,
+    profile_name,
+    req_count,
+    total_out_tok,
+    round(p50_decode::numeric, 1) AS p50_decode_tok_s,
+    round(p95_decode::numeric, 1) AS p95_decode_tok_s,
+    round(avg_hit_pct::numeric, 1) AS avg_expert_hit_pct,
+    mtp_accept_pct
+FROM hourly
+ORDER BY bucket DESC, req_count DESC;
+```
+
+Query Plan Notes:
+- Adding `INCLUDE (decode_tok_s, expert_hit_pct, output_tokens)` allows an index-only scan if the visibility map is fresh (`VACUUM ANALYZE inference_requests`).
+- If `profile_name` is frequently filtered alongside `model_alias`, consider partitioning by month on `started_at` once the table crosses 20M rows so old partitions can be dropped instantaneously without bloat.
+
+---
+
+# Section 4: TypeScript / React Frontend & Accessibility Review
+
+```tsx
+import React, { useMemo, useState } from "react";
+
+export interface ProfileRow {
+  name: string;
+  ctxTokens: number;
+  kvFormat: "q2" | "q4" | "q8" | "f16" | "turbo2" | "turbo3" | "turbo4";
+  chunkSize: number;
+  mtpDrafts: number | null;
+  prefillTokS: number;
+  decodeTokS: number;
+  vramUsedMb: number | null;
+  works: boolean;
+}
+
+interface ProfileTableProps {
+  profiles: ProfileRow[];
+  activeName: string;
+  onSelect: (name: string) => void;
+  onBench: (name: string) => void;
+  busy: boolean;
+}
+
+type SortKey = "name" | "ctxTokens" | "prefillTokS" | "decodeTokS";
+
+function formatCtx(tokens: number): string {
+  return tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : String(tokens);
+}
+
+export function ProfileTable({
+  profiles,
+  activeName,
+  onSelect,
+  onBench,
+  busy,
+}: ProfileTableProps) {
+  const [sortKey, setSortKey] = useState<SortKey>("decodeTokS");
+  const [descending, setDescending] = useState(true);
+
+  const sorted = useMemo(() => {
+    const copy = [...profiles];
+    copy.sort((a, b) => {
+      const av = a[sortKey];
+      const bv = b[sortKey];
+      const cmp =
+        typeof av === "string" && typeof bv === "string"
+          ? av.localeCompare(bv)
+          : Number(av) - Number(bv);
+      return descending ? -cmp : cmp;
+    });
+    return copy;
+  }, [profiles, sortKey, descending]);
+
+  const toggleSort = (key: SortKey) => {
+    if (key === sortKey) {
+      setDescending((prev) => !prev);
+    } else {
+      setSortKey(key);
+      setDescending(key !== "name");
+    }
+  };
+
+  return (
+    <div role="region" aria-label="Inference profiles" className="overflow-x-auto">
+      <table className="w-full border-collapse text-sm">
+        <thead>
+          <tr>
+            {(
+              [
+                ["name", "Profile"],
+                ["ctxTokens", "Context"],
+                ["prefillTokS", "Prefill (tok/s)"],
+                ["decodeTokS", "Decode (tok/s)"],
+              ] as const
+            ).map(([key, label]) => (
+              <th
+                key={key}
+                scope="col"
+                aria-sort={
+                  sortKey === key
+                    ? descending
+                      ? "descending"
+                      : "ascending"
+                    : "none"
+                }
+                className="text-left px-3 py-2 border-b border-neutral-800"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleSort(key)}
+                  className="font-medium hover:underline focus-visible:outline focus-visible:outline-2"
+                >
+                  {label}
+                </button>
+              </th>
+            ))}
+            <th scope="col" className="px-3 py-2 border-b border-neutral-800 text-right">
+              Actions
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((p) => {
+            const isSelected = p.name === activeName;
+            return (
+              <tr
+                key={p.name}
+                aria-selected={isSelected}
+                onClick={() => onSelect(p.name)}
+                className={isSelected ? "bg-neutral-900" : "hover:bg-neutral-950"}
+              >
+                <td className="px-3 py-2 font-mono">{p.name}</td>
+                <td className="px-3 py-2 tabular-nums">{formatCtx(p.ctxTokens)}</td>
+                <td className="px-3 py-2 tabular-nums">{p.prefillTokS.toFixed(1)}</td>
+                <td className="px-3 py-2 tabular-nums font-semibold">
+                  {p.decodeTokS.toFixed(1)}
+                </td>
+                <td className="px-3 py-2 text-right">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onBench(p.name);
+                    }}
+                    className="px-2 py-1 border border-neutral-700 disabled:opacity-40"
+                  >
+                    Bench
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+```
+
+Accessibility check: Make sure the row selection is also keyboard-accessible by putting a real `<button>` or radio inside the first cell rather than relying solely on `onClick` on `<tr>`, and use `tabular-nums` so numbers align cleanly while live benchmarks update.
+
+---
+
+# Section 5: Linux Kernel, CUDA, PCIe & systemd Troubleshooting
+
+```text
+$ nvidia-smi --query-gpu=name,driver_version,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,memory.total,memory.used,power.draw --format=csv
+NVIDIA GeForce RTX 3060, 570.124.04, 00000000:01:00.0, 4, 4, 16, 12288 MiB, 10971 MiB, 138.42 W
+
+$ journalctl -u llm-server.service -n 20 --no-pager
+Dec 27 00:58:46 workstation rustingstrata[2310815]: loading Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf
+Dec 27 00:58:47 workstation rustingstrata[2310815]: cuda device 0: NVIDIA GeForce RTX 3060, sm_86
+Dec 27 00:58:47 workstation rustingstrata[2310815]: calibration: ~/.cache/rusting_strata/strata-Qwen4-35B-A3B-Uncensored-Q4_K_M.json
+Dec 27 00:58:50 workstation rustingstrata[2310815]: GPU memory: 3635 MB for weights and state (KV 720 MB for 131072 tokens, prefill 359 MB); plus 3105 of 10496 experts on the GPU in 5650 MB
+Dec 27 00:58:50 workstation rustingstrata[2310815]: settings: ctx 131072, kv q4, chunk 1024 (flag), mtp 2 (flag), short 129 (calibration), threads 3 (calibration), cache-ram 4096 MB
+Dec 27 00:59:13 workstation rustingstrata[2310815]: VRAM: a 5 MiB buffer uses part of the 1024 MiB --vram-margin (964 MiB free)
+Dec 27 00:59:54 workstation rustingstrata[2310815]: done: prompt=13714 tok -> 0 tok, prefill 338.5 tok/s, expert hit rate 77.0%, finish=cut
+```
+
+Troubleshooting Q&A:
+Q: Why did our MoE model show 85 tok/s during synthetic benchmarking but only 40 tok/s on real interactive prompts?
+A: Synthetic built-in prose typically activates a very narrow subset of Mixture-of-Experts routing paths. When only 30% of experts fit in GPU VRAM, narrow prose stays almost entirely inside the GPU-resident cache (high hit rate, minimal PCIe/CPU fallback). Real coding, SQL, JSON tool schemas, and multi-turn chat route across diverse experts in every layer. Each cache miss stalls the decode step waiting for CPU AVX2/RAM matvec execution and optional asynchronous cache swaps into VRAM.
+
+Q: How does `--kv-host all` interact with PCIe bandwidth and VRAM capacity?
+A: Moving the KV cache out of VRAM into pinned host RAM frees space for hundreds of extra hot experts on the GPU. For short-to-medium contexts, reading fewer CPU-offloaded experts outweighs the extra PCIe cost of fetching KV blocks from RAM. At very long contexts (256K–512K), KV attention reads grow linearly with sequence length, so benchmark both VRAM-resident quantized KV (`q4`/`q2`) and `--kv-host all` with a realistic multi-domain prompt file.
+
+Q: Does `LD_PRELOAD` with a SOCKS proxy library break CUDA kernel compilation?
+A: Yes. Some proxy wrappers intercept `dlopen`, `stat`, or socket calls used by NVRTC and the driver, causing severe slowdowns or mysterious hangs during first-run kernel compilation. Always strip `LD_PRELOAD` and proxy environment variables before spawning the inference engine, and set `HOME` explicitly so cached `.cubin` kernels and expert profiles are found reliably.
+
+Q: Why does a desktop compositor (KWin/Mutter/Hyprland) affect `--vram-margin`?
+A: Wayland compositors, browsers, and Electron apps allocate framebuffer and texture memory on the same GPU when no iGPU is active. Reserving 768–1024 MiB via `--vram-margin` prevents allocation failures and desktop stutter during large prompt prefills, while leaving the remaining budget for model weights, KV cache, and hot expert slots.
+
+---
+
+# Section 6: Structured Tool-Calling Schemas & Agent Turns
+
+```json
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "search_repository",
+        "description": "Search source files using ripgrep with literal or regex patterns.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string", "description": "Pattern to search for." },
+            "path": { "type": "string", "description": "Relative directory or file path." },
+            "case_sensitive": { "type": "boolean", "default": false },
+            "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+          },
+          "required": ["query"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run_benchmark",
+        "description": "Execute a single benchmark trial against an existing inference profile.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "profile": { "type": "string", "description": "Saved profile name." },
+            "prompt_tokens": { "type": "integer", "enum": [512, 1024, 2048, 4096] },
+            "gen_tokens": { "type": "integer", "minimum": 16, "maximum": 512, "default": 64 },
+            "reps": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
+            "prompt_file": { "type": "string", "description": "Optional path to realistic corpus." }
+          },
+          "required": ["profile"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file_range",
+        "description": "Read a contiguous line range from a UTF-8 text file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "start_line": { "type": "integer", "minimum": 1 },
+            "end_line": { "type": "integer", "minimum": 1 }
+          },
+          "required": ["path", "start_line", "end_line"]
+        }
+      }
+    }
+  ]
+}
+```
+
+Assistant tool call:
+```json
+{
+  "tool_calls": [
+    {
+      "id": "call_9f2a1c",
+      "type": "function",
+      "function": {
+        "name": "search_repository",
+        "arguments": "{\"query\":\"bench_candidate\",\"path\":\"src\"}"
+      }
+    },
+    {
+      "id": "call_9f2a1d",
+      "type": "function",
+      "function": {
+        "name": "run_benchmark",
+        "arguments": "{\"profile\":\"Q4-128K\",\"prompt_tokens\":2048,\"gen_tokens\":64,\"reps\":2}"
+      }
+    }
+  ]
+}
+```
+
+Tool response (`call_9f2a1c`):
+```json
+{
+  "matches": [
+    { "file": "src/tuner.rs", "line": 977, "text": "match bench_candidate(" },
+    { "file": "src/tuner.rs", "line": 1252, "text": "match bench_candidate(" },
+    { "file": "src/tuner.rs", "line": 1465, "text": "match bench_candidate(" },
+    { "file": "src/tuner.rs", "line": 2154, "text": "fn bench_candidate(" }
+  ]
+}
+```
+
+---
+
+# Section 7: Technical Writing, Algorithms & Reasoning
+
+### Speculative Decoding and Expected Speedup
+
+Consider speculative decoding with a draft head that proposes $k$ tokens per verification step. Suppose each drafted token is accepted independently with probability $\alpha \in [0, 1)$, and one target verification pass always emits either the first rejected position (resampled) or a bonus token when all $k$ drafts match. The expected number of accepted tokens per step is the truncated geometric sum:
+
+$$E[\text{tokens}] = \sum_{i=0}^{k} \alpha^i = \frac{1 - \alpha^{k+1}}{1 - \alpha}$$
+
+If drafting $k$ tokens adds fractional latency $c \cdot k$ relative to one target verification pass (where $c$ is typically $0.04$ to $0.15$ depending on whether the draft head fits on GPU and shares activations), the net speedup is approximately:
+
+$$S(k, \alpha, c) = \frac{1 - \alpha^{k+1}}{(1 - \alpha)(1 + c k)}$$
+
+When $\alpha = 0.68$ and $c = 0.12$:
+- For $k = 1$: $E = 1.68$, overhead $1.12$, net speedup $\approx 1.50\times$.
+- For $k = 2$: $E = 2.14$, overhead $1.24$, net speedup $\approx 1.73\times$.
+- For $k = 3$: $E = 2.46$, overhead $1.36$, net speedup $\approx 1.81\times$.
+
+In practice, draft acceptance drops at higher sampling temperatures and across entropy spikes (such as choosing variable names, starting a new sentence, or switching from prose to code). Even more importantly, in a hybrid GPU+CPU Mixture-of-Experts engine, verifying $k+1$ tokens simultaneously activates the union of their routed experts. If those tokens diverge into different topics, the extra CPU expert misses can wipe out the theoretical speculative speedup—making smaller $k$ (1 or 2) optimal for memory-constrained GPUs.
+
+### Planning an Incremental Cache Warmup Strategy
+
+Suppose you run a local coding assistant over a 150,000-line monorepo with four recurring workflows: Rust backend refactoring, SQL schema migrations, React UI components, and incident triage from systemd logs. If your GPU only holds 30% of model experts, cold-starting a session on one workflow and abruptly switching to another causes a brief dip in generation speed while the hot-expert cache adjusts.
+
+To keep latency predictable:
+1. Keep one persistent server process running across related tasks so the exponential moving average of expert activations (`profile-*.f32`) reflects your actual workload distribution rather than synthetic benchmarks.
+2. Benchmark candidate configurations (context length, KV quantization, chunk size, MTP drafts, and `--kv-host`) using a mixed corpus that spans all four workflows.
+3. Track median (`p50`) and tail (`p95`) decode speed alongside expert hit rate and MTP acceptance rate; raw peak tok/s from a repetitive paragraph rarely predicts interactive responsiveness.
+4. Reserve enough host RAM for the OS page cache and the server's prefix cache (`--cache-ram`) so long system prompts and repository context blocks are reused without paying full prefill latency on every turn.
+
+### Quick Math & Logic Check
+
+A distributed log collector ingests 48,000 events per second across 6 shards. Each event averages 640 bytes uncompressed and compresses to 28% of its original size with zstd level 3. Daily raw ingest is:
+- $48,000 \times 640 = 30.72\text{ MB/s}$ raw ($\approx 2.65\text{ TB/day}$).
+- Compressed throughput: $30.72 \times 0.28 = 8.60\text{ MB/s}$ ($\approx 743\text{ GB/day}$).
+- With 3x replication and 30-day retention: $743 \times 3 \times 30 \approx 66.9\text{ TB}$ total cluster storage before filesystem overhead and compaction headroom (plan ~85–90 TB usable).
+
+When evaluating cache eviction policies for variable-size objects (like KV blocks or MoE expert slabs), classic LRU suffers from scan pollution whenever a single large prompt touches hundreds of cold experts once. Segmented LRU (SLRU) or TinyLFU resists one-hit wonders by requiring a second access before promoting an entry into the protected hot segment. That simple admission filter prevents a single off-topic request from evicting the core experts needed for the rest of a coding session.
+
+### Final Checklist for Realistic Benchmarking
+- Never rely solely on a short repeated paragraph when tuning hybrid MoE systems.
+- Combine prose, code, structured JSON, logs, SQL, and technical math in the prompt file.
+- Ensure the prompt length in tokens exceeds the largest `--pp` value you test (such as 4096).
+- Record both prefill throughput (prompt processing) and decode throughput (token generation), along with peak VRAM used on the target GPU.

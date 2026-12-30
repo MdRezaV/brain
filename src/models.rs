@@ -92,6 +92,7 @@ const QUANTS: &[&str] = &[
     "IQ4_NL",
     "UD-Q2_K_XL",
     "UD-Q4_K_XL",
+    "PTQ1_0",
     "Q2_K_S",
     "Q3_K_M",
     "Q3_K_S",
@@ -99,6 +100,12 @@ const QUANTS: &[&str] = &[
     "Q4_K_S",
     "Q5_K_M",
     "Q5_K_S",
+    "TQ1_G",
+    "TQ1_0",
+    "TQ2_0",
+    "TQ2_T",
+    "TQK6",
+    "TQK7",
     "Q6_K",
     "Q2_K",
     "Q4_0",
@@ -109,6 +116,13 @@ const QUANTS: &[&str] = &[
     "F32",
     "BF16",
 ];
+
+/// True for Loyal Puli's packed ternary `TQ1_G` GGUF format, which needs the
+/// patched `llama-puli` backend instead of `rustingstrata`.
+pub fn is_tq1_g(path: &Path) -> bool {
+    let name = name_of(path).to_ascii_uppercase();
+    name.ends_with("-TQ1_G") || name.ends_with("_TQ1_G") || name.contains("-TQ1_G-")
+}
 
 /// "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" is the first shard of the
 /// model "Qwen4-35B-A3B-Q4_K_M".
@@ -152,27 +166,57 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// Every model file in a folder.
+/// Every model file in a folder, including `<dir>/<name>` and `<dir>/<name>/base`
+/// child folders (skipping `LoRA` and hidden folders).
 ///
 /// The shards of a split model are put together, so one model is one entry
 /// with the size of all of its files.
 pub fn discover(dir: &Path) -> Vec<Model> {
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut scan = |folder: &Path| {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return;
         };
-        if !name.to_lowercase().ends_with(".gguf") {
-            continue;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_lowercase().ends_with(".gguf") {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else { continue };
+            if seen.insert(path.clone()) {
+                files.push((name.to_string(), path, md.len()));
+            }
         }
-        let Ok(md) = entry.metadata() else { continue };
-        files.push((name.to_string(), path, md.len()));
+    };
+    scan(dir);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.starts_with('.') && !n.eq_ignore_ascii_case("lora"))
+            })
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            scan(&sub);
+            let base = sub.join("base");
+            if base.is_dir() {
+                scan(&base);
+            }
+        }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     // the shards of a split model belong together
     let mut groups: BTreeMap<String, Vec<(u32, PathBuf, u64)>> = BTreeMap::new();
@@ -268,32 +312,32 @@ pub fn model_size(path: &Path) -> u64 {
 
 /// The MTP head that belongs to a model.
 ///
-/// The heads are named after the model they belong to, so one that carries
-/// the family of the model is the one that fits. When there is none, the
-/// first head in the folder is used.
+/// The heads are named after the model they belong to, so only one that
+/// carries the family of the model is returned.
 pub fn mtp_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
-    let heads: Vec<&Model> = models.iter().filter(|m| m.kind == Kind::Mtp).collect();
-    if heads.is_empty() {
+    if family.is_empty() {
         return None;
     }
-    heads
+    let needle = family.to_lowercase();
+    models
         .iter()
-        .find(|m| m.name.contains(family))
-        .or_else(|| heads.first())
-        .copied()
+        .filter(|m| m.kind == Kind::Mtp)
+        .find(|m| m.name.to_lowercase().contains(&needle))
 }
 
 /// The projector that belongs to a model.
+///
+/// Projectors are matched by model family so another model's projector is
+/// never attached by mistake.
 pub fn mmproj_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
-    let projectors: Vec<&Model> = models.iter().filter(|m| m.kind == Kind::Mmproj).collect();
-    if projectors.is_empty() {
+    if family.is_empty() {
         return None;
     }
-    projectors
+    let needle = family.to_lowercase();
+    models
         .iter()
-        .find(|m| m.name.contains(family))
-        .or_else(|| projectors.first())
-        .copied()
+        .filter(|m| m.kind == Kind::Mmproj)
+        .find(|m| m.name.to_lowercase().contains(&needle))
 }
 
 /// The folder the models are in, when the one that is written down has no
@@ -375,4 +419,88 @@ pub fn family_of(path: &Path) -> String {
         }
     }
     name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tq1_g_family_quant_and_engine_marker() {
+        let model = Model {
+            path: PathBuf::from("/mnt/ext/Models/Loyal-Puli-1.5-30B/Loyal-Puli-1.5-30B-TQ1_G.gguf"),
+            shards: vec![PathBuf::from(
+                "/mnt/ext/Models/Loyal-Puli-1.5-30B/Loyal-Puli-1.5-30B-TQ1_G.gguf",
+            )],
+            name: "Loyal-Puli-1.5-30B-TQ1_G".into(),
+            size: 7_603_581_504,
+            kind: Kind::Base,
+        };
+        assert_eq!(model.family(), "Loyal-Puli-1.5-30B");
+        assert_eq!(model.quant(), "TQ1_G");
+        assert!(is_tq1_g(&model.path));
+        assert!(!is_tq1_g(Path::new(
+            "/mnt/ext/Models/Qwen4-35B-A3B/base/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+        )));
+    }
+
+    #[test]
+    fn mtp_and_mmproj_match_only_their_own_family() {
+        let models = vec![
+            Model {
+                path: PathBuf::from("/m/mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"),
+                shards: vec![],
+                name: "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M".into(),
+                size: 1,
+                kind: Kind::Mtp,
+            },
+            Model {
+                path: PathBuf::from("/m/mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf"),
+                shards: vec![],
+                name: "mmproj-Qwen4-35B-A3B-Uncensored-BF16".into(),
+                size: 1,
+                kind: Kind::Mmproj,
+            },
+        ];
+        assert!(mtp_for(&models, "Qwen4-35B-A3B-Uncensored").is_some());
+        assert!(mmproj_for(&models, "Qwen4-35B-A3B-Uncensored").is_some());
+        assert!(mtp_for(&models, "Loyal-Puli-1.5-30B").is_none());
+        assert!(mmproj_for(&models, "Loyal-Puli-1.5-30B").is_none());
+        assert!(mtp_for(&models, "").is_none());
+    }
+
+    #[test]
+    fn discover_scans_nested_model_and_base_dirs_but_skips_lora() {
+        let root = std::env::temp_dir().join(format!(
+            "brain-models-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("Loyal-Puli-1.5-30B")).unwrap();
+        std::fs::create_dir_all(root.join("Qwen4-35B-A3B/base")).unwrap();
+        std::fs::create_dir_all(root.join("Qwen4-35B-A3B/LoRA")).unwrap();
+        std::fs::create_dir_all(root.join("LoRA")).unwrap();
+        std::fs::write(
+            root.join("Loyal-Puli-1.5-30B/Loyal-Puli-1.5-30B-TQ1_G.gguf"),
+            b"a",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Qwen4-35B-A3B/base/Qwen4-35B-A3B-Q4_K_M.gguf"),
+            b"b",
+        )
+        .unwrap();
+        std::fs::write(root.join("LoRA/adapter.gguf"), b"c").unwrap();
+
+        let found = discover(&root);
+        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Loyal-Puli-1.5-30B-TQ1_G", "Qwen4-35B-A3B-Q4_K_M"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

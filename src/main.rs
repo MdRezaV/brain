@@ -5,10 +5,12 @@ mod config;
 mod gpu;
 mod models;
 mod opencode;
+mod power;
 mod server;
 mod stats;
 mod sys;
 mod theme;
+mod tuner;
 
 use anyhow::Result;
 use gpui::prelude::*;
@@ -48,15 +50,15 @@ fn main() -> Result<()> {
             println!("brain {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some("profiles") => {
-            list_profiles(&Cli::new()?);
-            return Ok(());
-        }
+        Some("profiles") => return profiles_cmd(&Cli::new()?, &args[1..]),
+        Some("tune") => return tune_cmd(&Cli::new()?, &args[1..]),
+        Some("config") => return config_cmd(&Cli::new()?, &args[1..]),
         Some("models") => {
             list_models(&Cli::new()?);
             return Ok(());
         }
-        Some("sync") => return sync(&Cli::new()?),
+        Some("power") => return power_cmd(&Cli::new()?, &args[1..]),
+        Some("sync") => return sync(&Cli::new()?, &args[1..]),
         Some("gui") => return gui(&args[1..]),
         None => {}
         Some(other) => {
@@ -94,7 +96,7 @@ fn gui(args: &[String]) -> Result<()> {
             Some(tab) => tab,
             None => {
                 eprintln!("brain: '{name}' is not a page");
-                eprintln!("Choose profiles, models, requests, logs or doctor");
+                eprintln!("Choose profiles, tune, models, power, requests, logs or doctor");
                 std::process::exit(1);
             }
         },
@@ -133,8 +135,12 @@ fn gui(args: &[String]) -> Result<()> {
                 let filter = cx.new(|cx: &mut Context<InputState>| {
                     InputState::new(window, cx).placeholder("Search logs")
                 });
+                // the box the profile editor edits profile names with
+                let profile_name = cx.new(|cx: &mut Context<InputState>| {
+                    InputState::new(window, cx).placeholder("Profile name")
+                });
                 cx.new(|cx: &mut Context<app::Brain>| {
-                    match app::Brain::new(config.clone(), filter, tab, cx) {
+                    match app::Brain::new(config.clone(), filter, profile_name, tab, cx) {
                         Ok(brain) => brain,
                         Err(e) => {
                             eprintln!("brain: {e}");
@@ -194,33 +200,70 @@ fn usage() {
 brain — RustingStrata monitor
 
   brain                      Open the desktop app
-  brain gui --page <name>    Open profiles, models, requests, logs or doctor
+  brain gui --page <name>    Open profiles, tune, models, power, requests, logs or doctor
   brain serve                Start the default profile
   brain serve --context 32K  Start with a different context
   brain stop                 Stop the server
   brain status               Show server state, memory and throughput
   brain doctor               Run system checks
   brain profiles             List profiles and benchmarks
+  brain profiles generate    Create hardware-tailored profiles for this GPU
+  brain tune                 Auto-tune full matrix, max-speed, max-prefill, max-context, balanced or all
+  brain config               View or update VRAM/RAM reserves and renderer
   brain models               List model files, adapters and draft heads
-  brain sync                 Update OpenCode limits and input types
+  brain power                Show or apply GPU and CPU power/frequency limits
+  brain sync [--revert]      Update OpenCode for the running model, or revert to last config
 
 Options for brain serve
 
-  --context <n>     Profile name or context size, e.g. Q4-64K or 65536
-  --effort <e>      none, off, minimal, low, medium, high, xhigh or max
-  --kv <format>     KV cache format, e.g. f16, q8, q4 or q2
-  --chunk <n>       Prefill chunk size in tokens
-  --model <file>    Model name or GGUF path
-  --lora <file>     Adapter name or path. Repeat to combine adapters.
-  --no-lora         Disable adapters
-  --lora-scale <f>  Adapter strength from 0 to 2
-  --mtp             Enable the MTP draft head
-  --no-mtp          Disable MTP
-  --mtp-drafts <n>  Draft tokens per step
-  --vision          Enable image input using the CPU projector
-  --no-vision       Disable image input
-  --save            Save overrides to the chosen profile
-  --dry-run         Show launch settings without starting a server
+  --context <n>        Profile name or context size, e.g. Q4-64K or 65536
+  --effort <e>         none, off, minimal, low, medium, high, xhigh or max
+  --kv <format>        KV cache format, e.g. f16, q8, q4 or q2
+  --kv-host <all|N>    Keep KV cache in host RAM (all or from layer N)
+  --chunk <n>          Prefill chunk size in tokens
+  --vram-margin <mb>   VRAM reserved for desktop apps in MiB (0 = engine default)
+  --ple-rows <mode>    auto, ram or disk for Qwen4 PLE table
+  --parallel <n>       Concurrent request slots
+  --spec-type <type>   Speculative lookup cascade (suffix, ngram-cache, ...)
+  --pin / --no-pin     Pin CPU expert threads to physical cores
+  --prefill-cpu        Use CPU for experts missing from VRAM during prefill
+  --model <file>       Model name or GGUF path
+  --lora <file>        Adapter name or path. Repeat to combine adapters.
+  --no-lora            Disable adapters
+  --lora-scale <f>     Adapter strength from 0 to 2
+  --mtp                Enable the MTP draft head
+  --no-mtp             Disable MTP
+  --mtp-drafts <n>     Draft tokens per step
+  --vision             Enable image input using the CPU projector
+  --no-vision          Disable image input
+  --no-wait            Skip waiting for readiness and auto-configuring OpenCode
+  --save               Save overrides to the chosen profile
+  --dry-run            Show launch settings without starting a server
+
+Options for brain config
+
+  --opencode-auto      Auto-configure OpenCode on ready and revert on stop
+  --no-opencode-auto   Leave OpenCode configuration manual
+
+Options for brain tune
+
+  --mode <m>           full, max-speed, max-prefill, max-context, balanced, extended, all or calibrate
+  --profile <name>     Optimize one specific profile
+  --extended           Keep KV, ctx & VRAM reserve fixed; test chunk, HostKV, MTP, PLE, Spec & CPU
+  --depth <d>          quick, standard or thorough
+  --kv <list>          Comma-separated KV formats for this run (e.g. q2,q4)
+  --contexts <list>    Comma-separated context sizes in K (e.g. 32,64,128)
+  --vram-margin <mb>   Override desktop VRAM reserve for this run
+
+Options for brain power
+
+  --gpu <watts>        Set NVIDIA GPU power limit in watts
+  --cpu-watts <watts>  Set CPU RAPL PL1 (sustained) power limit in watts
+  --cpu-pl2 <watts>    Set CPU RAPL PL2 (burst) power limit in watts
+  --cpu-mhz <mhz>      Cap maximum CPU frequency in MHz
+  --turbo / --no-turbo Enable or disable CPU turbo/boost
+  --epp <pref>         Energy performance preference (power, balance_power, ...)
+  --reset              Restore hardware default GPU and CPU limits
 "
     );
 }
@@ -362,12 +405,143 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             }
         }
     }
+    if let Some(margin) = flag(args, "--vram-margin") {
+        match margin.parse::<u64>() {
+            Ok(mb) => profile.vram_margin_mb = Some(mb),
+            Err(_) => {
+                eprintln!("brain: invalid VRAM reserve '{margin}'");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(kv_host) = flag(args, "--kv-host") {
+        profile.kv_host =
+            if kv_host.eq_ignore_ascii_case("none") || kv_host.eq_ignore_ascii_case("gpu") {
+                None
+            } else {
+                Some(kv_host)
+            };
+    }
+    if let Some(ple) = flag(args, "--ple-rows") {
+        profile.ple_rows = Some(ple);
+    }
+    if let Some(par) = flag(args, "--parallel") {
+        match par.parse::<u32>() {
+            Ok(n) if n >= 1 => profile.parallel = Some(n),
+            _ => {
+                eprintln!("brain: invalid parallel slot count '{par}'");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(spec) = flag(args, "--spec-type") {
+        profile.spec_type = if spec.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(spec)
+        };
+    }
+    if has_flag(args, "--pin") {
+        profile.pin = true;
+    }
+    if has_flag(args, "--no-pin") {
+        profile.pin = false;
+    }
+    if has_flag(args, "--prefill-cpu") {
+        profile.prefill_cpu = true;
+    }
+    if has_flag(args, "--no-prefill-cpu") {
+        profile.prefill_cpu = false;
+    }
+    if has_flag(args, "--fast-cpu") {
+        profile.fast_cpu = true;
+    }
+    if has_flag(args, "--no-fast-cpu") {
+        profile.fast_cpu = false;
+    }
 
     if has_flag(args, "--dry-run") {
+        let model_path =
+            crate::models::first_shard(std::path::Path::new(&config.profile_model(&profile)));
+        let engine = server::Engine::for_model(std::path::Path::new(&model_path));
+        if engine == server::Engine::LlamaServer {
+            let (k_src, v_src) = match (&profile.k, &profile.v) {
+                (Some(k), Some(v)) => (k.as_str(), v.as_str()),
+                _ => (profile.kv.as_str(), profile.kv.as_str()),
+            };
+            println!(
+                "Profile {}\n  engine {}\n  ctx {} (swa-full) · kv {}/{} · batch {} · ubatch {} · effort {}",
+                profile.name,
+                engine.label(),
+                server::llama_effective_ctx(profile.ctx),
+                server::map_llama_kv(k_src),
+                server::map_llama_kv(v_src),
+                profile.chunk.clamp(128, 2048),
+                profile.chunk.clamp(128, 256),
+                profile.effort
+            );
+            if let Some(par) = profile.parallel.filter(|&n| n > 1) {
+                println!("  parallel slots: {par}");
+            }
+            if !config.sampling.is_auto() {
+                println!("  sampling: {}", config.sampling.summary());
+            }
+            println!("  model: {}", config.profile_model_id(&profile));
+            if !profile.works {
+                println!("  Unsupported KV format on this GPU");
+            }
+            return Ok(());
+        }
+        let margin = config.effective_vram_margin(&profile);
         println!(
-            "Profile {}\n  ctx {} · kv {} · chunk {} · effort {}",
-            profile.name, profile.ctx, profile.kv, profile.chunk, profile.effort
+            "Profile {}\n  ctx {} · kv {}{} · chunk {} · effort {}",
+            profile.name,
+            profile.ctx,
+            profile.kv,
+            profile
+                .kv_host
+                .as_deref()
+                .map(|h| format!(" (host: {h})"))
+                .unwrap_or_default(),
+            profile.chunk,
+            profile.effort
         );
+        println!(
+            "  vram reserve: {}",
+            if margin > 0 {
+                format!("{margin} MiB")
+            } else {
+                "engine default (512 MiB)".into()
+            }
+        );
+        if config.ram_margin_mb > 0 {
+            println!("  ram reserve: {} MiB", config.ram_margin_mb);
+        }
+        if let Some(ple) = &profile.ple_rows {
+            println!("  ple rows: {ple}");
+        }
+        if let Some(par) = profile.parallel.filter(|&n| n > 1) {
+            println!("  parallel slots: {par}");
+        }
+        if let Some(spec) = &profile.spec_type {
+            println!("  speculative lookup: {spec}");
+        }
+        if profile.pin || profile.prefill_cpu || profile.fast_cpu {
+            let mut opts = Vec::new();
+            if profile.pin {
+                opts.push("pin");
+            }
+            if profile.prefill_cpu {
+                opts.push("prefill-cpu");
+            }
+            if profile.fast_cpu {
+                opts.push("fast-cpu");
+            }
+            println!("  cpu options: {}", opts.join(" "));
+        }
+        if !config.sampling.is_auto() {
+            println!("  sampling: {}", config.sampling.summary());
+        }
         println!("  model: {}", config.profile_model_id(&profile));
         let loras = config.profile_lora(&profile);
         if loras.is_empty() {
@@ -389,9 +563,9 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         println!(
             "  mtp: {}{}",
             if config.mtp_enabled(&profile) {
-                "on"
+                format!("on (×{} drafts)", config.effective_mtp_drafts(&profile))
             } else {
-                "off"
+                "off".into()
             },
             match config.profile_mtp_model(&profile) {
                 Some(m) => format!(
@@ -445,6 +619,37 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             // what runs is what is remembered, so the next start comes back
             // to this state
             remember(&mut config, &profile, vision);
+            if config.opencode_auto
+                && !opencode::has_backup()
+                && let Some(st) = stats::fetch(&config.addr)
+                && st.is_ready()
+            {
+                let target = opencode::Target {
+                    addr: config.addr.clone(),
+                    ctx: if st.ctx > 0 {
+                        st.ctx as u32
+                    } else {
+                        profile.ctx
+                    },
+                    output: config.opencode_output(&profile),
+                    image: vision,
+                    model_id: if !st.model.is_empty() {
+                        st.model
+                    } else {
+                        config.profile_model_id(&profile)
+                    },
+                };
+                match opencode::apply(&target) {
+                    Ok(()) => {
+                        let _ = opencode::reload();
+                        println!(
+                            "  OpenCode · strata/{} · {} context · {} output",
+                            target.model_id, target.ctx, target.output
+                        );
+                    }
+                    Err(e) => println!("  OpenCode config failed. {e}"),
+                }
+            }
             return Ok(());
         }
         println!(
@@ -453,6 +658,9 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             profile.name
         );
         server::stop_pid(srv.pid)?;
+        if opencode::has_backup() && matches!(opencode::revert(), Ok(true)) {
+            let _ = opencode::reload();
+        }
     }
 
     let pid = server::start(&config, &profile, vision)?;
@@ -467,20 +675,52 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         config.addr,
         config.log_file
     );
-    // opencode has to know the new context, or it cuts the prompt short
-    let output = config.opencode_output(&profile);
-    match opencode::sync(
-        profile.ctx,
-        output,
-        vision,
-        &config.profile_model_id(&profile),
-    ) {
-        Ok(()) => println!("  OpenCode · {} context · {output} output", profile.ctx),
-        Err(e) => println!("  OpenCode sync failed. {e}"),
-    }
     // what runs is what is remembered, so the next start - of the app or of
     // the server - comes back to this state
     remember(&mut config, &profile, vision);
+    if config.opencode_auto {
+        if has_flag(args, "--no-wait") {
+            println!("  OpenCode · skipped (--no-wait); run 'brain sync' once ready");
+        } else {
+            println!("  Waiting for server to become ready…");
+            match server::wait_ready(&config.addr, pid, std::time::Duration::from_secs(300)) {
+                Ok(st) => {
+                    let target = opencode::Target {
+                        addr: config.addr.clone(),
+                        ctx: if st.ctx > 0 {
+                            st.ctx as u32
+                        } else {
+                            profile.ctx
+                        },
+                        output: config.opencode_output(&profile),
+                        image: vision,
+                        model_id: if !st.model.is_empty() {
+                            st.model
+                        } else {
+                            config.profile_model_id(&profile)
+                        },
+                    };
+                    match opencode::apply(&target) {
+                        Ok(()) => {
+                            let _ = opencode::reload();
+                            println!(
+                                "  OpenCode · strata/{} · {} context · {} output",
+                                target.model_id, target.ctx, target.output
+                            );
+                        }
+                        Err(e) => println!("  OpenCode config failed. {e}"),
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "brain: {e} (OpenCode was not modified; check {})",
+                        config.log_file
+                    );
+                    return Err(e);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -497,8 +737,22 @@ fn remember(config: &mut Config, profile: &Profile, vision: bool) {
 }
 
 /// Tell opencode which context the server runs with, how long a reply may
-/// be, and what the model can take.
-fn sync(cli: &Cli) -> Result<()> {
+/// be, and what the model can take — or revert to the last saved config.
+fn sync(cli: &Cli, args: &[String]) -> Result<()> {
+    if has_flag(args, "--revert") {
+        match opencode::revert() {
+            Ok(true) => {
+                let _ = opencode::reload();
+                println!("OpenCode reverted to previous config");
+            }
+            Ok(false) => println!("No saved OpenCode config to revert"),
+            Err(e) => {
+                eprintln!("brain: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     let ctx = match &cli.info.server {
         Some(srv) => srv.ctx,
         None => Some(cli.serve_profile().ctx),
@@ -523,15 +777,26 @@ fn sync(cli: &Cli) -> Result<()> {
         .and_then(|s| s.model.as_deref())
         .map(|path| crate::models::name_of(std::path::Path::new(path)))
         .unwrap_or_else(|| cli.config.profile_model_id(profile));
-    match opencode::sync(ctx, output, image, &model) {
-        Ok(()) => println!(
-            "OpenCode · {ctx} context · {output} output · {}",
-            if image {
-                "text and images"
-            } else {
-                "text only"
-            }
-        ),
+    let target = opencode::Target {
+        addr: cli.config.addr.clone(),
+        ctx,
+        output,
+        image,
+        model_id: model,
+    };
+    match opencode::apply(&target) {
+        Ok(()) => {
+            let _ = opencode::reload();
+            println!(
+                "OpenCode · strata/{} · {ctx} context · {output} output · {}",
+                target.model_id,
+                if image {
+                    "text and images"
+                } else {
+                    "text only"
+                }
+            );
+        }
         Err(e) => {
             eprintln!("brain: {e}");
             std::process::exit(1);
@@ -542,10 +807,20 @@ fn sync(cli: &Cli) -> Result<()> {
 
 /// Stop the server.
 fn stop() -> Result<()> {
-    if server::stop()? {
+    let stopped = server::stop()?;
+    let reverted = opencode::revert();
+    if stopped {
         println!("Server stopped");
     } else {
         println!("Server already stopped");
+    }
+    match reverted {
+        Ok(true) => {
+            let _ = opencode::reload();
+            println!("  OpenCode reverted to previous config");
+        }
+        Ok(false) => {}
+        Err(e) => println!("  OpenCode revert failed. {e}"),
     }
     Ok(())
 }
@@ -610,22 +885,260 @@ fn status(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// `brain profiles` or `brain profiles generate [--replace] [--kv q2,q4]`.
+fn profiles_cmd(cli: &Cli, args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("generate") {
+        let replace = has_flag(&args[1..], "--replace");
+        let hw = tuner::HardwareProfile::from_sys(&cli.info, &cli.config);
+        let mut cfg = cli.config.clone();
+        if let Some(kvs) = flag(&args[1..], "--kv") {
+            let parsed = parse_kv_list(&kvs)?;
+            cfg.tune_kvs = parsed;
+        }
+        let opts = tuner::TuneOptions::from_config(&cfg);
+        let generated = tuner::generate_profiles(&hw, &opts);
+        let count = generated.len();
+        cfg.apply_generated_profiles(generated, hw.gpu_name.clone(), replace);
+        cfg.save()?;
+        println!(
+            "{} {count} profiles for {} ({} · {} MiB AI budget, {} MiB desktop reserve)",
+            if replace { "Replaced with" } else { "Merged" },
+            hw.gpu_name,
+            hw.tier_label(),
+            hw.ai_budget_mb,
+            hw.vram_margin_mb
+        );
+        println!("Default profile · {}", cfg.serve_profile);
+        return Ok(());
+    }
+    list_profiles(cli);
+    Ok(())
+}
+
+fn parse_kv_list(raw: &str) -> Result<Vec<String>> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    anyhow::ensure!(
+        !list.is_empty(),
+        "No KV formats provided (use e.g. q2,q4,q8,f16)"
+    );
+    Ok(list)
+}
+
+fn parse_ctx_k_list(raw: &str) -> Result<Vec<u32>> {
+    let mut list = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim().trim_end_matches(['k', 'K']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v = trimmed
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("Invalid context size '{part}' (use e.g. 32,64,128)"))?;
+        anyhow::ensure!(v > 0, "Context size must be positive");
+        list.push(v);
+    }
+    anyhow::ensure!(!list.is_empty(), "No context sizes provided");
+    list.sort_unstable();
+    list.dedup();
+    Ok(list)
+}
+
+/// `brain config [--vram-margin <mb>] [--ram-margin <mb>] [--renderer <r>] [--auto]`
+fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
+    let mut cfg = cli.config.clone();
+    let hw = tuner::HardwareProfile::from_sys(&cli.info, &cfg);
+    let mut changed = false;
+
+    if has_flag(args, "--auto") {
+        cfg.vram_margin_mb = hw.recommended_vram_margin_mb();
+        cfg.ram_margin_mb = hw.recommended_ram_margin_mb();
+        cfg.renderer = if hw.has_igpu {
+            "intel".into()
+        } else {
+            "auto".into()
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--vram-margin") {
+        cfg.vram_margin_mb = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid VRAM reserve '{v}'"))?;
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--ram-margin") {
+        cfg.ram_margin_mb = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid RAM reserve '{v}'"))?;
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--renderer") {
+        cfg.renderer = v;
+        changed = true;
+    }
+    if has_flag(args, "--opencode-auto") {
+        cfg.opencode_auto = true;
+        changed = true;
+    }
+    if has_flag(args, "--no-opencode-auto") {
+        cfg.opencode_auto = false;
+        changed = true;
+    }
+    if changed {
+        cfg.save()?;
+    }
+
+    let hw = tuner::HardwareProfile::from_sys(&cli.info, &cfg);
+    println!("Machine · {}", hw.gpu_name);
+    println!(
+        "  topology       {}",
+        if hw.has_igpu {
+            "Dual-GPU (iGPU + NVIDIA dGPU)"
+        } else {
+            "Single-GPU desktop"
+        }
+    );
+    println!(
+        "  VRAM total     {} MiB ({} MiB driver reserved)",
+        hw.vram_total_mb, hw.vram_reserved_mb
+    );
+    println!(
+        "  VRAM reserve   {} MiB (recommended {} MiB)",
+        cfg.vram_margin_mb,
+        hw.recommended_vram_margin_mb()
+    );
+    println!(
+        "  AI VRAM budget {} MiB ({})",
+        hw.ai_budget_mb,
+        hw.tier_label()
+    );
+    println!(
+        "  RAM reserve    {} MiB (of {} MiB total)",
+        cfg.ram_margin_mb, hw.ram_total_mb
+    );
+    println!("  renderer       {}", cfg.renderer);
+    println!(
+        "  opencode       {}",
+        if cfg.opencode_auto {
+            "auto (configure on ready, revert on stop)"
+        } else {
+            "manual"
+        }
+    );
+    println!(
+        "  profiles       {} ({})",
+        cfg.profiles.len(),
+        if cfg.gpu_profile.is_empty() {
+            "legacy default table"
+        } else {
+            &cfg.gpu_profile
+        }
+    );
+    Ok(())
+}
+
+/// `brain tune [--mode ...] [--profile ...] [--depth ...] [--kv ...] [--contexts ...] [--vram-margin ...]`
+fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
+    let mut cfg = cli.config.clone();
+    if let Some(margin) = flag(args, "--vram-margin") {
+        cfg.vram_margin_mb = margin
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid VRAM reserve '{margin}'"))?;
+    }
+    if let Some(kvs) = flag(args, "--kv") {
+        cfg.tune_kvs = parse_kv_list(&kvs)?;
+    }
+    if let Some(ctxs) = flag(args, "--contexts") {
+        cfg.tune_contexts_k = parse_ctx_k_list(&ctxs)?;
+    }
+    let depth = match flag(args, "--depth") {
+        Some(d) => tuner::TuneDepth::parse(&d).ok_or_else(|| {
+            anyhow::anyhow!("Unknown depth '{d}' (use quick, standard, thorough)")
+        })?,
+        None => tuner::TuneDepth::Standard,
+    };
+    let mode = if has_flag(args, "--extended") {
+        let name = flag(args, "--profile").unwrap_or_else(|| cfg.serve_profile.clone());
+        tuner::TuneMode::ExtendedProfile(name)
+    } else if let Some(m) = flag(args, "--mode") {
+        if m.trim().eq_ignore_ascii_case("extended") {
+            let name = flag(args, "--profile").unwrap_or_else(|| cfg.serve_profile.clone());
+            tuner::TuneMode::ExtendedProfile(name)
+        } else {
+            tuner::TuneMode::parse(&m).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown mode '{m}' (use full, max-speed, max-prefill, max-context, balanced, extended, all, calibrate)"
+                )
+            })?
+        }
+    } else if let Some(name) = flag(args, "--profile") {
+        tuner::TuneMode::SingleProfile(name)
+    } else {
+        tuner::TuneMode::FullSuite
+    };
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tuner::run_tune(cfg, mode, depth, cancel, |ev| match ev {
+        tuner::TuneEvent::Started { mode, total } => {
+            println!(
+                "Auto-tune · {mode} ({total} trials · depth {})",
+                depth.label()
+            );
+        }
+        tuner::TuneEvent::Step {
+            index,
+            total,
+            label,
+            detail,
+        } => {
+            println!("[{index}/{total}] {label} — {detail}");
+        }
+        tuner::TuneEvent::Trial(t) => {
+            if t.ok {
+                println!(
+                    "  PASS  prefill {:6.1} tok/s · decode {:5.1} tok/s{}",
+                    t.prefill_tok_s,
+                    t.decode_tok_s,
+                    t.vram_used_mb
+                        .map(|m| format!(" · VRAM {m} MiB"))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!("  FAIL  {}", t.detail);
+            }
+        }
+        tuner::TuneEvent::Best(p) => {
+            println!(
+                "  ★ New best {}: ctx {} · kv {} · chunk {} · {:.1}/{:.1} tok/s",
+                p.name, p.ctx, p.kv, p.chunk, p.prefill_tok_s, p.decode_tok_s
+            );
+        }
+        tuner::TuneEvent::ProfileUpdated(_) | tuner::TuneEvent::ProfilesSynced(_) => {}
+        tuner::TuneEvent::Log(line) => println!("  {line}"),
+        tuner::TuneEvent::Finished { summary, .. } => println!("Done · {summary}"),
+    })?;
+    Ok(())
+}
+
 /// The context profiles, with their measured speeds.
 fn list_profiles(cli: &Cli) {
-    // the name column is as wide as the longest name: a profile the tuner
-    // made carries its speed in the name
+    // the name column is as wide as the longest name
     let width = cli
         .config
         .profiles
         .iter()
-        .map(|p| p.label().len())
+        .map(|p| p.name.len())
         .max()
-        .unwrap_or(12)
-        .clamp(12, 34)
-        + 1;
+        .unwrap_or(14)
+        .clamp(14, 28)
+        + 2;
     println!(
-        "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>9}{:>9}",
+        "  {:<w$}{:<10}{:<8}{:<10}{:<7}{:<6}{:>9}{:>9}",
         "profile",
+        "goal",
         "ctx",
         "kv",
         "chunk",
@@ -635,15 +1148,33 @@ fn list_profiles(cli: &Cli) {
         w = width
     );
     for p in &cli.config.profiles {
+        let kv = if p.kv_host.as_deref().is_some_and(|h| !h.is_empty()) {
+            format!("{}·ram", p.kv)
+        } else {
+            p.kv.clone()
+        };
+        let mtp = if cli.config.mtp_enabled(p) {
+            format!("×{}", cli.config.effective_mtp_drafts(p))
+        } else {
+            "off".into()
+        };
+        let fmt_rate = |v: f64| {
+            if v > 0.0 {
+                format!("{v:.1}")
+            } else {
+                "—".into()
+            }
+        };
         println!(
-            "  {:<w$}{:<9}{:<9}{:<8}{:<6}{:>9}{:>9}",
-            p.label(),
-            p.ctx,
-            p.kv,
+            "  {:<w$}{:<10}{:<8}{:<10}{:<7}{:<6}{:>9}{:>9}",
+            p.name,
+            p.goal_label().unwrap_or("—"),
+            format!("{}K", p.ctx / 1024),
+            kv,
             p.chunk,
-            if p.mtp { "on" } else { "off" },
-            format!("{:.1}", p.prefill_tok_s),
-            format!("{:.1}", p.decode_tok_s),
+            mtp,
+            fmt_rate(p.prefill_tok_s),
+            fmt_rate(p.decode_tok_s),
             w = width
         );
     }
@@ -688,6 +1219,146 @@ fn list_models(cli: &Cli) {
 // the little helpers
 // ---------------------------------------------------------------------------
 
+/// `brain power [--gpu W] [--cpu-watts W] [--cpu-pl2 W] [--cpu-mhz MHz] [--turbo|--no-turbo] [--epp PREF] [--reset]`
+fn power_cmd(cli: &Cli, args: &[String]) -> Result<()> {
+    let state = &cli.info.power;
+    if has_flag(args, "--reset") {
+        let cmds = power::build_reset_commands(state);
+        power::run_privileged_commands(&cmds)?;
+        let mut cfg = cli.config.clone();
+        cfg.set_power(config::PowerConfig::default())?;
+        println!("Hardware power limits reset to defaults");
+        return Ok(());
+    }
+
+    let mut cfg = cli.config.clone();
+    let mut changed = false;
+    if let Some(v) = flag(args, "--gpu") {
+        cfg.power.gpu_limit_w = Some(
+            v.parse()
+                .map_err(|_| anyhow::anyhow!("Invalid GPU power limit '{v}'"))?,
+        );
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--cpu-watts") {
+        cfg.power.cpu_pl1_w = Some(
+            v.parse()
+                .map_err(|_| anyhow::anyhow!("Invalid CPU PL1 limit '{v}'"))?,
+        );
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--cpu-pl2") {
+        cfg.power.cpu_pl2_w = Some(
+            v.parse()
+                .map_err(|_| anyhow::anyhow!("Invalid CPU PL2 limit '{v}'"))?,
+        );
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--cpu-mhz") {
+        cfg.power.cpu_max_freq_mhz = Some(
+            v.parse()
+                .map_err(|_| anyhow::anyhow!("Invalid CPU max frequency '{v}'"))?,
+        );
+        changed = true;
+    }
+    if has_flag(args, "--turbo") {
+        cfg.power.cpu_turbo = Some(true);
+        changed = true;
+    }
+    if has_flag(args, "--no-turbo") {
+        cfg.power.cpu_turbo = Some(false);
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--epp") {
+        cfg.power.cpu_epp = Some(v);
+        changed = true;
+    }
+
+    if changed {
+        let cmds = power::build_apply_commands(&cfg.power, state)?;
+        power::run_privileged_commands(&cmds)?;
+        cfg.save()?;
+        println!("Power limits applied");
+        return Ok(());
+    }
+
+    println!("GPU power");
+    if state.gpu.available {
+        println!("  device       {}", state.gpu.name);
+        println!(
+            "  draw / limit {} / {} W (default {} W, range {}–{} W)",
+            state
+                .gpu
+                .draw_w
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "—".into()),
+            state
+                .gpu
+                .limit_w
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".into()),
+            state
+                .gpu
+                .default_w
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".into()),
+            state
+                .gpu
+                .min_w
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".into()),
+            state
+                .gpu
+                .max_w
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".into()),
+        );
+        if let Some(t) = state.gpu.temp_c {
+            println!("  temperature  {t:.0} °C");
+        }
+    } else {
+        println!("  unavailable (nvidia-smi not found)");
+    }
+
+    println!("\nCPU power");
+    if !state.cpu.model.is_empty() {
+        println!(
+            "  model        {} ({} cores)",
+            state.cpu.model, state.cpu.cores
+        );
+    }
+    if state.cpu.rapl_available {
+        let fmt_pl = |w: Option<u32>| match w {
+            Some(v) if v > 500 => "unlocked".into(),
+            Some(v) => format!("{v} W"),
+            None => "—".into(),
+        };
+        println!(
+            "  RAPL PL1/PL2 {} / {} (TDP {})",
+            fmt_pl(state.cpu.pl1_w),
+            fmt_pl(state.cpu.pl2_w),
+            fmt_pl(state.cpu.tdp_w)
+        );
+    }
+    if let (Some(cur), Some(cap), Some(max)) = (
+        state.cpu.freq_cur_mhz,
+        state.cpu.freq_cap_mhz,
+        state.cpu.freq_max_mhz,
+    ) {
+        println!("  frequency    {cur} MHz avg (cap {cap} / max {max} MHz)");
+    }
+    if let Some(turbo) = state.cpu.turbo_enabled {
+        println!("  turbo        {}", if turbo { "on" } else { "off" });
+    }
+    if let Some(ref epp) = state.cpu.epp_current {
+        println!("  EPP          {epp}");
+    }
+    if let Some(t) = state.cpu.temp_c {
+        println!("  temperature  {t:.0} °C");
+    }
+    Ok(())
+}
+
 /// Is the flag in the list?
 fn validate_options(command: &str, args: &[String]) -> Result<()> {
     let mut args = args.iter();
@@ -696,14 +1367,28 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
             (
                 "serve",
                 "--dry-run" | "--save" | "--vision" | "--no-vision" | "--mtp" | "--no-mtp"
-                | "--no-lora",
+                | "--no-lora" | "--pin" | "--no-pin" | "--prefill-cpu" | "--no-prefill-cpu"
+                | "--no-wait",
             ) => continue,
+            ("profiles", "generate" | "--replace") => continue,
+            ("tune", "--extended") => continue,
+            ("power", "--reset" | "--turbo" | "--no-turbo") => continue,
+            ("config", "--auto" | "--opencode-auto" | "--no-opencode-auto") => continue,
+            ("sync", "--revert") => continue,
             ("gui", "--page" | "-p")
             | (
                 "serve",
-                "--context" | "-c" | "--model" | "-m" | "--effort" | "--kv" | "--chunk" | "--lora"
-                | "--lora-scale" | "--mtp-drafts",
-            ) => {
+                "--context" | "-c" | "--model" | "-m" | "--effort" | "--kv" | "--kv-host"
+                | "--chunk" | "--vram-margin" | "--ple-rows" | "--parallel" | "--spec-type"
+                | "--lora" | "--lora-scale" | "--mtp-drafts",
+            )
+            | ("profiles", "--kv")
+            | (
+                "tune",
+                "--mode" | "--profile" | "--depth" | "--vram-margin" | "--kv" | "--contexts",
+            )
+            | ("power", "--gpu" | "--cpu-watts" | "--cpu-pl2" | "--cpu-mhz" | "--epp")
+            | ("config", "--vram-margin" | "--ram-margin" | "--renderer") => {
                 anyhow::ensure!(
                     args.next().is_some_and(
                         |v| !v.is_empty() && (!v.starts_with('-') || v.parse::<f64>().is_ok())
@@ -813,10 +1498,80 @@ mod tests {
             "64K",
             "--chunk",
             "0",
+            "--vram-margin",
+            "2048",
+            "--kv-host",
+            "all",
+            "--pin",
             "--lora",
             "my file",
             "--dry-run",
         ];
         assert!(validate_options("serve", &valid.map(String::from)).is_ok());
+        assert!(
+            validate_options(
+                "tune",
+                &[
+                    "--mode",
+                    "full",
+                    "--depth",
+                    "quick",
+                    "--kv",
+                    "q2,q4",
+                    "--contexts",
+                    "32,64,128",
+                    "--vram-margin",
+                    "2048"
+                ]
+                .map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_options(
+                "profiles",
+                &["generate", "--replace", "--kv", "q2,q4"].map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_options(
+                "config",
+                &["--vram-margin", "2048", "--auto"].map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(validate_options("serve", &["--no-wait".into()]).is_ok());
+        assert!(validate_options("sync", &["--revert".into()]).is_ok());
+        assert!(validate_options("config", &["--opencode-auto".into()]).is_ok());
+        assert!(validate_options("config", &["--no-opencode-auto".into()]).is_ok());
+        assert!(
+            validate_options(
+                "tune",
+                &["--profile", "Q4-64K", "--extended"].map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_options(
+                "power",
+                &[
+                    "--gpu",
+                    "140",
+                    "--cpu-watts",
+                    "45",
+                    "--cpu-pl2",
+                    "65",
+                    "--cpu-mhz",
+                    "3600",
+                    "--no-turbo",
+                    "--epp",
+                    "balance_power",
+                ]
+                .map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(validate_options("power", &["--reset".into()]).is_ok());
     }
 }

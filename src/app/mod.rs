@@ -5,10 +5,14 @@ mod live;
 pub mod logs;
 pub mod models;
 pub mod poller;
+pub mod power;
 pub mod profiles;
 pub mod requests;
+pub mod tune;
 pub mod widgets;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gpui::prelude::*;
@@ -31,16 +35,20 @@ use profiles::display_name;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Profiles,
+    Tune,
     Models,
+    Power,
     Requests,
     Logs,
     Doctor,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Profiles,
+        Tab::Tune,
         Tab::Models,
+        Tab::Power,
         Tab::Requests,
         Tab::Logs,
         Tab::Doctor,
@@ -56,7 +64,9 @@ impl Tab {
     pub fn title(&self) -> &'static str {
         match self {
             Tab::Profiles => "Profiles",
+            Tab::Tune => "Tune",
             Tab::Models => "Models",
+            Tab::Power => "Power",
             Tab::Requests => "Requests",
             Tab::Logs => "Logs",
             Tab::Doctor => "Doctor",
@@ -64,7 +74,13 @@ impl Tab {
     }
 }
 
-/// Shared state for the five pages.
+pub(super) struct PendingOpenCode {
+    pid: u32,
+    target: crate::opencode::Target,
+    started_at: Instant,
+}
+
+/// Shared state for the six pages.
 pub struct Brain {
     config: Config,
     tab: Tab,
@@ -79,9 +95,19 @@ pub struct Brain {
     profile_scroll: gpui::ScrollHandle,
     reveal_profile: bool,
     last_height: gpui::Pixels,
+    editing_profile: Option<Profile>,
+    editing_original_name: Option<String>,
+    editing_auto_name: bool,
+    profile_name_input: Entity<gpui_component::input::InputState>,
+    _profile_name_subscription: gpui::Subscription,
+    tune: tune::TuneState,
     status: Option<(String, bool, Instant)>,
+    power_applying: bool,
     stopping: bool,
     switching: Option<Profile>,
+    pending_opencode: Option<PendingOpenCode>,
+    opencode_active: bool,
+    saw_not_ready: bool,
     log_lines: Vec<String>,
     log_level: logs::Level,
     filter_input: Entity<gpui_component::input::InputState>,
@@ -92,12 +118,14 @@ pub struct Brain {
     doctor_at: Option<Instant>,
     doctor_pending: bool,
     work: std::sync::mpsc::Sender<poller::Work>,
+    found_tx: async_channel::Sender<poller::Found>,
 }
 
 impl Brain {
     pub fn new(
         config: Config,
         filter_input: Entity<gpui_component::input::InputState>,
+        profile_name_input: Entity<gpui_component::input::InputState>,
         tab: Tab,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
@@ -113,9 +141,21 @@ impl Brain {
                 cx.notify();
             }
         });
+        let profile_name_subscription = cx.subscribe(&profile_name_input, |this, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                let text = this.profile_name_input.read(cx).value().to_string();
+                if let Some(ref mut d) = this.editing_profile
+                    && d.name != text
+                {
+                    d.name = text;
+                    this.editing_auto_name = false;
+                    cx.notify();
+                }
+            }
+        });
 
-        let (tx, rx) = async_channel::bounded(16);
-        let work = poller::start(config.clone(), tx)?;
+        let (tx, rx) = async_channel::bounded(64);
+        let work = poller::start(config.clone(), tx.clone())?;
         cx.spawn(async move |this, cx| {
             while let Ok(found) = rx.recv().await {
                 if this
@@ -145,9 +185,19 @@ impl Brain {
             profile_scroll: gpui::ScrollHandle::new(),
             reveal_profile: true,
             last_height: px(0.),
+            editing_profile: None,
+            editing_original_name: None,
+            editing_auto_name: false,
+            profile_name_input,
+            _profile_name_subscription: profile_name_subscription,
+            tune: tune::TuneState::default(),
             status: None,
+            power_applying: false,
             stopping: false,
             switching: None,
+            pending_opencode: None,
+            opencode_active: crate::opencode::has_backup(),
+            saw_not_ready: false,
             log_lines: Vec::new(),
             log_level: logs::Level::All,
             filter_input,
@@ -158,6 +208,7 @@ impl Brain {
             doctor_at: None,
             doctor_pending: false,
             work,
+            found_tx: tx,
         })
     }
 
@@ -171,14 +222,117 @@ impl Brain {
                 } else {
                     self.clear_stats();
                 }
+                if let Some(stats) = self.stats.clone() {
+                    if stats.is_ready() {
+                        if self
+                            .pending_opencode
+                            .as_ref()
+                            .is_some_and(|p| at >= p.started_at)
+                        {
+                            let pending = self.pending_opencode.take().unwrap();
+                            self.saw_not_ready = false;
+                            if self.config.opencode_auto {
+                                let target = crate::opencode::Target {
+                                    addr: pending.target.addr,
+                                    ctx: if stats.ctx > 0 {
+                                        stats.ctx as u32
+                                    } else {
+                                        pending.target.ctx
+                                    },
+                                    output: pending.target.output,
+                                    image: pending.target.image,
+                                    model_id: if !stats.model.is_empty() {
+                                        stats.model
+                                    } else {
+                                        pending.target.model_id
+                                    },
+                                };
+                                match self.apply_opencode(&target) {
+                                    Ok(()) => self.say(
+                                        format!("Ready · OpenCode → strata/{}", target.model_id),
+                                        true,
+                                    ),
+                                    Err(e) => self
+                                        .say(format!("Ready · OpenCode config failed: {e}"), false),
+                                }
+                            }
+                        } else if self.saw_not_ready
+                            && self.pending_opencode.is_none()
+                            && self.info.server.is_some()
+                        {
+                            self.saw_not_ready = false;
+                            if self.config.opencode_auto && !self.opencode_active {
+                                let target = self.current_opencode_target(&stats);
+                                match self.apply_opencode(&target) {
+                                    Ok(()) => self.say(
+                                        format!("Ready · OpenCode → strata/{}", target.model_id),
+                                        true,
+                                    ),
+                                    Err(e) => self
+                                        .say(format!("Ready · OpenCode config failed: {e}"), false),
+                                }
+                            }
+                        }
+                    } else {
+                        self.saw_not_ready = true;
+                    }
+                }
             }
             Found::Machine(info) => {
                 let was_up = self.info.server.is_some();
+                self.opencode_active = crate::opencode::has_backup();
+                let exited_before_ready = self.pending_opencode.as_ref().is_some_and(|p| {
+                    p.started_at.elapsed() >= std::time::Duration::from_secs(2)
+                        && info.server.is_none()
+                        && !crate::sys::is_pid_running(p.pid)
+                });
+                if exited_before_ready {
+                    self.pending_opencode = None;
+                    self.say(
+                        "Server exited before becoming ready. Check Logs for details.",
+                        false,
+                    );
+                }
                 self.info = *info;
                 self.probed = true;
-                if was_up && self.info.server.is_none() && !self.stopping {
-                    self.clear_stats();
-                    self.say("Server exited. Check Logs for details.", false);
+                if self.info.server.is_none() {
+                    self.saw_not_ready = true;
+                    if was_up && !self.stopping {
+                        self.clear_stats();
+                        self.pending_opencode = None;
+                        if self.opencode_active {
+                            match self.revert_opencode() {
+                                Ok(true) => self.say(
+                                    "Server exited · OpenCode reverted. Check Logs for details.",
+                                    false,
+                                ),
+                                Ok(false) => {
+                                    self.say("Server exited. Check Logs for details.", false);
+                                }
+                                Err(e) => self.say(
+                                    format!("Server exited · OpenCode revert failed: {e}"),
+                                    false,
+                                ),
+                            }
+                        } else {
+                            self.say("Server exited. Check Logs for details.", false);
+                        }
+                    } else if !self.stopping
+                        && self.pending_opencode.is_none()
+                        && self.stats.is_none()
+                        && self.opencode_active
+                    {
+                        match self.revert_opencode() {
+                            Ok(true) => {
+                                self.say("Server offline · OpenCode reverted to last config", true);
+                            }
+                            Err(e) => self.say(
+                                format!("Server offline · OpenCode revert failed: {e}"),
+                                false,
+                            ),
+                            Ok(false) => {}
+                        }
+                    }
                 }
             }
             Found::Log(update) => {
@@ -199,6 +353,7 @@ impl Brain {
             }
             Found::Stopped(result) => {
                 self.stopping = false;
+                self.pending_opencode = None;
                 let next = self.switching.take();
                 if let Err(e) = result {
                     self.say(format!("Could not stop server. {e}"), false);
@@ -206,10 +361,72 @@ impl Brain {
                 }
                 self.clear_stats();
                 self.info.server = None;
+                self.saw_not_ready = true;
+                let reverted = if self.opencode_active {
+                    Some(self.revert_opencode())
+                } else {
+                    None
+                };
                 if let Some(profile) = next {
                     self.start_the_server(profile);
                 } else {
-                    self.say("Server stopped", true);
+                    match reverted {
+                        Some(Ok(true)) => self.say("Server stopped · OpenCode reverted", true),
+                        Some(Err(e)) => self.say(
+                            format!("Server stopped · OpenCode revert failed: {e}"),
+                            false,
+                        ),
+                        _ => self.say("Server stopped", true),
+                    }
+                }
+            }
+            Found::Tune(event) => {
+                let finished = match &event {
+                    crate::tuner::TuneEvent::Finished { summary, ok, .. } => {
+                        Some((summary.clone(), *ok))
+                    }
+                    _ => None,
+                };
+                if let crate::tuner::TuneEvent::ProfilesSynced(ref profiles) = event {
+                    let current_name = self.profile().name.clone();
+                    self.config.profiles = profiles.clone();
+                    self.selected = self
+                        .config
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == current_name)
+                        .unwrap_or(0);
+                }
+                if let Some(updated) = self.tune.apply(event) {
+                    let current_name = self.profile().name.clone();
+                    if let Some(gpu) = updated.tuned_gpu.clone() {
+                        self.config.gpu_profile = gpu;
+                    }
+                    let idx = self.config.upsert_profile(updated);
+                    if let Some(pos) = self
+                        .config
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == current_name)
+                    {
+                        self.selected = pos;
+                    } else {
+                        self.selected = idx;
+                    }
+                }
+                if let Some((summary, ok)) = finished {
+                    self.doctor_at = None;
+                    self.say(summary, ok);
+                    let _ = self
+                        .work
+                        .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                }
+            }
+            Found::PowerApplied(result) => {
+                self.power_applying = false;
+                match result {
+                    Ok(msg) => self.say(msg, true),
+                    Err(e) => self.say(format!("{e}"), false),
                 }
             }
         }
@@ -251,6 +468,7 @@ impl Brain {
         self.reload_profiles();
         self.models = self.config.found();
         self.adapters = self.config.found_adapters();
+        self.opencode_active = crate::opencode::has_backup();
         self.doctor_at = None;
         let _ = self
             .work
@@ -309,29 +527,130 @@ impl Brain {
         self.config.vision && self.config.profile_mmproj_model(self.profile()).is_some()
     }
 
+    fn current_opencode_target(&self, stats: &Stats) -> crate::opencode::Target {
+        let profile = self
+            .info
+            .server
+            .as_ref()
+            .and_then(|s| s.profile.as_deref())
+            .and_then(|name| self.config.profile(name))
+            .unwrap_or_else(|| self.profile());
+        let ctx = if stats.ctx > 0 {
+            stats.ctx as u32
+        } else {
+            self.info
+                .server
+                .as_ref()
+                .and_then(|s| s.ctx)
+                .unwrap_or(profile.ctx)
+        };
+        let image = self
+            .info
+            .server
+            .as_ref()
+            .map(|s| s.vision)
+            .unwrap_or_else(|| self.vision_enabled());
+        let model_id = if !stats.model.is_empty() {
+            stats.model.clone()
+        } else {
+            self.config.profile_model_id(profile)
+        };
+        crate::opencode::Target {
+            addr: self.config.addr.clone(),
+            ctx,
+            output: self.config.opencode_output(profile),
+            image,
+            model_id,
+        }
+    }
+
+    fn apply_opencode(&mut self, target: &crate::opencode::Target) -> anyhow::Result<()> {
+        let res = crate::opencode::apply(target);
+        self.opencode_active = crate::opencode::has_backup();
+        self.doctor_at = None;
+        if res.is_ok() {
+            crate::opencode::reload_async();
+        }
+        res
+    }
+
+    fn revert_opencode(&mut self) -> anyhow::Result<bool> {
+        let res = crate::opencode::revert();
+        self.opencode_active = crate::opencode::has_backup();
+        self.doctor_at = None;
+        if matches!(res, Ok(true)) {
+            crate::opencode::reload_async();
+        }
+        res
+    }
+
+    pub fn toggle_opencode_auto(&mut self) {
+        let on = !self.config.opencode_auto;
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_opencode_auto(on) {
+            self.say(format!("Could not save settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+
+        if on && let Some(st) = self.stats.clone().filter(|s| s.is_ready()) {
+            let target = self.current_opencode_target(&st);
+            match self.apply_opencode(&target) {
+                Ok(()) => self.say(
+                    format!("OpenCode auto-config enabled · strata/{}", target.model_id),
+                    true,
+                ),
+                Err(e) => self.say(
+                    format!("OpenCode auto-config enabled · sync failed: {e}"),
+                    false,
+                ),
+            }
+        } else if !on && self.opencode_active {
+            match self.revert_opencode() {
+                Ok(true) => self.say(
+                    "OpenCode auto-config disabled · Reverted to last config",
+                    true,
+                ),
+                Ok(false) => self.say("OpenCode auto-config disabled", true),
+                Err(e) => self.say(
+                    format!("OpenCode auto-config disabled · revert failed: {e}"),
+                    false,
+                ),
+            }
+        } else {
+            self.say(
+                if on {
+                    "OpenCode auto-config enabled"
+                } else {
+                    "OpenCode auto-config disabled"
+                },
+                true,
+            );
+        }
+    }
+
     fn start_the_server(&mut self, profile: Profile) {
         let vision = self.config.vision && self.config.profile_mmproj_model(&profile).is_some();
         match crate::server::start(&self.config, &profile, vision) {
             Ok(pid) => {
-                let output = self.config.opencode_output(&profile);
-                match crate::opencode::sync(
-                    profile.ctx,
-                    output,
-                    vision,
-                    &self.config.profile_model_id(&profile),
-                ) {
-                    Ok(()) => self.say(
-                        format!("Loading {} · PID {pid}", display_name(&profile.name)),
-                        true,
-                    ),
-                    Err(e) => self.say(
-                        format!(
-                            "Started {} · OpenCode sync failed. {e}",
-                            display_name(&profile.name)
-                        ),
-                        false,
-                    ),
-                }
+                let target = crate::opencode::Target {
+                    addr: self.config.addr.clone(),
+                    ctx: profile.ctx,
+                    output: self.config.opencode_output(&profile),
+                    image: vision,
+                    model_id: self.config.profile_model_id(&profile),
+                };
+                self.pending_opencode = Some(PendingOpenCode {
+                    pid,
+                    target,
+                    started_at: Instant::now(),
+                });
+                self.saw_not_ready = true;
+                self.say(
+                    format!("Loading {} · PID {pid}", display_name(&profile.name)),
+                    true,
+                );
                 self.refresh();
             }
             Err(e) => self.say(format!("Could not start server. {e}"), false),
@@ -350,6 +669,7 @@ impl Brain {
             self.say("Server controls unavailable", false);
             return;
         }
+        self.pending_opencode = None;
         self.stopping = true;
         self.switching = next;
         self.say(
@@ -362,6 +682,9 @@ impl Brain {
     }
 
     fn select_profile(&mut self, index: usize) {
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
         let Some(profile) = self.config.profiles.get(index) else {
             return;
         };
@@ -468,6 +791,105 @@ impl Brain {
         );
     }
 
+    /// Update and persist default sampling parameters for `rustingstrata serve`.
+    pub fn update_sampling(
+        &mut self,
+        msg: impl Into<String>,
+        f: impl FnOnce(&mut crate::config::SamplingConfig),
+    ) {
+        let mut sampling = self.config.sampling.clone();
+        f(&mut sampling);
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_sampling(sampling) {
+            self.say(format!("Could not save sampling settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(msg, true);
+    }
+
+    /// Update and persist desired GPU/CPU power limits without applying them yet.
+    pub fn update_power(
+        &mut self,
+        msg: impl Into<String>,
+        f: impl FnOnce(&mut crate::config::PowerConfig),
+    ) {
+        let mut power = self.config.power.clone();
+        f(&mut power);
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_power(power) {
+            self.say(format!("Could not save power settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(msg, true);
+    }
+
+    /// Apply saved GPU/CPU power limits via `pkexec` on the background worker thread.
+    pub fn apply_power_limits(&mut self) {
+        if self.power_applying {
+            return;
+        }
+        let cmds = match crate::power::build_apply_commands(&self.config.power, &self.info.power) {
+            Ok(c) => c,
+            Err(e) => {
+                self.say(format!("{e}"), false);
+                return;
+            }
+        };
+        if cmds.is_empty() {
+            self.say("No applicable power limits selected", false);
+            return;
+        }
+        if self
+            .work
+            .send(poller::Work::ApplyPower(
+                cmds,
+                "Power limits applied".into(),
+            ))
+            .is_err()
+        {
+            self.say("Power controls unavailable", false);
+            return;
+        }
+        self.power_applying = true;
+        self.say("Applying power limits (authenticate in prompt)…", true);
+    }
+
+    /// Restore GPU and CPU hardware power limits to their defaults via `pkexec`.
+    pub fn reset_hardware_power(&mut self) {
+        if self.power_applying {
+            return;
+        }
+        let cmds = crate::power::build_reset_commands(&self.info.power);
+        if cmds.is_empty() {
+            self.say("No resettable hardware limits detected", false);
+            return;
+        }
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_power(crate::config::PowerConfig::default()) {
+            self.say(format!("Could not clear power settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        if self
+            .work
+            .send(poller::Work::ApplyPower(
+                cmds,
+                "Hardware power limits reset to defaults".into(),
+            ))
+            .is_err()
+        {
+            self.say("Power controls unavailable", false);
+            return;
+        }
+        self.power_applying = true;
+        self.say(
+            "Resetting hardware power limits (authenticate in prompt)…",
+            true,
+        );
+    }
+
     /// Turn the MTP draft head on or off.
     pub fn toggle_mtp(&mut self) {
         let on = !self.config.mtp_enabled(self.profile());
@@ -488,6 +910,447 @@ impl Brain {
         }
         self.config = config;
         self.say(if on { "MTP enabled" } else { "MTP disabled" }, true);
+    }
+
+    /// Update desktop VRAM reserve (`--vram-margin`) in MiB.
+    pub fn set_vram_margin(&mut self, mb: u64) {
+        let cap = self.info.vram_total.saturating_sub(1024);
+        let mb = if cap > 0 { mb.min(cap) } else { mb };
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_vram_margin(mb) {
+            self.say(format!("Could not save VRAM reserve. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            if mb > 0 {
+                format!("Desktop VRAM reserve set to {} MiB", widgets::count(mb))
+            } else {
+                "Desktop VRAM reserve set to engine default".into()
+            },
+            true,
+        );
+    }
+
+    pub fn step_vram_margin(&mut self, delta: i64) {
+        let next = (self.config.vram_margin_mb as i64 + delta).max(0) as u64;
+        self.set_vram_margin(next);
+    }
+
+    pub fn set_ram_margin(&mut self, mb: u64) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_ram_margin(mb) {
+            self.say(format!("Could not save RAM reserve. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            format!("Host RAM reserve set to {} MiB", widgets::count(mb)),
+            true,
+        );
+    }
+
+    pub fn set_renderer(&mut self, renderer: &str) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_renderer(renderer) {
+            self.say(format!("Could not save renderer. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        self.say(
+            format!("Window renderer set to {renderer} (restart UI to apply)"),
+            true,
+        );
+    }
+
+    pub fn apply_recommended_reserves(&mut self) {
+        let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
+        let vram = hw.recommended_vram_margin_mb();
+        let ram = hw.recommended_ram_margin_mb();
+        let renderer = if hw.has_igpu { "intel" } else { "auto" };
+        let mut config = self.config.clone();
+        config.vram_margin_mb = vram;
+        config.ram_margin_mb = ram;
+        config.renderer = renderer.into();
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save reserves. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!(
+                "Applied reserves: {} MiB VRAM · {} MiB RAM · renderer {renderer}",
+                widgets::count(vram),
+                widgets::count(ram)
+            ),
+            true,
+        );
+    }
+
+    pub fn toggle_tune_kv(&mut self, kv: &str) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.toggle_tune_kv(kv) {
+            self.say(format!("Could not save KV filter. {e}"), false);
+            return;
+        }
+        self.config = config;
+        let active = self
+            .config
+            .enabled_tune_kvs()
+            .iter()
+            .map(|k| k.to_uppercase())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.say(format!("Tune KVs: {active}"), true);
+    }
+
+    pub fn toggle_tune_context_k(&mut self, ctx_k: u32) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.toggle_tune_context_k(ctx_k) {
+            self.say(format!("Could not save context filter. {e}"), false);
+            return;
+        }
+        self.config = config;
+        let count = self.config.enabled_tune_contexts_k().len();
+        self.say(format!("Tune contexts: {count} selected"), true);
+    }
+
+    pub fn toggle_tune_mtp(&mut self, on_variant: bool) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.toggle_tune_mtp(on_variant) {
+            self.say(format!("Could not save MTP option. {e}"), false);
+            return;
+        }
+        self.config = config;
+        let label = match (self.config.tune_mtp_on, self.config.tune_mtp_off) {
+            (true, true) => "MTP ON & OFF",
+            (true, false) => "MTP ON only",
+            _ => "MTP OFF only",
+        };
+        self.say(format!("Tune variants: {label}"), true);
+    }
+
+    pub fn toggle_tune_host_kv(&mut self) {
+        let mut config = self.config.clone();
+        match config.toggle_tune_host_kv() {
+            Ok(on) => {
+                self.config = config;
+                self.say(
+                    if on {
+                        "HostKV (--kv-host all) enabled"
+                    } else {
+                        "HostKV disabled"
+                    },
+                    true,
+                );
+            }
+            Err(e) => self.say(format!("Could not save setting. {e}"), false),
+        }
+    }
+
+    pub fn toggle_tune_find_max_ctx(&mut self) {
+        let mut config = self.config.clone();
+        match config.toggle_tune_find_max_ctx() {
+            Ok(on) => {
+                self.config = config;
+                self.say(
+                    if on {
+                        "Find Max Ctx enabled after Full Matrix"
+                    } else {
+                        "Find Max Ctx disabled"
+                    },
+                    true,
+                );
+            }
+            Err(e) => self.say(format!("Could not save setting. {e}"), false),
+        }
+    }
+
+    pub fn toggle_tune_realistic_prompt(&mut self) {
+        let mut config = self.config.clone();
+        match config.toggle_tune_realistic_prompt() {
+            Ok(on) => {
+                self.config = config;
+                self.say(
+                    if on {
+                        "Realistic multi-domain benchmark prompt enabled"
+                    } else {
+                        "Using rustingstrata built-in benchmark prose"
+                    },
+                    true,
+                );
+            }
+            Err(e) => self.say(format!("Could not save setting. {e}"), false),
+        }
+    }
+
+    pub fn generate_profiles(&mut self, replace: bool) {
+        let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
+        let opts = crate::tuner::TuneOptions::from_config(&self.config);
+        let generated = crate::tuner::generate_profiles(&hw, &opts);
+        let count = generated.len();
+        let mut config = self.config.clone();
+        config.apply_generated_profiles(generated, hw.gpu_name.clone(), replace);
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save generated profiles. {e}"), false);
+            return;
+        }
+        self.selected = config
+            .profiles
+            .iter()
+            .position(|p| p.name == config.serve_profile)
+            .unwrap_or(0);
+        self.reveal_profile = true;
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!(
+                "Generated {count} profiles for {} ({} AI budget)",
+                hw.gpu_name,
+                crate::sys::mib(hw.ai_budget_mb)
+            ),
+            true,
+        );
+    }
+
+    pub fn start_tune(&mut self, mode: crate::tuner::TuneMode) {
+        if self.tune.running || self.stopping {
+            return;
+        }
+        let model_path = self.config.model_path();
+        if model_path.is_empty() || !std::path::Path::new(&model_path).is_file() {
+            self.say(
+                "Model file not ready yet — wait for the GGUF file to arrive",
+                false,
+            );
+            return;
+        }
+        if crate::server::Engine::for_model(std::path::Path::new(&model_path))
+            == crate::server::Engine::LlamaServer
+        {
+            self.say(
+                "Auto-tune currently supports rustingstrata models only",
+                false,
+            );
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let title = mode.title();
+        self.tune.reset_for(&mode, cancel.clone());
+        self.tab = Tab::Tune;
+        if let Err(e) = poller::start_tune(
+            self.config.clone(),
+            mode,
+            self.tune.depth,
+            cancel,
+            self.found_tx.clone(),
+        ) {
+            self.tune.running = false;
+            self.tune.cancel = None;
+            self.say(format!("Could not start auto-tune. {e}"), false);
+            return;
+        }
+        self.say(format!("Running {title}…"), true);
+    }
+
+    pub fn cancel_tune(&mut self) {
+        if let Some(ref cancel) = self.tune.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.say("Cancelling auto-tune…", true);
+        }
+    }
+
+    pub fn sync_profile_name_input(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(ref d) = self.editing_profile {
+            let name = d.name.clone();
+            self.profile_name_input
+                .update(cx, |state, cx| state.set_value(name, window, cx));
+        }
+    }
+
+    pub fn apply_auto_profile_name(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if !self.editing_auto_name {
+            return;
+        }
+        if let Some(ref draft) = self.editing_profile {
+            let auto = self
+                .config
+                .unique_auto_name(draft, self.editing_original_name.as_deref());
+            if let Some(ref mut d) = self.editing_profile {
+                d.name = auto;
+            }
+            self.sync_profile_name_input(window, cx);
+        }
+    }
+
+    pub fn toggle_editing_auto_name(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.editing_auto_name = !self.editing_auto_name;
+        if self.editing_auto_name {
+            self.apply_auto_profile_name(window, cx);
+        }
+    }
+
+    pub fn begin_edit_profile(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let p = self.profile().clone();
+        self.editing_auto_name = false;
+        self.editing_original_name = Some(p.name.clone());
+        self.editing_profile = Some(p);
+        self.sync_profile_name_input(window, cx);
+    }
+
+    pub fn begin_new_profile(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
+        let mut draft = Profile {
+            ctx: if hw.ai_budget_mb >= 7_000 {
+                65536
+            } else {
+                32768
+            },
+            kv: "q4".into(),
+            chunk: if hw.ai_budget_mb >= 7_000 { 1024 } else { 512 },
+            effort: "high".into(),
+            mtp: hw.has_mtp,
+            mtp_drafts: hw.has_mtp.then_some(1),
+            ple_rows: Some(if hw.ram_total_mb >= 24_000 {
+                "auto".into()
+            } else {
+                "disk".into()
+            }),
+            pin: hw.cores >= 6,
+            quality_pct: 100.0,
+            goal: "custom".into(),
+            tuned_gpu: Some(hw.gpu_name),
+            ..Profile::default()
+        };
+        draft.name = self.config.unique_auto_name(&draft, None);
+        self.editing_original_name = None;
+        self.editing_auto_name = true;
+        self.editing_profile = Some(draft);
+        self.sync_profile_name_input(window, cx);
+    }
+
+    pub fn duplicate_profile(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let mut copy = self
+            .editing_profile
+            .clone()
+            .unwrap_or_else(|| self.profile().clone());
+        let base = copy.name.clone();
+        let mut n = 2usize;
+        copy.name = loop {
+            let candidate = format!("{base}-{n}");
+            if self.config.profile(&candidate).is_none() {
+                break candidate;
+            }
+            n += 1;
+        };
+        copy.prefill_tok_s = 0.0;
+        copy.decode_tok_s = 0.0;
+        copy.vram_used_mb = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
+        self.editing_profile = Some(copy);
+        self.sync_profile_name_input(window, cx);
+        self.say("Editing duplicate — click Save to add", true);
+    }
+
+    pub fn cancel_edit_profile(&mut self) {
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
+    }
+
+    pub fn save_edited_profile(&mut self, cx: &mut Context<Self>) {
+        let trimmed = self.profile_name_input.read(cx).value().trim().to_string();
+        if trimmed.is_empty() {
+            self.say("Profile name cannot be empty", false);
+            return;
+        }
+        if self.editing_original_name.as_deref() != Some(trimmed.as_str())
+            && self.config.profile(&trimmed).is_some()
+        {
+            self.say(format!("A profile named '{trimmed}' already exists"), false);
+            return;
+        }
+        let Some(mut draft) = self.editing_profile.take() else {
+            return;
+        };
+        let original = self.editing_original_name.take();
+        self.editing_auto_name = false;
+        draft.name = trimmed;
+        if let Some(orig_name) = original.as_deref()
+            && let Some(old) = self.config.profile(orig_name)
+        {
+            let perf_changed = old.ctx != draft.ctx
+                || old.kv != draft.kv
+                || old.chunk != draft.chunk
+                || old.mtp != draft.mtp
+                || old.mtp_drafts != draft.mtp_drafts
+                || old.kv_host != draft.kv_host
+                || old.vram_margin_mb != draft.vram_margin_mb
+                || old.pin != draft.pin
+                || old.prefill_cpu != draft.prefill_cpu
+                || old.fast_cpu != draft.fast_cpu;
+            if perf_changed {
+                draft.prefill_tok_s = 0.0;
+                draft.decode_tok_s = 0.0;
+                draft.vram_used_mb = None;
+                draft.works = true;
+            }
+        }
+        draft.quality_pct = Profile::quality_for_kv(&draft.kv);
+        let name = draft.name.clone();
+        let mut config = self.config.clone();
+        let idx = config.replace_profile(original.as_deref(), draft);
+        config.serve_profile = name.clone();
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save profile. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.selected = idx;
+        self.reveal_profile = true;
+        self.say(format!("Saved profile {}", display_name(&name)), true);
+    }
+
+    pub fn delete_selected_profile(&mut self) {
+        let name = self
+            .editing_original_name
+            .clone()
+            .unwrap_or_else(|| self.profile().name.clone());
+        let mut config = self.config.clone();
+        if !config.remove_profile(&name) {
+            self.say("Keep at least one profile", false);
+            return;
+        }
+        if let Err(e) = config.save() {
+            self.say(format!("Could not delete profile. {e}"), false);
+            return;
+        }
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
+        self.selected = config
+            .profiles
+            .iter()
+            .position(|p| p.name == config.serve_profile)
+            .unwrap_or(0);
+        self.config = config;
+        self.say(format!("Deleted {}", display_name(&name)), true);
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -511,7 +1374,7 @@ impl Brain {
                 };
                 div()
                     .w_full()
-                    .h(px(64.))
+                    .h(px(56.))
                     .flex_shrink_0()
                     .border_l(px(3.))
                     .border_color(if active {
@@ -533,7 +1396,16 @@ impl Brain {
                                     .flex_col()
                                     .items_center()
                                     .gap_1()
-                                    .child(widgets::nav_icon(tab, color))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(widgets::nav_icon(tab, color))
+                                            .when(tab == Tab::Tune && self.tune.running, |d| {
+                                                d.child(widgets::lamp(theme::ok()))
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(12.))
@@ -741,7 +1613,9 @@ impl Brain {
     fn page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Profiles => profiles::render(self, cx),
+            Tab::Tune => tune::render(self, cx),
             Tab::Models => models::render(self, cx),
+            Tab::Power => power::render(self, cx),
             Tab::Requests => requests::render(self, cx),
             Tab::Logs => logs::render(self, cx),
             Tab::Doctor => doctor::render(self, cx),

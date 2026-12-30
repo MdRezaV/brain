@@ -63,6 +63,42 @@ pub struct Profile {
     /// the tool says so instead of waiting for a compile that never ends
     #[serde(default = "yes")]
     pub works: bool,
+    /// optimization goal: balanced, max-speed, max-prefill, max-context, max-quality, custom
+    #[serde(default)]
+    pub goal: String,
+    /// per-profile MTP draft count override (None inherits config.mtp_drafts)
+    #[serde(default)]
+    pub mtp_drafts: Option<u32>,
+    /// per-profile VRAM reserve override in MiB (None inherits config.vram_margin_mb)
+    #[serde(default)]
+    pub vram_margin_mb: Option<u64>,
+    /// keep KV cache in host RAM ("all" or layer index) to leave VRAM for experts
+    #[serde(default)]
+    pub kv_host: Option<String>,
+    /// where Qwen4's PLE n-gram table rows are read from: auto, ram, disk
+    #[serde(default)]
+    pub ple_rows: Option<String>,
+    /// concurrent request slots (--parallel N)
+    #[serde(default)]
+    pub parallel: Option<u32>,
+    /// speculative lookup drafter (--spec-type: suffix, ngram-cache, ...)
+    #[serde(default)]
+    pub spec_type: Option<String>,
+    /// pin CPU expert threads to physical cores (--pin)
+    #[serde(default)]
+    pub pin: bool,
+    /// assist prefill with CPU for experts outside VRAM (--prefill-cpu)
+    #[serde(default)]
+    pub prefill_cpu: bool,
+    /// accelerate CPU-offloaded expert math using Q8_K activations (--fast-cpu)
+    #[serde(default)]
+    pub fast_cpu: bool,
+    /// measured peak VRAM in MiB recorded during auto-tune
+    #[serde(default)]
+    pub vram_used_mb: Option<u64>,
+    /// GPU model name where this profile was generated or tuned
+    #[serde(default)]
+    pub tuned_gpu: Option<String>,
     #[serde(default)]
     pub note: String,
 }
@@ -86,12 +122,52 @@ impl Default for Profile {
             decode_tok_s: 0.0,
             quality_pct: 0.0,
             works: true,
+            goal: String::new(),
+            mtp_drafts: None,
+            vram_margin_mb: None,
+            kv_host: None,
+            ple_rows: None,
+            parallel: None,
+            spec_type: None,
+            pin: false,
+            prefill_cpu: false,
+            fast_cpu: false,
+            vram_used_mb: None,
+            tuned_gpu: None,
             note: String::new(),
         }
     }
 }
 
 impl Profile {
+    /// Short badge label for the profile's optimization goal.
+    pub fn goal_label(&self) -> Option<&'static str> {
+        match self.goal.as_str() {
+            "max-speed" => Some("SPEED"),
+            "max-prefill" => Some("PREFILL"),
+            "max-context" => Some("CONTEXT"),
+            "max-quality" => Some("QUALITY"),
+            "balanced" => Some("BALANCED"),
+            "custom" => Some("CUSTOM"),
+            _ => None,
+        }
+    }
+
+    /// Relative quality estimate for a KV cache format when not explicitly set.
+    pub fn quality_for_kv(kv: &str) -> f64 {
+        match kv.to_ascii_lowercase().as_str() {
+            "f16" | "bf16" | "q8" | "q5" | "q4" => 100.0,
+            "turbo4" | "turbo4-3" => 99.4,
+            "turbo4-2" | "turbo3" | "turbo3-2" => 98.5,
+            "q2" | "turbo2" => 97.4,
+            _ => 98.0,
+        }
+    }
+
+    /// Whether this profile has live measured speeds.
+    pub fn is_measured(&self) -> bool {
+        self.prefill_tok_s > 0.0 && self.decode_tok_s > 0.0
+    }
     pub fn display_note(&self) -> &str {
         match self.note.as_str() {
             "with the draft head"
@@ -101,19 +177,6 @@ impl Profile {
             "the quickest decode" => "Fastest measured decode",
             note => note,
         }
-    }
-
-    /// The name the user sees: Q2-160K-24tps-90.0%
-    ///
-    /// A profile the tuner made carries its speed in the name already, so
-    /// nothing is added to it.
-    pub fn label(&self) -> String {
-        format!(
-            "{}-{}tps-{:.1}%",
-            self.name,
-            self.decode_tok_s.round() as i64,
-            self.quality_pct
-        )
     }
 
     /// The context part of the name, like "131K" in "Q2-131K".
@@ -136,8 +199,199 @@ impl Profile {
     pub fn kv_flags(&self) -> Vec<String> {
         match (&self.k, &self.v) {
             (Some(k), Some(v)) => vec!["--k".into(), k.clone(), "--v".into(), v.clone()],
+            _ if self.kv.to_ascii_lowercase().starts_with("turbo") => {
+                vec!["--k".into(), self.kv.clone(), "--v".into(), self.kv.clone()]
+            }
             _ => vec!["--kv".into(), self.kv.clone()],
         }
+    }
+
+    /// Generate a descriptive profile name from KV format, context, MTP, Host-KV, and goal.
+    pub fn auto_name(&self) -> String {
+        let kv = {
+            let trimmed = self.kv.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                "Q4".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let ctx_part = if self.ctx >= 1024 && self.ctx.is_multiple_of(1024) {
+            format!("{}K", self.ctx / 1024)
+        } else {
+            self.ctx.to_string()
+        };
+        let mut name = format!("{kv}-{ctx_part}");
+        if !self.mtp {
+            name.push_str("-0");
+        }
+        if self
+            .kv_host
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            name.push_str("-HostKV");
+        }
+        match self.goal.as_str() {
+            "max-speed" => name.push_str("-D"),
+            "max-prefill" => name.push_str("-P"),
+            _ => {}
+        }
+        name
+    }
+}
+
+/// Default sampling parameters passed to `rustingstrata serve`.
+/// `None` omits the flag so the GGUF's `general.sampling.*` defaults apply.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SamplingConfig {
+    #[serde(default)]
+    pub temp: Option<f64>,
+    #[serde(default)]
+    pub think_temp: Option<f64>,
+    #[serde(default)]
+    pub answer_temp: Option<f64>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub min_p: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f64>,
+    #[serde(default)]
+    pub penalty_last_n: Option<i32>,
+    #[serde(default)]
+    pub dry_multiplier: Option<f64>,
+    #[serde(default)]
+    pub force_sampling: bool,
+}
+
+impl SamplingConfig {
+    pub fn is_auto(&self) -> bool {
+        self.temp.is_none()
+            && self.think_temp.is_none()
+            && self.answer_temp.is_none()
+            && self.top_k.is_none()
+            && self.top_p.is_none()
+            && self.min_p.is_none()
+            && self.presence_penalty.is_none()
+            && self.frequency_penalty.is_none()
+            && self.repeat_penalty.is_none()
+            && self.penalty_last_n.is_none()
+            && self.dry_multiplier.is_none()
+            && !self.force_sampling
+    }
+
+    pub fn format_f64(v: f64) -> String {
+        let s = format!("{v:.2}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() || s == "-0" {
+            "0".to_string()
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn approx_eq(&self, other: &Self) -> bool {
+        let opt_f64_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-4,
+            (None, None) => true,
+            _ => false,
+        };
+        opt_f64_eq(self.temp, other.temp)
+            && opt_f64_eq(self.think_temp, other.think_temp)
+            && opt_f64_eq(self.answer_temp, other.answer_temp)
+            && self.top_k == other.top_k
+            && opt_f64_eq(self.top_p, other.top_p)
+            && opt_f64_eq(self.min_p, other.min_p)
+            && opt_f64_eq(self.presence_penalty, other.presence_penalty)
+            && opt_f64_eq(self.frequency_penalty, other.frequency_penalty)
+            && opt_f64_eq(self.repeat_penalty, other.repeat_penalty)
+            && self.penalty_last_n == other.penalty_last_n
+            && opt_f64_eq(self.dry_multiplier, other.dry_multiplier)
+            && self.force_sampling == other.force_sampling
+    }
+
+    pub fn summary(&self) -> String {
+        if self.is_auto() {
+            return "Auto (GGUF defaults)".to_string();
+        }
+        let mut parts = Vec::new();
+        if let Some(v) = self.temp {
+            parts.push(format!("temp {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.think_temp {
+            parts.push(format!("think {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.answer_temp {
+            parts.push(format!("answer {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.top_k {
+            parts.push(format!("top-k {v}"));
+        }
+        if let Some(v) = self.top_p {
+            parts.push(format!("top-p {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.min_p {
+            parts.push(format!("min-p {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.presence_penalty {
+            parts.push(format!("pres {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.frequency_penalty {
+            parts.push(format!("freq {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.repeat_penalty {
+            parts.push(format!("repeat {}", Self::format_f64(v)));
+        }
+        if let Some(v) = self.penalty_last_n {
+            parts.push(if v < 0 {
+                "last-n all".to_string()
+            } else {
+                format!("last-n {v}")
+            });
+        }
+        if let Some(v) = self.dry_multiplier {
+            parts.push(format!("dry {}", Self::format_f64(v)));
+        }
+        if self.force_sampling {
+            parts.push("forced".to_string());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Desired GPU and CPU power/frequency limits applied via `Power` tab or `brain power`.
+/// `None` leaves that hardware knob untouched when applying.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerConfig {
+    #[serde(default)]
+    pub gpu_limit_w: Option<u32>,
+    #[serde(default)]
+    pub cpu_pl1_w: Option<u32>,
+    #[serde(default)]
+    pub cpu_pl2_w: Option<u32>,
+    #[serde(default)]
+    pub cpu_max_freq_mhz: Option<u32>,
+    #[serde(default)]
+    pub cpu_turbo: Option<bool>,
+    #[serde(default)]
+    pub cpu_epp: Option<String>,
+}
+
+impl PowerConfig {
+    pub fn is_empty(&self) -> bool {
+        self.gpu_limit_w.is_none()
+            && self.cpu_pl1_w.is_none()
+            && self.cpu_pl2_w.is_none()
+            && self.cpu_max_freq_mhz.is_none()
+            && self.cpu_turbo.is_none()
+            && self.cpu_epp.is_none()
     }
 }
 
@@ -159,6 +413,9 @@ pub struct Config {
     /// not name one
     #[serde(default)]
     pub opencode_output: Option<u32>,
+    /// Automatically configure OpenCode when the server is ready and revert when stopped.
+    #[serde(default = "yes")]
+    pub opencode_auto: bool,
     /// load the vision projector, so the server can read a picture
     #[serde(default)]
     pub vision: bool,
@@ -179,9 +436,67 @@ pub struct Config {
     #[serde(default = "one_scale")]
     pub lora_scale: f64,
     /// the card the window is drawn on: nvidia, intel or auto
-    #[serde(default = "intel_renderer")]
+    #[serde(default = "default_renderer")]
     pub renderer: String,
+    /// VRAM reserved for desktop applications in MiB (passed as --vram-margin; 0 = engine default)
+    #[serde(default)]
+    pub vram_margin_mb: u64,
+    /// host RAM reserved for OS and desktop applications in MiB (--ram-margin; 0 = engine default)
+    #[serde(default)]
+    pub ram_margin_mb: u64,
+    /// host RAM in MiB for conversation prefix cache (--cache-ram; None = engine default)
+    #[serde(default)]
+    pub cache_ram_mb: Option<u64>,
+    /// GPU model name the current profile table was generated or tuned for
+    #[serde(default)]
+    pub gpu_profile: String,
+    /// KV cache quantizations enabled for profile generation and auto-tuning
+    #[serde(default = "default_tune_kvs")]
+    pub tune_kvs: Vec<String>,
+    /// Context lengths (in Ki tokens) enabled for profile generation and auto-tuning
+    #[serde(default = "default_tune_contexts")]
+    pub tune_contexts_k: Vec<u32>,
+    /// Generate/tune profiles with MTP enabled
+    #[serde(default = "yes")]
+    pub tune_mtp_on: bool,
+    /// Generate/tune profiles with MTP disabled
+    #[serde(default = "yes")]
+    pub tune_mtp_off: bool,
+    /// Include Host-RAM KV cache (`--kv-host all`) candidates when generating/tuning
+    #[serde(default = "yes")]
+    pub tune_host_kv: bool,
+    /// Run max-context discovery probe after Full Matrix tuning
+    #[serde(default = "yes")]
+    pub tune_find_max_ctx: bool,
+    /// Pass the built-in realistic multi-domain prompt corpus to `rustingstrata bench`
+    #[serde(default = "yes")]
+    pub tune_realistic_prompt: bool,
+    /// Optional path to a custom prompt file passed to `rustingstrata bench --prompt-file`
+    #[serde(default)]
+    pub bench_prompt_file: Option<String>,
+    /// Default sampling parameters passed to `rustingstrata serve`
+    #[serde(default)]
+    pub sampling: SamplingConfig,
+    /// Saved GPU and CPU power/frequency limit targets
+    #[serde(default)]
+    pub power: PowerConfig,
     pub profiles: Vec<Profile>,
+}
+
+/// All supported KV cache quantization formats in display order.
+pub const ALL_KV_FORMATS: &[&str] = &["q2", "q4", "q8", "f16", "turbo2", "turbo3", "turbo4"];
+
+/// All supported context length presets (in Ki tokens) in ascending order.
+pub const ALL_CONTEXTS_K: &[u32] = &[
+    16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 384, 512, 768, 1024,
+];
+
+fn default_tune_kvs() -> Vec<String> {
+    vec!["q2".into(), "q4".into()]
+}
+
+fn default_tune_contexts() -> Vec<u32> {
+    vec![16, 32, 64, 128, 256, 512]
 }
 
 /// The serde default for a flag that is on unless it is turned off.
@@ -189,14 +504,13 @@ fn yes() -> bool {
     true
 }
 
-/// The serde default for the card the window is drawn on.
-///
-/// The desktop is on the Intel iGPU and the NVIDIA card is kept for the model
-/// alone: nothing is drawn on it, so the VRAM that is left is the VRAM the
-/// model gets. The window is a part of the desktop, so it is on the Intel card
-/// as well.
-fn intel_renderer() -> String {
-    "intel".to_string()
+/// Choose Intel when an Intel Vulkan ICD is installed, otherwise follow the session.
+fn default_renderer() -> String {
+    if std::path::Path::new(crate::gpu::INTEL_ICD).exists() {
+        "intel".to_string()
+    } else {
+        "auto".to_string()
+    }
 }
 
 /// The serde default for one draft per step.
@@ -369,13 +683,28 @@ impl Default for Config {
             log_file: format!("{state}/serve.log"),
             serve_profile: "Q4-64K".to_string(),
             opencode_output: None,
+            opencode_auto: true,
             vision: true,
             mtp: true,
             mtp_drafts: 1,
             lora,
             lora_off: Vec::new(),
             lora_scale: 1.0,
-            renderer: intel_renderer(),
+            renderer: default_renderer(),
+            vram_margin_mb: 0,
+            ram_margin_mb: 0,
+            cache_ram_mb: None,
+            gpu_profile: String::new(),
+            tune_kvs: default_tune_kvs(),
+            tune_contexts_k: default_tune_contexts(),
+            tune_mtp_on: true,
+            tune_mtp_off: true,
+            tune_host_kv: true,
+            tune_find_max_ctx: true,
+            tune_realistic_prompt: true,
+            bench_prompt_file: None,
+            sampling: SamplingConfig::default(),
+            power: PowerConfig::default(),
             profiles: measured_profiles(),
         }
     }
@@ -476,36 +805,21 @@ impl Config {
         }
     }
 
-    /// An older config file has no effort and no measured speeds: fill them
-    /// in from the built-in table so the profile list is never empty. A
-    /// profile that is new since the file was written is added to it.
-    ///
-    /// When the file is changed this way it is written back, so the file on
-    /// disk always holds every profile the app knows about.
+    /// Fill missing defaults on older config files without resurrecting profiles
+    /// the user replaced or tuned for another GPU.
     fn fill_in_the_gaps(&mut self) {
-        let defaults = Config::default();
         let mut changed = false;
-        for p in self.profiles.iter_mut() {
-            let Some(d) = defaults.profile(&p.name) else {
-                continue;
-            };
-            if p.effort.is_empty() {
-                p.effort = d.effort.clone();
-                changed = true;
-            }
-            if p.prefill_tok_s == 0.0 {
-                p.prefill_tok_s = d.prefill_tok_s;
-                changed = true;
-            }
-            if p.decode_tok_s == 0.0 {
-                p.decode_tok_s = d.decode_tok_s;
-                changed = true;
-            }
+        if self.profiles.is_empty() {
+            self.profiles = measured_profiles();
+            changed = true;
         }
-        // a profile that is new since the file was written is added to it
-        for d in &defaults.profiles {
-            if self.profile(&d.name).is_none() {
-                self.profiles.push(d.clone());
+        for p in self.profiles.iter_mut() {
+            if p.effort.is_empty() {
+                p.effort = "high".into();
+                changed = true;
+            }
+            if p.quality_pct == 0.0 {
+                p.quality_pct = Profile::quality_for_kv(&p.kv);
                 changed = true;
             }
         }
@@ -654,6 +968,12 @@ impl Config {
         self.save()
     }
 
+    /// Remember whether Brain should automatically configure and revert OpenCode.
+    pub fn set_opencode_auto(&mut self, on: bool) -> Result<()> {
+        self.opencode_auto = on;
+        self.save()
+    }
+
     /// Remember whether the MTP draft head should be used.
     pub fn set_mtp(&mut self, on: bool) -> Result<()> {
         self.mtp = on;
@@ -684,13 +1004,292 @@ impl Config {
         self.save()
     }
 
+    /// Remember the default sampling parameters passed to `rustingstrata serve`.
+    pub fn set_sampling(&mut self, sampling: SamplingConfig) -> Result<()> {
+        self.sampling = sampling;
+        self.save()
+    }
+
+    /// Remember the desired GPU and CPU power limit targets.
+    pub fn set_power(&mut self, power: PowerConfig) -> Result<()> {
+        self.power = power;
+        self.save()
+    }
+
+    /// Remember how much VRAM to leave free for desktop applications (MiB).
+    pub fn set_vram_margin(&mut self, mb: u64) -> Result<()> {
+        self.vram_margin_mb = mb;
+        self.save()
+    }
+
+    /// Remember how much host RAM to leave free for desktop applications (MiB).
+    pub fn set_ram_margin(&mut self, mb: u64) -> Result<()> {
+        self.ram_margin_mb = mb;
+        self.save()
+    }
+
+    /// Remember which desktop Vulkan renderer the window uses.
+    pub fn set_renderer(&mut self, renderer: &str) -> Result<()> {
+        self.renderer = renderer.to_string();
+        self.save()
+    }
+
+    /// Enabled KV cache quantizations in canonical `ALL_KV_FORMATS` order.
+    pub fn enabled_tune_kvs(&self) -> Vec<String> {
+        let mut out: Vec<String> = ALL_KV_FORMATS
+            .iter()
+            .filter(|&&k| self.tune_kvs.iter().any(|x| x.eq_ignore_ascii_case(k)))
+            .map(|&k| k.to_string())
+            .collect();
+        if out.is_empty() {
+            out = default_tune_kvs();
+        }
+        out
+    }
+
+    /// Enabled context sizes (in Ki tokens) sorted ascending and deduplicated.
+    pub fn enabled_tune_contexts_k(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .tune_contexts_k
+            .iter()
+            .copied()
+            .filter(|&k| k > 0)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        if out.is_empty() {
+            out = default_tune_contexts();
+        }
+        out
+    }
+
+    /// Toggle a KV format for profile generation and auto-tuning (keeps at least one enabled).
+    pub fn toggle_tune_kv(&mut self, kv: &str) -> Result<bool> {
+        let key = kv.trim().to_ascii_lowercase();
+        let mut list = self.enabled_tune_kvs();
+        let enabled = if let Some(pos) = list.iter().position(|x| x == &key) {
+            if list.len() <= 1 {
+                return Ok(true);
+            }
+            list.remove(pos);
+            false
+        } else {
+            list.push(key.clone());
+            true
+        };
+        self.tune_kvs = ALL_KV_FORMATS
+            .iter()
+            .filter(|&&k| list.iter().any(|x| x == k))
+            .map(|&k| k.to_string())
+            .collect();
+        self.save()?;
+        Ok(enabled)
+    }
+
+    /// Toggle a context size (in Ki tokens) for tuning (keeps at least one enabled).
+    pub fn toggle_tune_context_k(&mut self, ctx_k: u32) -> Result<bool> {
+        let mut list = self.enabled_tune_contexts_k();
+        let enabled = if let Some(pos) = list.iter().position(|&x| x == ctx_k) {
+            if list.len() <= 1 {
+                return Ok(true);
+            }
+            list.remove(pos);
+            false
+        } else {
+            list.push(ctx_k);
+            true
+        };
+        list.sort_unstable();
+        list.dedup();
+        self.tune_contexts_k = list;
+        self.save()?;
+        Ok(enabled)
+    }
+
+    /// Toggle MTP ON or MTP OFF variants for tuning (keeps at least one enabled).
+    pub fn toggle_tune_mtp(&mut self, on_variant: bool) -> Result<bool> {
+        let enabled = if on_variant {
+            if self.tune_mtp_on && !self.tune_mtp_off {
+                return Ok(true);
+            }
+            self.tune_mtp_on = !self.tune_mtp_on;
+            self.tune_mtp_on
+        } else {
+            if self.tune_mtp_off && !self.tune_mtp_on {
+                return Ok(true);
+            }
+            self.tune_mtp_off = !self.tune_mtp_off;
+            self.tune_mtp_off
+        };
+        self.save()?;
+        Ok(enabled)
+    }
+
+    /// Toggle Host-RAM KV cache (`--kv-host all`) variants for tuning.
+    pub fn toggle_tune_host_kv(&mut self) -> Result<bool> {
+        self.tune_host_kv = !self.tune_host_kv;
+        let val = self.tune_host_kv;
+        self.save()?;
+        Ok(val)
+    }
+
+    /// Toggle automatic max-context discovery after Full Matrix tuning.
+    pub fn toggle_tune_find_max_ctx(&mut self) -> Result<bool> {
+        self.tune_find_max_ctx = !self.tune_find_max_ctx;
+        let val = self.tune_find_max_ctx;
+        self.save()?;
+        Ok(val)
+    }
+
+    pub fn toggle_tune_realistic_prompt(&mut self) -> Result<bool> {
+        self.tune_realistic_prompt = !self.tune_realistic_prompt;
+        let val = self.tune_realistic_prompt;
+        self.save()?;
+        Ok(val)
+    }
+
+    /// Return a collision-free auto-generated name for `profile`, ignoring `ignore_name`.
+    pub fn unique_auto_name(&self, profile: &Profile, ignore_name: Option<&str>) -> String {
+        let taken = |cand: &str| {
+            self.profiles
+                .iter()
+                .any(|p| p.name == cand && ignore_name != Some(p.name.as_str()))
+        };
+        let base = profile.auto_name();
+        if !taken(&base) {
+            return base;
+        }
+        let with_chunk = format!("{base}-c{}", profile.chunk);
+        if !taken(&with_chunk) {
+            return with_chunk;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}-{n}");
+            if !taken(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    /// Replace an existing profile in place (supporting renames), or upsert if not found.
+    pub fn replace_profile(&mut self, old_name: Option<&str>, profile: Profile) -> usize {
+        if let Some(orig) = old_name
+            && let Some(idx) = self.profiles.iter().position(|p| p.name == orig)
+        {
+            self.profiles[idx] = profile;
+            return idx;
+        }
+        self.upsert_profile(profile)
+    }
+
+    /// Insert a new profile or update an existing one with the same name.
+    pub fn upsert_profile(&mut self, profile: Profile) -> usize {
+        if let Some(idx) = self.profiles.iter().position(|p| p.name == profile.name) {
+            self.profiles[idx] = profile;
+            idx
+        } else {
+            self.profiles.push(profile);
+            self.profiles.len() - 1
+        }
+    }
+
+    /// Remove a profile by name, always keeping at least one profile.
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        if self.profiles.len() <= 1 {
+            return false;
+        }
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.name != name);
+        if self.profiles.len() == before {
+            return false;
+        }
+        if self.serve_profile == name
+            && let Some(first) = self.profiles.first()
+        {
+            self.serve_profile = first.name.clone();
+        }
+        true
+    }
+
+    /// Replace or merge auto-generated profiles tailored to a GPU.
+    pub fn apply_generated_profiles(
+        &mut self,
+        generated: Vec<Profile>,
+        gpu_name: String,
+        replace: bool,
+    ) {
+        if generated.is_empty() {
+            return;
+        }
+        if replace {
+            self.profiles = generated;
+        } else {
+            for p in generated {
+                self.upsert_profile(p);
+            }
+        }
+        if !gpu_name.is_empty() {
+            self.gpu_profile = gpu_name;
+        }
+        if self.profile(&self.serve_profile).is_none() {
+            let preferred = self
+                .profiles
+                .iter()
+                .find(|p| p.name == "Balanced" || p.name == "Q4-64K" || p.goal == "balanced")
+                .or_else(|| self.profiles.first());
+            if let Some(p) = preferred {
+                self.serve_profile = p.name.clone();
+            }
+        }
+    }
+
+    /// Effective VRAM margin in MiB for a profile (profile override or global).
+    pub fn effective_vram_margin(&self, profile: &Profile) -> u64 {
+        profile.vram_margin_mb.unwrap_or(self.vram_margin_mb)
+    }
+
+    /// Effective MTP draft count for a profile (profile override or global).
+    pub fn effective_mtp_drafts(&self, profile: &Profile) -> u32 {
+        profile.mtp_drafts.unwrap_or(self.mtp_drafts).max(1)
+    }
+
     /// Which profile is a running server using? (matched on its flags)
     pub fn profile_of(&self, ctx: u32, kv: &str, chunk: u32, mtp: bool) -> Option<&Profile> {
-        // Several profiles differ only in whether they use the draft head.
+        self.profile_of_detailed(ctx, kv, chunk, mtp, None, None)
+    }
+
+    /// Match a running server including optional host-KV and draft count details.
+    pub fn profile_of_detailed(
+        &self,
+        ctx: u32,
+        kv: &str,
+        chunk: u32,
+        mtp: bool,
+        kv_host: Option<&str>,
+        drafts: Option<u32>,
+    ) -> Option<&Profile> {
+        // Several profiles differ only in MTP, draft count, or host KV offload.
         self.profiles
             .iter()
             .filter(|p| p.ctx == ctx && p.kv == kv && p.chunk == chunk)
-            .min_by_key(|p| (p.mtp != mtp, p.name != self.serve_profile))
+            .min_by_key(|p| {
+                let host_mismatch = match kv_host {
+                    Some(h) => p.kv_host.as_deref() != Some(h),
+                    None => p.kv_host.as_deref().is_some_and(|h| !h.is_empty()),
+                };
+                let draft_mismatch = match drafts {
+                    Some(d) if mtp => self.effective_mtp_drafts(p) != d,
+                    _ => false,
+                };
+                (
+                    p.mtp != mtp,
+                    host_mismatch,
+                    draft_mismatch,
+                    p.name != self.serve_profile,
+                )
+            })
     }
 
     /// How many reply tokens opencode may ask for on this profile.
@@ -889,5 +1488,185 @@ mod tests {
         profile.ctx = 98304;
         cfg.opencode_output = None;
         assert_eq!(cfg.opencode_output(&profile), 24576);
+    }
+
+    #[test]
+    fn realistic_prompt_defaults_on_with_no_override() {
+        let cfg = Config::default();
+        assert!(cfg.tune_realistic_prompt);
+        assert!(cfg.bench_prompt_file.is_none());
+    }
+
+    #[test]
+    fn profile_auto_name_reflects_settings() {
+        let base = Profile {
+            ctx: 131072,
+            kv: "q4".into(),
+            mtp: true,
+            goal: "balanced".into(),
+            ..Profile::default()
+        };
+        assert_eq!(base.auto_name(), "Q4-128K");
+
+        let no_mtp = Profile {
+            ctx: 65536,
+            mtp: false,
+            ..base.clone()
+        };
+        assert_eq!(no_mtp.auto_name(), "Q4-64K-0");
+
+        let host_kv = Profile {
+            ctx: 262144,
+            kv_host: Some("all".into()),
+            ..base.clone()
+        };
+        assert_eq!(host_kv.auto_name(), "Q4-256K-HostKV");
+
+        let speed = Profile {
+            goal: "max-speed".into(),
+            ..base.clone()
+        };
+        assert_eq!(speed.auto_name(), "Q4-128K-D");
+
+        let prefill = Profile {
+            goal: "max-prefill".into(),
+            ..base
+        };
+        assert_eq!(prefill.auto_name(), "Q4-128K-P");
+    }
+
+    #[test]
+    fn unique_auto_name_avoids_collisions_and_ignores_self() {
+        let cfg = Config {
+            profiles: vec![
+                Profile {
+                    name: "Q4-128K".into(),
+                    ctx: 131072,
+                    kv: "q4".into(),
+                    chunk: 1024,
+                    mtp: true,
+                    goal: "balanced".into(),
+                    ..Profile::default()
+                },
+                Profile {
+                    name: "Q4-128K-c1024".into(),
+                    ctx: 131072,
+                    kv: "q4".into(),
+                    chunk: 1024,
+                    mtp: true,
+                    goal: "balanced".into(),
+                    ..Profile::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let cand = cfg.profiles[0].clone();
+        assert_eq!(cfg.unique_auto_name(&cand, Some("Q4-128K")), "Q4-128K");
+        assert_eq!(cfg.unique_auto_name(&cand, None), "Q4-128K-2");
+
+        let diff_chunk = Profile { chunk: 512, ..cand };
+        assert_eq!(cfg.unique_auto_name(&diff_chunk, None), "Q4-128K-c512");
+    }
+
+    #[test]
+    fn replace_profile_renames_in_place() {
+        let mut cfg = Config {
+            profiles: vec![
+                Profile {
+                    name: "First".into(),
+                    ..Profile::default()
+                },
+                Profile {
+                    name: "Second".into(),
+                    ..Profile::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let renamed = Profile {
+            name: "Renamed".into(),
+            ctx: 65536,
+            ..Profile::default()
+        };
+        let idx = cfg.replace_profile(Some("First"), renamed);
+        assert_eq!(idx, 0);
+        assert_eq!(cfg.profiles.len(), 2);
+        assert_eq!(cfg.profiles[0].name, "Renamed");
+        assert_eq!(cfg.profiles[1].name, "Second");
+    }
+
+    #[test]
+    fn sampling_config_defaults_format_and_round_trips() {
+        let s = SamplingConfig::default();
+        assert!(s.is_auto());
+        assert_eq!(s.summary(), "Auto (GGUF defaults)");
+        assert_eq!(SamplingConfig::format_f64(0.70), "0.7");
+        assert_eq!(SamplingConfig::format_f64(0.0), "0");
+        assert_eq!(SamplingConfig::format_f64(-0.0), "0");
+        assert_eq!(SamplingConfig::format_f64(1.0), "1");
+        assert_eq!(SamplingConfig::format_f64(0.95), "0.95");
+
+        let a = SamplingConfig {
+            temp: Some(0.6),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: Some(0.05),
+            presence_penalty: Some(1.5),
+            force_sampling: true,
+            ..SamplingConfig::default()
+        };
+        let b = SamplingConfig {
+            temp: Some(0.60001),
+            ..a.clone()
+        };
+        assert!(!a.is_auto());
+        assert!(a.approx_eq(&b));
+        assert!(a.summary().contains("temp 0.6"));
+        assert!(a.summary().contains("forced"));
+
+        let cfg = Config {
+            sampling: a.clone(),
+            ..Config::default()
+        };
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.sampling.approx_eq(&a));
+
+        // Older configs without `[sampling]` deserialize cleanly to defaults.
+        let legacy = toml::to_string(&Config::default())
+            .unwrap()
+            .replace("[sampling]\n", "");
+        let decoded_legacy: Config = toml::from_str(&legacy).unwrap();
+        assert!(decoded_legacy.sampling.is_auto());
+    }
+
+    #[test]
+    fn power_config_defaults_and_round_trips() {
+        let empty = PowerConfig::default();
+        assert!(empty.is_empty());
+
+        let p = PowerConfig {
+            gpu_limit_w: Some(150),
+            cpu_pl1_w: Some(45),
+            cpu_pl2_w: Some(65),
+            cpu_max_freq_mhz: Some(3600),
+            cpu_turbo: Some(false),
+            cpu_epp: Some("balance_power".into()),
+        };
+        assert!(!p.is_empty());
+
+        let cfg = Config {
+            power: p.clone(),
+            ..Config::default()
+        };
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.power, p);
+
+        let legacy = toml::to_string(&Config::default())
+            .unwrap()
+            .replace("[power]\n", "");
+        let decoded_legacy: Config = toml::from_str(&legacy).unwrap();
+        assert!(decoded_legacy.power.is_empty());
     }
 }

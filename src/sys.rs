@@ -6,6 +6,7 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
     pub pid: u32,
+    pub engine: crate::server::Engine,
     pub ctx: Option<u32>,
     pub kv: Option<String>,
     pub chunk: Option<u32>,
@@ -21,14 +22,67 @@ pub struct ServerInfo {
     effort: String,
     lora_scales: Vec<String>,
     drafts: u32,
+    vram_margin_mb: u64,
+    kv_host: Option<String>,
+    ple_rows: Option<String>,
+    parallel: u32,
+    spec_type: Option<String>,
+    pin: bool,
+    prefill_cpu: bool,
+    fast_cpu: bool,
+    sampling: crate::config::SamplingConfig,
 }
 
 impl ServerInfo {
-    /// Compare launch settings, including changes made on the Models page.
+    /// Compare launch settings, including changes made on the Models and Tune pages.
     pub fn matches(&self, cfg: &Config, p: &crate::config::Profile, vision: bool) -> bool {
         let model = cfg.profile_model(p);
         let path = crate::models::first_shard(std::path::Path::new(&model));
+        let want_engine = crate::server::Engine::for_model(std::path::Path::new(&path));
+        if self.engine != want_engine {
+            return false;
+        }
+        let want_parallel = p.parallel.unwrap_or(1).max(1);
+        if want_engine == crate::server::Engine::LlamaServer {
+            let (k_src, v_src) = match (&p.k, &p.v) {
+                (Some(k), Some(v)) => (k.as_str(), v.as_str()),
+                _ => (p.kv.as_str(), p.kv.as_str()),
+            };
+            let want_kv = if k_src.eq_ignore_ascii_case(v_src) {
+                crate::server::map_llama_kv(k_src).to_string()
+            } else {
+                format!(
+                    "{}-{}",
+                    crate::server::map_llama_kv(k_src),
+                    crate::server::map_llama_kv(v_src)
+                )
+            };
+            let want_effort = if matches!(p.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
+                p.effort.as_str()
+            } else {
+                ""
+            };
+            let want_samp = crate::config::SamplingConfig {
+                think_temp: None,
+                answer_temp: None,
+                force_sampling: false,
+                ..cfg.sampling.clone()
+            };
+            return self.ctx == Some(crate::server::llama_effective_ctx(p.ctx))
+                && self.kv.as_deref() == Some(want_kv.as_str())
+                && self.chunk == Some(p.chunk.clamp(128, 2048))
+                && self.effort == want_effort
+                && self.model.as_deref() == Some(path.as_str())
+                && self.parallel == want_parallel
+                && self.sampling.approx_eq(&want_samp);
+        }
         let scale = crate::config::scale_text(cfg.lora_scale);
+        let want_kv_host = p.kv_host.as_deref().filter(|s| !s.is_empty());
+        let want_ple = p.ple_rows.as_deref().filter(|s| !s.is_empty());
+        let want_spec = p
+            .spec_type
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none");
         self.ctx == Some(p.ctx)
             && self.kv.as_deref() == Some(p.kv.as_str())
             && self.chunk == Some(p.chunk)
@@ -36,7 +90,16 @@ impl ServerInfo {
             && self.model.as_deref() == Some(path.as_str())
             && self.vision == vision
             && self.mtp == cfg.mtp_enabled(p)
-            && (!self.mtp || self.drafts == cfg.mtp_drafts.max(1))
+            && (!self.mtp || self.drafts == cfg.effective_mtp_drafts(p))
+            && self.vram_margin_mb == cfg.effective_vram_margin(p)
+            && self.kv_host.as_deref() == want_kv_host
+            && self.ple_rows.as_deref() == want_ple
+            && self.parallel == want_parallel
+            && self.spec_type.as_deref() == want_spec
+            && self.pin == p.pin
+            && self.prefill_cpu == p.prefill_cpu
+            && self.fast_cpu == p.fast_cpu
+            && self.sampling.approx_eq(&cfg.sampling)
             && self.lora == cfg.profile_lora(p)
             && self.lora_scales.iter().all(|s| s == &scale)
     }
@@ -45,6 +108,10 @@ impl ServerInfo {
 #[derive(Debug, Clone, Default)]
 pub struct SysInfo {
     pub server: Option<ServerInfo>,
+    /// detected NVIDIA GPU model name (e.g. "NVIDIA GeForce RTX 3060")
+    pub gpu_name: String,
+    /// true when a non-NVIDIA integrated GPU (Intel/AMD) is also present
+    pub has_igpu: bool,
     pub vram_used: u64,
     pub vram_total: u64,
     /// the memory the driver keeps for itself
@@ -81,6 +148,8 @@ pub struct SysInfo {
     pub lora_vram_mb: Option<u64>,
     /// how much VRAM the server holds for the model, in MB
     pub server_vram_mb: Option<u64>,
+    /// live GPU and CPU power, frequency, and thermal state
+    pub power: crate::power::PowerState,
 }
 
 fn sh(cmd: &str) -> String {
@@ -141,37 +210,160 @@ impl SysInfo {
         // ---- the server ----------------------------------------------------
         if let Some(pid) = server_pid() {
             let cmdline = cmdline_of(pid);
-            let ctx = flag_value(&cmdline, "--ctx").and_then(|v| v.parse().ok());
-            let kv = flag_value(&cmdline, "--kv");
-            let chunk = flag_value(&cmdline, "--chunk").and_then(|v| v.parse().ok());
+            let engine = engine_of(pid, &cmdline);
+            let is_llama = engine == crate::server::Engine::LlamaServer;
+            let ctx = flag_value(&cmdline, if is_llama { "--ctx-size" } else { "--ctx" })
+                .and_then(|v| v.parse().ok());
+            let kv = if is_llama {
+                match (
+                    flag_value(&cmdline, "--cache-type-k"),
+                    flag_value(&cmdline, "--cache-type-v"),
+                ) {
+                    (Some(k), Some(v)) if k.eq_ignore_ascii_case(&v) => Some(k),
+                    (Some(k), Some(v)) => Some(format!("{k}-{v}")),
+                    (Some(k), None) | (None, Some(k)) => Some(k),
+                    (None, None) => None,
+                }
+            } else {
+                flag_value(&cmdline, "--kv").or_else(|| {
+                    match (flag_value(&cmdline, "--k"), flag_value(&cmdline, "--v")) {
+                        (Some(k), Some(v)) if k.eq_ignore_ascii_case(&v) => Some(k),
+                        (Some(k), Some(v)) => Some(format!("{k}-{v}")),
+                        (Some(k), None) | (None, Some(k)) => Some(k),
+                        (None, None) => None,
+                    }
+                })
+            };
+            let chunk = flag_value(&cmdline, if is_llama { "--batch-size" } else { "--chunk" })
+                .and_then(|v| v.parse().ok());
             // the projector is loaded when --mmproj names a file
-            let vision = flag_value(&cmdline, "--mmproj")
-                .map(|v| v != "none")
-                .unwrap_or(false);
+            let vision = if is_llama {
+                false
+            } else {
+                flag_value(&cmdline, "--mmproj")
+                    .map(|v| v != "none")
+                    .unwrap_or(false)
+            };
             // the model the server was given
             let model = flag_value(&cmdline, "--model");
             // the adapters: every --lora is "path:scale"
-            let lora: Vec<String> = flag_values(&cmdline, "--lora")
-                .into_iter()
-                .map(|v| match v.rsplit_once(':') {
-                    // the value is "path:scale": the scale is a number
-                    Some((path, scale)) if scale.parse::<f64>().is_ok() => path.to_string(),
-                    _ => v,
-                })
-                .collect();
-            // the draft head is used when the server was told to use it
-            let mtp = match flag_value(&cmdline, "--mtp") {
-                Some(v) => v.parse::<u32>().map(|n| n > 0).unwrap_or(true),
-                None => flag_value(&cmdline, "--mtp-model").is_some(),
+            let lora: Vec<String> = if is_llama {
+                Vec::new()
+            } else {
+                flag_values(&cmdline, "--lora")
+                    .into_iter()
+                    .map(|v| match v.rsplit_once(':') {
+                        // the value is "path:scale": the scale is a number
+                        Some((path, scale)) if scale.parse::<f64>().is_ok() => path.to_string(),
+                        _ => v,
+                    })
+                    .collect()
             };
-            let profile = match (ctx, kv.as_deref(), chunk) {
-                (Some(c), Some(k), Some(ch)) => {
-                    cfg.profile_of(c, k, ch, mtp).map(|p| p.name.clone())
+            // the draft head is used when the server was told to use it
+            let mtp = if is_llama {
+                false
+            } else {
+                match flag_value(&cmdline, "--mtp") {
+                    Some(v) => v.parse::<u32>().map(|n| n > 0).unwrap_or(true),
+                    None => flag_value(&cmdline, "--mtp-model").is_some(),
                 }
-                _ => None,
+            };
+            let drafts = if is_llama {
+                1
+            } else {
+                flag_value(&cmdline, "--mtp")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1)
+            };
+            let kv_host = if is_llama {
+                None
+            } else {
+                flag_value(&cmdline, "--kv-host").filter(|s| !s.is_empty())
+            };
+            let ple_rows = if is_llama {
+                None
+            } else {
+                flag_value(&cmdline, "--ple-rows").filter(|s| !s.is_empty())
+            };
+            let parallel = flag_value(&cmdline, "--parallel")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1u32)
+                .max(1);
+            let spec_type = if is_llama {
+                None
+            } else {
+                flag_value(&cmdline, "--spec-type").filter(|s| !s.is_empty() && s != "none")
+            };
+            let vram_margin_mb = if is_llama {
+                0
+            } else {
+                flag_value(&cmdline, "--vram-margin")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
+            let pin = !is_llama && has_cmdline_flag(&cmdline, "--pin");
+            let prefill_cpu = !is_llama && has_cmdline_flag(&cmdline, "--prefill-cpu");
+            let fast_cpu = !is_llama && has_cmdline_flag(&cmdline, "--fast-cpu");
+            let sampling = crate::config::SamplingConfig {
+                temp: flag_value(&cmdline, "--temp").and_then(|v| v.parse().ok()),
+                think_temp: if is_llama {
+                    None
+                } else {
+                    flag_value(&cmdline, "--think-temp").and_then(|v| v.parse().ok())
+                },
+                answer_temp: if is_llama {
+                    None
+                } else {
+                    flag_value(&cmdline, "--answer-temp").and_then(|v| v.parse().ok())
+                },
+                top_k: flag_value(&cmdline, "--top-k").and_then(|v| v.parse().ok()),
+                top_p: flag_value(&cmdline, "--top-p").and_then(|v| v.parse().ok()),
+                min_p: flag_value(&cmdline, "--min-p").and_then(|v| v.parse().ok()),
+                presence_penalty: flag_value(&cmdline, "--presence-penalty")
+                    .and_then(|v| v.parse().ok()),
+                frequency_penalty: flag_value(&cmdline, "--frequency-penalty")
+                    .and_then(|v| v.parse().ok()),
+                repeat_penalty: flag_value(&cmdline, "--repeat-penalty")
+                    .and_then(|v| v.parse().ok()),
+                penalty_last_n: flag_value(
+                    &cmdline,
+                    if is_llama {
+                        "--repeat-last-n"
+                    } else {
+                        "--penalty-last-n"
+                    },
+                )
+                .and_then(|v| v.parse().ok()),
+                dry_multiplier: flag_value(&cmdline, "--dry-multiplier")
+                    .and_then(|v| v.parse().ok()),
+                force_sampling: !is_llama && has_cmdline_flag(&cmdline, "--force-sampling"),
+            };
+            let profile = if is_llama {
+                ctx.and_then(|c| {
+                    cfg.profiles
+                        .iter()
+                        .find(|p| {
+                            crate::server::llama_effective_ctx(p.ctx) == c
+                                && p.name == cfg.serve_profile
+                        })
+                        .or_else(|| {
+                            cfg.profiles
+                                .iter()
+                                .find(|p| crate::server::llama_effective_ctx(p.ctx) == c)
+                        })
+                        .map(|p| p.name.clone())
+                })
+            } else {
+                match (ctx, kv.as_deref(), chunk) {
+                    (Some(c), Some(k), Some(ch)) => cfg
+                        .profile_of_detailed(c, k, ch, mtp, kv_host.as_deref(), Some(drafts))
+                        .map(|p| p.name.clone()),
+                    _ => None,
+                }
             };
             info.server = Some(ServerInfo {
                 pid,
+                engine,
                 ctx,
                 kv,
                 chunk,
@@ -189,13 +381,27 @@ impl SysInfo {
                             .to_string()
                     })
                     .collect(),
-                drafts: flag_value(&cmdline, "--mtp")
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(1),
+                drafts,
+                vram_margin_mb,
+                kv_host,
+                ple_rows,
+                parallel,
+                spec_type,
+                pin,
+                prefill_cpu,
+                fast_cpu,
+                sampling,
             });
         }
 
-        // ---- vram ----------------------------------------------------------
+        // ---- vram & gpu identity -------------------------------------------
+        info.has_igpu = has_igpu();
+        info.gpu_name = nvidia_smi("--query-gpu=name --format=csv,noheader")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let vram = nvidia_smi("--query-gpu=memory.used,memory.total --format=csv,noheader,nounits");
         if let Some(line) = vram.lines().next() {
             let mut parts = line.split(',').map(|s| s.trim());
@@ -296,6 +502,10 @@ impl SysInfo {
         info.cores = sh("nproc | tr -d ' '");
         info.kernel = sh("uname -r");
         info.uptime = sh("uptime -p | sed 's/^up //'");
+        info.power = crate::power::PowerState::probe();
+        if info.power.cpu.model.is_empty() {
+            info.power.cpu.model = info.cpu.clone();
+        }
 
         info
     }
@@ -357,6 +567,19 @@ impl SysInfo {
         self.vram_usable().saturating_sub(self.vram_used)
     }
 
+    /// The VRAM budget available for AI inference.
+    ///
+    /// When a desktop reserve is configured, subtract it directly from total
+    /// VRAM (the reserve already accounts for driver/desktop overhead). When
+    /// using the engine default (0), fall back to driver-reported usable VRAM.
+    pub fn ai_vram_budget(&self, margin_mb: u64) -> u64 {
+        if margin_mb > 0 {
+            self.vram_total.saturating_sub(margin_mb)
+        } else {
+            self.vram_usable()
+        }
+    }
+
     /// The VRAM the server holds on the card.
     ///
     /// This is what the card is being used for right now: the model, its
@@ -364,7 +587,9 @@ impl SysInfo {
     pub fn server_vram(&self) -> u64 {
         self.vram_clients
             .iter()
-            .filter(|(name, _)| name.contains("rustingstrata"))
+            .filter(|(name, _)| {
+                name.contains("rustingstrata") || name.contains(crate::server::LLAMA_SERVER_BIN)
+            })
             .filter_map(|(_, mem)| {
                 mem.split_whitespace()
                     .next()
@@ -372,6 +597,51 @@ impl SysInfo {
             })
             .sum()
     }
+}
+
+/// True if a flag appears as its own argument in a NUL-separated `/proc/<pid>/cmdline`.
+fn has_cmdline_flag(cmdline: &str, flag: &str) -> bool {
+    cmdline.split('\0').any(|arg| arg == flag)
+}
+
+/// Detect whether the machine has a non-NVIDIA integrated GPU (Intel or AMD)
+/// alongside the NVIDIA card.
+pub fn has_igpu() -> bool {
+    if std::path::Path::new(crate::gpu::INTEL_ICD).exists() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let vendor = std::fs::read_to_string(entry.path().join("device/vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if vendor == "0x8086" || vendor == "0x1002" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse the active desktop OpenGL renderer from `glxinfo -B` (handles both
+/// Mesa `Device:` and NVIDIA proprietary `OpenGL renderer string:`).
+fn parse_glx_renderer(output: &str) -> String {
+    for prefix in ["Device:", "OpenGL renderer string:"] {
+        if let Some(line) = output.lines().find(|l| l.trim_start().starts_with(prefix)) {
+            let value = line.trim_start().trim_start_matches(prefix).trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Pull "--flag value" or "--flag=value" out of a command line.
@@ -420,29 +690,54 @@ pub fn server_pid() -> Option<u32> {
     server_pids().first().copied()
 }
 
-/// Every rustingstrata that is serving.
+/// Every serving backend process (`rustingstrata serve` or `llama-puli`).
 ///
 /// Only the servers are counted: rustingstrata also has other commands,
 /// and a calibration or a benchmark running is not a server.
 pub fn server_pids() -> Vec<u32> {
-    let Ok(out) = Command::new("pgrep").args(["-x", "rustingstrata"]).output() else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
     let mut pids = Vec::new();
-    for line in text.lines() {
-        let Ok(pid) = line.trim().parse::<u32>() else {
-            continue;
-        };
-        if is_zombie(pid) {
-            continue;
+    if let Ok(out) = Command::new("pgrep").args(["-x", "rustingstrata"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let Ok(pid) = line.trim().parse::<u32>() else {
+                continue;
+            };
+            if is_zombie(pid) {
+                continue;
+            }
+            if cmdline_of(pid).split('\0').nth(1) != Some("serve") {
+                continue;
+            }
+            pids.push(pid);
         }
-        if cmdline_of(pid).split('\0').nth(1) != Some("serve") {
-            continue;
+    }
+    if let Ok(out) = Command::new("pgrep")
+        .args(["-x", crate::server::LLAMA_SERVER_BIN])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let Ok(pid) = line.trim().parse::<u32>() else {
+                continue;
+            };
+            if !is_zombie(pid) && !pids.contains(&pid) {
+                pids.push(pid);
+            }
         }
-        pids.push(pid);
     }
     pids
+}
+
+fn engine_of(pid: u32, cmdline: &str) -> crate::server::Engine {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let argv0 = cmdline.split('\0').next().unwrap_or_default();
+    if comm.trim() == crate::server::LLAMA_SERVER_BIN
+        || argv0.ends_with(crate::server::LLAMA_SERVER_BIN)
+    {
+        crate::server::Engine::LlamaServer
+    } else {
+        crate::server::Engine::RustingStrata
+    }
 }
 
 /// Keep the argument boundaries so paths containing spaces remain intact.
@@ -460,6 +755,11 @@ pub fn is_zombie(pid: u32) -> bool {
         return true;
     };
     rest.trim_start().starts_with('Z')
+}
+
+/// True when `/proc/<pid>` exists and is not a zombie.
+pub fn is_pid_running(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists() && !is_zombie(pid)
 }
 
 pub fn gib(bytes: u64) -> f64 {
@@ -516,15 +816,17 @@ fn check(name: &str, state: CheckState, detail: String, extra: Option<String>) -
 /// Diagnostics for the selected profile, local server and OpenCode.
 pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
+    let info = SysInfo::probe(cfg);
 
-    let gl = sh("glxinfo -B 2>/dev/null | grep -m1 'Device:'");
-    let renderer = gl.trim_start_matches("Device:").trim();
+    let gl_out = sh("glxinfo -B 2>/dev/null");
+    let renderer = parse_glx_renderer(&gl_out);
     let intel = renderer.to_lowercase().contains("intel");
+    let expect_intel = info.has_igpu && cfg.renderer.eq_ignore_ascii_case("intel");
     out.push(check(
         "Desktop renderer",
         if renderer.is_empty() {
             CheckState::Warn
-        } else if intel {
+        } else if !expect_intel || intel {
             CheckState::Pass
         } else {
             CheckState::Fail
@@ -532,46 +834,87 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         if renderer.is_empty() {
             "Could not detect the renderer with glxinfo".into()
         } else {
-            renderer.into()
+            renderer.clone()
         },
-        (!intel && !renderer.is_empty()).then(|| "Expected the Intel iGPU".into()),
+        if expect_intel && !intel && !renderer.is_empty() {
+            Some("Expected the Intel iGPU".into())
+        } else if !info.has_igpu && !renderer.is_empty() {
+            Some("Single-GPU desktop".into())
+        } else {
+            None
+        },
     ));
 
-    let info = SysInfo::probe(cfg);
-    let gpu = nvidia_smi("--query-gpu=name --format=csv,noheader");
-    let gpu = gpu.lines().next().unwrap_or("");
+    let gpu = info.gpu_name.as_str();
     let mut detail = format!("{} MiB free", info.vram_free());
     for (name, mem) in &info.vram_clients {
         detail.push_str(&format!(" · {name} {mem}"));
     }
+    let shared_desktop = !info.has_igpu || !cfg.renderer.eq_ignore_ascii_case("intel");
+    let (gpu_state, gpu_extra) = if info.vram_total == 0 {
+        (CheckState::Fail, None)
+    } else if info.kwin_on_dgpu && !shared_desktop {
+        (CheckState::Warn, Some("KWin is using GPU memory".into()))
+    } else if info.kwin_on_dgpu && cfg.vram_margin_mb < 1024 {
+        (
+            CheckState::Warn,
+            Some("Desktop shares this GPU · Set Desktop VRAM reserve ≥ 1,024 MiB in Tune".into()),
+        )
+    } else if info.kwin_on_dgpu {
+        (
+            CheckState::Pass,
+            Some(format!(
+                "Desktop shares this GPU · {} MiB reserved for desktop apps",
+                cfg.vram_margin_mb
+            )),
+        )
+    } else {
+        (CheckState::Pass, None)
+    };
     out.push(check(
         if gpu.is_empty() { "NVIDIA GPU" } else { gpu },
-        if info.vram_total == 0 {
-            CheckState::Fail
-        } else if info.kwin_on_dgpu {
-            CheckState::Warn
-        } else {
-            CheckState::Pass
-        },
+        gpu_state,
         if info.vram_total == 0 {
             "No memory data from nvidia-smi".into()
         } else {
             detail
         },
-        info.kwin_on_dgpu.then(|| "KWin is using GPU memory".into()),
+        gpu_extra,
     ));
 
-    if info.vram_reserved > 0 {
-        out.push(check(
-            "Driver reservation",
-            CheckState::Pass,
-            format!(
-                "{} MiB reserved · {} MiB usable",
-                info.vram_reserved,
-                info.vram_usable()
-            ),
-            info.display_attached.then(|| "Display connected".into()),
-        ));
+    if info.vram_total > 0 {
+        let usable = info.vram_usable();
+        let reserve = cfg.vram_margin_mb;
+        let budget = info.ai_vram_budget(reserve);
+        let (state, detail, extra) = if reserve > 0 {
+            let state = if budget < 2048 {
+                CheckState::Warn
+            } else {
+                CheckState::Pass
+            };
+            (
+                state,
+                format!(
+                    "{} MiB AI budget · {} MiB reserve ({} MiB driver)",
+                    budget, reserve, info.vram_reserved
+                ),
+                if budget < 2048 {
+                    Some("Desktop reserve leaves less than 2 GiB for inference".into())
+                } else {
+                    info.display_attached.then(|| "Display connected".into())
+                },
+            )
+        } else {
+            (
+                CheckState::Pass,
+                format!(
+                    "{} MiB usable · {} MiB driver · Default engine margin (512 MiB)",
+                    usable, info.vram_reserved
+                ),
+                info.display_attached.then(|| "Display connected".into()),
+            )
+        };
+        out.push(check("VRAM budget", state, detail, extra));
     }
 
     // PCIe power management can downshift an idle GPU.
@@ -660,34 +1003,47 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .map(|m| m.shards.len())
         .unwrap_or(1);
     let mut extra = Vec::new();
-    match cfg.profile_mtp_model(&serve) {
-        Some(_m) => extra.push(format!(
-            "MTP {}",
-            if cfg.mtp_enabled(&serve) { "on" } else { "off" }
-        )),
-        None => extra.push("MTP file missing".to_string()),
-    }
-    let loras = cfg.profile_lora(&serve);
-    if loras.is_empty() {
-        extra.push("No adapters".to_string());
+    let engine = crate::server::Engine::for_model(std::path::Path::new(&model_path));
+    let mut engine_ok = true;
+    if engine == crate::server::Engine::LlamaServer {
+        let bin = crate::server::llama_server_cmd();
+        engine_ok = std::path::Path::new(&bin).is_file()
+            || which(crate::server::LLAMA_SERVER_BIN).is_some();
+        extra.push(if engine_ok {
+            format!("Engine · {}", engine.label())
+        } else {
+            format!("Engine missing · {}", engine.label())
+        });
     } else {
-        let names: Vec<String> = loras
-            .iter()
-            .map(|p| {
-                std::path::Path::new(p)
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
-        extra.push(format!("LoRA ({}) · {}", loras.len(), names.join(", ")));
-    }
-    if cfg.profile_mmproj_model(&serve).is_none() {
-        extra.push("No vision projector".to_string());
+        match cfg.profile_mtp_model(&serve) {
+            Some(_m) => extra.push(format!(
+                "MTP {}",
+                if cfg.mtp_enabled(&serve) { "on" } else { "off" }
+            )),
+            None => extra.push("MTP file missing".to_string()),
+        }
+        let loras = cfg.profile_lora(&serve);
+        if loras.is_empty() {
+            extra.push("No adapters".to_string());
+        } else {
+            let names: Vec<String> = loras
+                .iter()
+                .map(|p| {
+                    std::path::Path::new(p)
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                })
+                .collect();
+            extra.push(format!("LoRA ({}) · {}", loras.len(), names.join(", ")));
+        }
+        if cfg.profile_mmproj_model(&serve).is_none() {
+            extra.push("No vision projector".to_string());
+        }
     }
     out.push(check(
         "Model files",
-        if model_ok {
+        if model_ok && engine_ok {
             CheckState::Pass
         } else {
             CheckState::Fail
@@ -760,7 +1116,69 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         }
     }
     let wanted = format!("http://{}/v1", cfg.addr);
-    if base_url.is_empty() {
+    let server_running = info.server.is_some() || stats.is_some();
+    let server_ready = stats.as_ref().is_some_and(|s| s.is_ready());
+    let backup_active = crate::opencode::has_backup();
+    let active_model = crate::opencode::active_model();
+    let model_detail = format!(
+        "{model}{}",
+        if effort.is_empty() {
+            String::new()
+        } else {
+            format!(" · Effort {effort}")
+        }
+    );
+
+    if !server_running {
+        if backup_active {
+            out.push(check(
+                "OpenCode",
+                CheckState::Warn,
+                "Pending revert (server offline)".into(),
+                Some("Run brain stop or brain sync --revert".into()),
+            ));
+        } else if cfg.opencode_auto && base_url.is_empty() {
+            out.push(check(
+                "OpenCode",
+                CheckState::Pass,
+                "Auto-configure on ready".into(),
+                Some("Adds strata provider and switches model when server is ready".into()),
+            ));
+        } else if base_url == wanted {
+            let extra = if cfg.opencode_auto {
+                format!("{model_detail} · Auto-configure on ready · Reverts on stop")
+            } else {
+                model_detail.clone()
+            };
+            out.push(check(
+                "OpenCode",
+                CheckState::Pass,
+                base_url.clone(),
+                Some(extra),
+            ));
+        } else if !base_url.is_empty() {
+            out.push(check(
+                "OpenCode",
+                CheckState::Fail,
+                base_url.clone(),
+                Some(format!("Expected {wanted}")),
+            ));
+        } else {
+            out.push(check(
+                "OpenCode",
+                CheckState::Warn,
+                "Strata provider missing".into(),
+                Some(opencode),
+            ));
+        }
+    } else if !server_ready && cfg.opencode_auto && !backup_active {
+        out.push(check(
+            "OpenCode",
+            CheckState::Pass,
+            "Waiting for server ready".into(),
+            Some("Will configure OpenCode once loading finishes".into()),
+        ));
+    } else if base_url.is_empty() {
         out.push(check(
             "OpenCode",
             CheckState::Warn,
@@ -768,19 +1186,31 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             Some(opencode),
         ));
     } else if base_url == wanted {
-        out.push(check(
-            "OpenCode",
-            CheckState::Pass,
-            base_url.clone(),
-            Some(format!(
-                "{model}{}",
-                if effort.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · Effort {effort}")
-                }
-            )),
-        ));
+        let running_model = stats
+            .as_ref()
+            .map(|s| s.model.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| cfg.profile_model_id(&serve));
+        let expected_model = format!("strata/{running_model}");
+        if cfg.opencode_auto && active_model.as_deref() != Some(expected_model.as_str()) {
+            out.push(check(
+                "OpenCode",
+                CheckState::Warn,
+                format!(
+                    "Active model is {} · Expected {expected_model}",
+                    active_model.as_deref().unwrap_or("unset")
+                ),
+                Some("Run brain sync to configure OpenCode".into()),
+            ));
+        } else {
+            out.push(check(
+                "OpenCode",
+                CheckState::Pass,
+                base_url.clone(),
+                Some(model_detail),
+            ));
+        }
     } else {
         out.push(check(
             "OpenCode",
@@ -790,114 +1220,119 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         ));
     }
 
-    // 8 - opencode has to allow the context the server runs with
-    let limit = crate::opencode::context_limit();
-    let running_ctx = info.server.as_ref().and_then(|s| s.ctx);
-    match (limit, running_ctx) {
-        (Some(limit), Some(ctx)) if limit != ctx as u64 => {
-            out.push(check(
-                "OpenCode context",
-                CheckState::Warn,
-                format!("OpenCode {limit} · Server {ctx}"),
-                Some("Run brain sync to update OpenCode".into()),
-            ));
+    let check_opencode_limits =
+        server_ready || (!cfg.opencode_auto && !base_url.is_empty()) || backup_active;
+
+    if check_opencode_limits {
+        // 8 - opencode has to allow the context the server runs with
+        let limit = crate::opencode::context_limit();
+        let running_ctx = info.server.as_ref().and_then(|s| s.ctx);
+        match (limit, running_ctx) {
+            (Some(limit), Some(ctx)) if limit != ctx as u64 => {
+                out.push(check(
+                    "OpenCode context",
+                    CheckState::Warn,
+                    format!("OpenCode {limit} · Server {ctx}"),
+                    Some("Run brain sync to update OpenCode".into()),
+                ));
+            }
+            (Some(limit), Some(ctx)) => {
+                out.push(check(
+                    "OpenCode context",
+                    CheckState::Pass,
+                    format!("OpenCode {limit} · Server {ctx}"),
+                    None,
+                ));
+            }
+            (None, _) => {
+                out.push(check(
+                    "OpenCode context",
+                    CheckState::Warn,
+                    "Missing context limit".into(),
+                    Some("Run brain sync to set the limit".into()),
+                ));
+            }
+            _ => {}
         }
-        (Some(limit), Some(ctx)) => {
-            out.push(check(
-                "OpenCode context",
+
+        // 9 - opencode has to know what the model can take. The picture comes
+        // from a projector file next to the model; without it the server ends
+        // the request with "image input needs --mmproj"
+        let running_vision = info
+            .server
+            .as_ref()
+            .map(|s| s.vision)
+            .unwrap_or_else(|| cfg.vision && cfg.profile_mmproj_model(&serve).is_some());
+        let told = crate::opencode::takes_images();
+        match (running_vision, told) {
+            (false, false) => out.push(check(
+                "OpenCode images",
                 CheckState::Pass,
-                format!("OpenCode {limit} · Server {ctx}"),
+                "Text only".into(),
                 None,
-            ));
-        }
-        (None, _) => {
-            out.push(check(
-                "OpenCode context",
+            )),
+            (true, true) => out.push(check(
+                "OpenCode images",
+                CheckState::Pass,
+                "Text and images".into(),
+                None,
+            )),
+            (false, true) => out.push(check(
+                "OpenCode images",
                 CheckState::Warn,
-                "Missing context limit".into(),
-                Some("Run brain sync to set the limit".into()),
-            ));
+                "OpenCode accepts images without a server projector".into(),
+                Some("Run brain sync to disable images".into()),
+            )),
+            (true, false) => out.push(check(
+                "OpenCode images",
+                CheckState::Warn,
+                "Image input disabled in OpenCode".into(),
+                Some("Run brain sync to enable images".into()),
+            )),
         }
-        _ => {}
-    }
 
-    // 9 - opencode has to know what the model can take. The picture comes
-    // from a projector file next to the model; without it the server ends
-    // the request with "image input needs --mmproj"
-    let running_vision = info
-        .server
-        .as_ref()
-        .map(|s| s.vision)
-        .unwrap_or_else(|| cfg.vision && cfg.profile_mmproj_model(&serve).is_some());
-    let told = crate::opencode::takes_images();
-    match (running_vision, told) {
-        (false, false) => out.push(check(
-            "OpenCode images",
-            CheckState::Pass,
-            "Text only".into(),
-            None,
-        )),
-        (true, true) => out.push(check(
-            "OpenCode images",
-            CheckState::Pass,
-            "Text and images".into(),
-            None,
-        )),
-        (false, true) => out.push(check(
-            "OpenCode images",
-            CheckState::Warn,
-            "OpenCode accepts images without a server projector".into(),
-            Some("Run brain sync to disable images".into()),
-        )),
-        (true, false) => out.push(check(
-            "OpenCode images",
-            CheckState::Warn,
-            "Image input disabled in OpenCode".into(),
-            Some("Run brain sync to enable images".into()),
-        )),
-    }
-
-    // 10 - opencode has to allow a reply that is long enough for a tool
-    // call. opencode sends this limit as max_tokens, and the reasoning
-    // tokens come out of the same budget, so a cap that is too small cuts
-    // a tool call in the middle of its arguments and the call is lost.
-    let output = crate::opencode::output_limit();
-    let running_profile = info
-        .server
-        .as_ref()
-        .and_then(|s| {
-            if let Some(name) = &s.profile
-                && let Some(found) = cfg.profile(name)
-            {
-                return Some(found);
-            }
-            match (s.ctx, s.kv.as_deref(), s.chunk) {
-                (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk, s.mtp),
-                _ => None,
-            }
-        })
-        .or_else(|| cfg.profile(&cfg.serve_profile));
-    let wanted_output = running_profile.map(|p| cfg.opencode_output(p));
-    match (output, wanted_output) {
-        (Some(output), Some(wanted)) if output != wanted as u64 => out.push(check(
-            "OpenCode output",
-            CheckState::Warn,
-            format!("OpenCode {output} · Profile {wanted}"),
-            Some("Run brain sync to update OpenCode".into()),
-        )),
-        (Some(output), Some(_)) => out.push(check(
-            "OpenCode output",
-            CheckState::Pass,
-            format!("{output} tokens per reply"),
-            None,
-        )),
-        (None, _) => out.push(check(
-            "OpenCode output",
-            CheckState::Warn,
-            "Missing output limit".into(),
-            Some("Run brain sync to set the limit".into()),
-        )),
-        (_, None) => {}
+        // 10 - opencode has to allow a reply that is long enough for a tool
+        // call. opencode sends this limit as max_tokens, and the reasoning
+        // tokens come out of the same budget, so a cap that is too small cuts
+        // a tool call in the middle of its arguments and the call is lost.
+        let output = crate::opencode::output_limit();
+        let running_profile = info
+            .server
+            .as_ref()
+            .and_then(|s| {
+                if let Some(name) = &s.profile
+                    && let Some(found) = cfg.profile(name)
+                {
+                    return Some(found);
+                }
+                match (s.ctx, s.kv.as_deref(), s.chunk) {
+                    (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk, s.mtp),
+                    _ => None,
+                }
+            })
+            .or_else(|| cfg.profile(&cfg.serve_profile));
+        let wanted_output = running_profile.map(|p| cfg.opencode_output(p));
+        match (output, wanted_output) {
+            (Some(output), Some(wanted)) if output != wanted as u64 => out.push(check(
+                "OpenCode output",
+                CheckState::Warn,
+                format!("OpenCode {output} · Profile {wanted}"),
+                Some("Run brain sync to update OpenCode".into()),
+            )),
+            (Some(output), Some(_)) => out.push(check(
+                "OpenCode output",
+                CheckState::Pass,
+                format!("{output} tokens per reply"),
+                None,
+            )),
+            (None, _) => out.push(check(
+                "OpenCode output",
+                CheckState::Warn,
+                "Missing output limit".into(),
+                Some("Run brain sync to set the limit".into()),
+            )),
+            (_, None) => {}
+        }
     }
 
     // 11 - the calibration of the model
@@ -996,13 +1431,46 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         None,
     ));
 
+    let measured = cfg.profiles.iter().filter(|p| p.is_measured()).count();
+    let gpu_mismatch = !gpu.is_empty()
+        && ((cfg.gpu_profile.is_empty() && info.vram_total >= 8000)
+            || (!cfg.gpu_profile.is_empty() && cfg.gpu_profile != gpu));
+    out.push(check(
+        "Profiles",
+        if gpu_mismatch {
+            CheckState::Warn
+        } else {
+            CheckState::Pass
+        },
+        if cfg.gpu_profile.is_empty() {
+            format!("{} profiles · Default RTX 3050 table", cfg.profiles.len())
+        } else {
+            format!(
+                "{} profiles for {} · {} benchmarked",
+                cfg.profiles.len(),
+                cfg.gpu_profile,
+                measured
+            )
+        },
+        if gpu_mismatch {
+            Some(format!(
+                "Open Tune or run brain profiles generate --replace for {gpu}"
+            ))
+        } else if measured == 0 {
+            Some("Generated for this GPU · Run Auto-Tune once weights are ready".into())
+        } else {
+            None
+        },
+    ));
+
     let server_mib: u64 = info.server_vram();
     if server_mib > 0 && info.vram_usable() > 0 {
         // what the driver holds for itself is not ours to give away
         let free = info.vram_free();
-        let state = if free >= 512 {
+        let target_floor = cfg.effective_vram_margin(&serve).max(512);
+        let state = if free >= target_floor {
             CheckState::Pass
-        } else if free > 0 {
+        } else if free >= 512 {
             CheckState::Warn
         } else {
             CheckState::Fail
@@ -1010,8 +1478,10 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         out.push(check(
             "VRAM headroom",
             state,
-            format!("{free} MiB free · Server using {server_mib} MiB"),
-            (free < 512).then(|| "Less than 512 MiB available".into()),
+            format!(
+                "{free} MiB free · Server using {server_mib} MiB · Target reserve {target_floor} MiB"
+            ),
+            (free < target_floor).then(|| format!("Below {target_floor} MiB reserve target")),
         ));
     }
 
@@ -1053,5 +1523,16 @@ mod tests {
         let args = "rustingstrata\0serve\0--model\0a b.gguf\0--lora=a b:1\0--lora\0c:1\0";
         assert_eq!(flag_value(args, "--model").as_deref(), Some("a b.gguf"));
         assert_eq!(flag_values(args, "--lora"), ["a b:1", "c:1"]);
+    }
+
+    #[test]
+    fn parses_both_mesa_and_nvidia_glxinfo_renderers() {
+        let mesa = "Extended renderer info:\n    Device: Mesa Intel(R) Iris(R) Xe Graphics\n";
+        assert_eq!(
+            parse_glx_renderer(mesa),
+            "Mesa Intel(R) Iris(R) Xe Graphics"
+        );
+        let nv = "direct rendering: Yes\nOpenGL vendor string: NVIDIA Corporation\nOpenGL renderer string: NVIDIA GeForce RTX 3060/PCIe/SSE2\n";
+        assert_eq!(parse_glx_renderer(nv), "NVIDIA GeForce RTX 3060/PCIe/SSE2");
     }
 }
