@@ -43,13 +43,13 @@ impl ServerInfo {
     pub fn matches(&self, cfg: &Config, p: &crate::config::Profile, vision: bool) -> bool {
         let model = cfg.profile_model(p);
         let path = crate::models::first_shard(std::path::Path::new(&model));
-        let want_engine = crate::server::Engine::for_model(std::path::Path::new(&path));
+        let want_engine = cfg.engine_for_model(std::path::Path::new(&path));
         if self.engine != want_engine {
             return false;
         }
         let want_parallel = p.parallel.unwrap_or(1).max(1);
         if want_engine == crate::server::Engine::LlamaServer {
-            let want_bin = crate::server::llama_bin_for_model(std::path::Path::new(&path));
+            let want_bin = cfg.llama_bin_for_model(std::path::Path::new(&path));
             if self.binary != want_bin {
                 return false;
             }
@@ -1107,11 +1107,11 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .unwrap_or_default();
     let model_path = cfg.profile_model(&serve);
     let first_model = crate::models::first_shard(std::path::Path::new(&model_path));
-    let engine = crate::server::Engine::for_model(std::path::Path::new(&first_model));
+    let engine = cfg.engine_for_model(std::path::Path::new(&first_model));
 
     if engine == crate::server::Engine::LlamaServer {
-        let bin = crate::server::llama_server_cmd_for(std::path::Path::new(&first_model));
-        let label = crate::server::Engine::label_for_model(std::path::Path::new(&first_model));
+        let bin = cfg.llama_server_cmd_for(std::path::Path::new(&first_model));
+        let label = cfg.engine_label_for_model(std::path::Path::new(&first_model));
         let bin_exists = std::path::Path::new(&bin).is_file() || which(label).is_some();
         let version = if bin_exists {
             Command::new(&bin)
@@ -1192,8 +1192,8 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut extra = Vec::new();
     let mut engine_ok = true;
     if engine == crate::server::Engine::LlamaServer {
-        let bin = crate::server::llama_server_cmd_for(std::path::Path::new(&first_model));
-        let label = crate::server::Engine::label_for_model(std::path::Path::new(&first_model));
+        let bin = cfg.llama_server_cmd_for(std::path::Path::new(&first_model));
+        let label = cfg.engine_label_for_model(std::path::Path::new(&first_model));
         engine_ok = std::path::Path::new(&bin).is_file() || which(label).is_some();
         extra.push(if engine_ok {
             format!("Engine · {label}")

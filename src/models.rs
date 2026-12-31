@@ -190,8 +190,9 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// Every model file in a folder, including `<dir>/<name>` and `<dir>/<name>/base`
-/// child folders (skipping `LoRA` and hidden folders).
+/// Every model file in a folder, scanning up to two nested directory levels
+/// (such as `<dir>/<name>`, `<dir>/<name>/base`, or `<dir>/<org>/<model>`)
+/// while skipping `LoRA` and hidden folders.
 ///
 /// The shards of a split model are put together, so one model is one entry
 /// with the size of all of its files.
@@ -219,9 +220,11 @@ pub fn discover(dir: &Path) -> Vec<Model> {
             }
         }
     };
-    scan(dir);
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut subdirs: Vec<PathBuf> = entries
+    let list_subdirs = |parent: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut subs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -231,31 +234,43 @@ pub fn discover(dir: &Path) -> Vec<Model> {
                         .is_some_and(|n| !n.starts_with('.') && !n.eq_ignore_ascii_case("lora"))
             })
             .collect();
-        subdirs.sort();
-        for sub in subdirs {
-            scan(&sub);
-            let base = sub.join("base");
-            if base.is_dir() {
-                scan(&base);
-            }
+        subs.sort();
+        subs
+    };
+
+    scan(dir);
+    for sub in list_subdirs(dir) {
+        scan(&sub);
+        for nested in list_subdirs(&sub) {
+            scan(&nested);
         }
     }
+    group_files(files)
+}
+
+fn group_files(mut files: Vec<(String, PathBuf, u64)>) -> Vec<Model> {
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // the shards of a split model belong together
-    let mut groups: BTreeMap<String, Vec<(u32, PathBuf, u64)>> = BTreeMap::new();
+    // the shards of a split model belong together (keyed by parent dir + prefix so
+    // identical filenames in different folders never collide)
+    type ShardList = Vec<(u32, PathBuf, u64)>;
+    let mut groups: BTreeMap<(PathBuf, String), ShardList> = BTreeMap::new();
     let mut singles: Vec<(String, PathBuf, u64)> = Vec::new();
     for (name, path, size) in files {
         match split_shard(&name) {
             Some((prefix, index, _)) => {
-                groups.entry(prefix).or_default().push((index, path, size));
+                let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                groups
+                    .entry((parent, prefix))
+                    .or_default()
+                    .push((index, path, size));
             }
             None => singles.push((name, path, size)),
         }
     }
 
     let mut out: Vec<Model> = Vec::new();
-    for (prefix, mut shards) in groups {
+    for ((_, prefix), mut shards) in groups {
         shards.sort_by_key(|(i, _, _)| *i);
         let paths: Vec<PathBuf> = shards.iter().map(|(_, p, _)| p.clone()).collect();
         let size = shards.iter().map(|(_, _, s)| *s).sum();
@@ -278,8 +293,88 @@ pub fn discover(dir: &Path) -> Vec<Model> {
             kind: kind_of(&name),
         });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
     out
+}
+
+/// Inspect one GGUF file anywhere on disk (combining sibling shards if split).
+///
+/// `kind_override` lets an explicitly registered base model or companion file keep its
+/// intended role regardless of filename prefix.
+pub fn inspect_file(path: &Path, kind_override: Option<Kind>) -> Option<Model> {
+    let first = PathBuf::from(first_shard(path));
+    if !first.is_file() {
+        return None;
+    }
+    let name = first.file_name()?.to_str()?.to_string();
+    if let Some((prefix, _, total)) = split_shard(&name) {
+        let dir = first.parent().unwrap_or(Path::new(""));
+        let mut shards: Vec<(u32, PathBuf, u64)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if let Some((op, idx, ot)) = split_shard(&fname)
+                    && op == prefix
+                    && ot == total
+                {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    shards.push((idx, p, len));
+                }
+            }
+        }
+        shards.sort_by_key(|(i, _, _)| *i);
+        if !shards.is_empty() {
+            let paths: Vec<PathBuf> = shards.iter().map(|(_, p, _)| p.clone()).collect();
+            let size = shards.iter().map(|(_, _, s)| *s).sum();
+            let path = paths.first().cloned().unwrap_or(first);
+            return Some(Model {
+                path,
+                shards: paths,
+                kind: kind_override.unwrap_or_else(|| kind_of(&prefix)),
+                name: prefix,
+                size,
+            });
+        }
+    }
+    let size = std::fs::metadata(&first).map(|m| m.len()).unwrap_or(0);
+    let grouped = group_name(&name);
+    Some(Model {
+        path: first.clone(),
+        shards: vec![first],
+        kind: kind_override.unwrap_or_else(|| kind_of(&name)),
+        name: grouped,
+        size,
+    })
+}
+
+/// Scan only immediate companion GGUFs (`Mtp`, `Draft`, `Mmproj`) in `dir`.
+pub fn discover_companions_in(dir: &Path) -> Vec<Model> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        if kind_of(name) == Kind::Base {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else { continue };
+        files.push((name.to_string(), path, md.len()));
+    }
+    group_files(files)
 }
 
 /// The LoRA adapters in a folder.

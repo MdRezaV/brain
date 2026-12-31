@@ -53,10 +53,7 @@ fn main() -> Result<()> {
         Some("profiles") => return profiles_cmd(&Cli::new()?, &args[1..]),
         Some("tune") => return tune_cmd(&Cli::new()?, &args[1..]),
         Some("config") => return config_cmd(&Cli::new()?, &args[1..]),
-        Some("models") => {
-            list_models(&Cli::new()?);
-            return Ok(());
-        }
+        Some("models") => return models_cmd(&Cli::new()?, &args[1..]),
         Some("power") => return power_cmd(&Cli::new()?, &args[1..]),
         Some("sync") => return sync(&Cli::new()?, &args[1..]),
         Some("gui") => return gui(&args[1..]),
@@ -210,8 +207,8 @@ brain — RustingStrata monitor
   brain profiles             List profiles and benchmarks
   brain profiles generate    Create hardware-tailored profiles for this GPU
   brain tune                 Auto-tune full matrix, max-speed, max-prefill, max-context, balanced or all
-  brain config               View or update VRAM/RAM reserves and renderer
-  brain models               List model files, adapters and draft heads
+  brain config               View or update VRAM/RAM reserves, model folders and renderer
+  brain models               List, add, configure or remove models and scan folders
   brain power                Show or apply GPU and CPU power/frequency limits
   brain sync [--revert]      Update OpenCode for the running model, or revert to last config
 
@@ -244,8 +241,24 @@ Options for brain serve
 
 Options for brain config
 
+  --models-dir <dir>   Primary folder scanned for GGUF models
+  --lora-dir <dir>     Folder scanned for LoRA adapter GGUF files
   --opencode-auto      Auto-configure OpenCode on ready and revert on stop
   --no-opencode-auto   Leave OpenCode configuration manual
+
+Commands for brain models
+
+  brain models                                      List models, folders and adapters
+  brain models add <file.gguf> [options]            Register or configure a GGUF model
+    --name <label>         Custom display name / OpenCode alias
+    --engine <e>           auto, rustingstrata, llama-server or llama-puli
+    --mtp-model <file>     Explicit RustingStrata MTP draft head GGUF
+    --draft-model <file>   Explicit DFlash / DSpark / EAGLE draft model GGUF
+    --mmproj <file>        Explicit vision projector GGUF
+    --swa-full / --no-swa-full Toggle llama.cpp --swa-full override
+    --select               Select this model and generate profiles if new
+  brain models remove <name-or-path>                Remove custom model or clear overrides
+  brain models dir [set|add|remove <dir>]           Manage scanned model folders
 
 Options for brain tune
 
@@ -499,7 +512,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
     if has_flag(args, "--dry-run") {
         let model_path =
             crate::models::first_shard(std::path::Path::new(&config.profile_model(&profile)));
-        let engine = server::Engine::for_model(std::path::Path::new(&model_path));
+        let engine = config.engine_for_model(std::path::Path::new(&model_path));
         if engine == server::Engine::LlamaServer {
             let (k_src, v_src) = match (&profile.k, &profile.v) {
                 (Some(k), Some(v)) => (k.as_str(), v.as_str()),
@@ -507,7 +520,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             };
             let k_label = server::map_llama_kv(k_src).unwrap_or(k_src);
             let v_label = server::map_llama_kv(v_src).unwrap_or(v_src);
-            let swa = if crate::models::is_tq1_g(std::path::Path::new(&model_path)) {
+            let swa = if config.swa_full_for_model(std::path::Path::new(&model_path)) {
                 " (swa-full)"
             } else {
                 ""
@@ -521,7 +534,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             println!(
                 "Profile {}\n  engine {}\n  ctx {}{} · kv {}/{}{} · batch {} · ubatch {} · effort {}",
                 profile.name,
-                server::Engine::label_for_model(std::path::Path::new(&model_path)),
+                config.engine_label_for_model(std::path::Path::new(&model_path)),
                 profile.ctx.max(512),
                 swa,
                 k_label,
@@ -1082,6 +1095,28 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         cfg.renderer = v;
         changed = true;
     }
+    if let Some(v) = flag(args, "--models-dir") {
+        let abs = std::path::absolute(&v)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(v);
+        anyhow::ensure!(
+            std::path::Path::new(&abs).is_dir(),
+            "Models directory not found: '{abs}'"
+        );
+        cfg.models_dir = abs;
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--lora-dir") {
+        let abs = std::path::absolute(&v)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(v);
+        anyhow::ensure!(
+            std::path::Path::new(&abs).is_dir(),
+            "LoRA directory not found: '{abs}'"
+        );
+        cfg.lora_dir = abs;
+        changed = true;
+    }
     if has_flag(args, "--opencode-auto") {
         cfg.opencode_auto = true;
         changed = true;
@@ -1431,9 +1466,168 @@ fn list_profiles(cli: &Cli) {
     }
 }
 
+/// Manage models and scanned model folders (`brain models [add|remove|dir ...]`).
+fn models_cmd(cli: &Cli, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None => {
+            list_models(cli);
+            Ok(())
+        }
+        Some("add") => {
+            let raw_path = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or_else(|| anyhow::anyhow!("brain models add requires a .gguf file path"))?;
+            let abs = launch_file(raw_path)
+                .ok_or_else(|| anyhow::anyhow!("Model file not found: '{raw_path}'"))?;
+            anyhow::ensure!(
+                std::path::Path::new(&abs)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf")),
+                "Model file must be a .gguf file: '{abs}'"
+            );
+            let norm = models::first_shard(std::path::Path::new(&abs));
+            let mut cfg = cli.config.clone();
+            let mut entry = cfg
+                .model_entry(std::path::Path::new(&norm))
+                .cloned()
+                .unwrap_or_else(|| config::ModelEntry {
+                    path: norm.clone(),
+                    ..config::ModelEntry::default()
+                });
+            entry.path = norm.clone();
+
+            let rest = &args[2..];
+            if let Some(name) = flag(rest, "--name") {
+                entry.name = (!name.trim().is_empty()).then_some(name);
+            }
+            if let Some(engine) = flag(rest, "--engine") {
+                let norm_eng = engine.trim().to_ascii_lowercase();
+                anyhow::ensure!(
+                    matches!(
+                        norm_eng.as_str(),
+                        "auto"
+                            | "rustingstrata"
+                            | "strata"
+                            | "llama-server"
+                            | "llama"
+                            | "llama-puli"
+                            | "puli"
+                    ),
+                    "Unknown engine '{engine}' (use auto, rustingstrata, llama-server, or llama-puli)"
+                );
+                entry.engine = (norm_eng != "auto").then_some(norm_eng);
+            }
+            if let Some(mtp) = flag(rest, "--mtp-model") {
+                let p = launch_file(&mtp)
+                    .ok_or_else(|| anyhow::anyhow!("MTP file not found: '{mtp}'"))?;
+                entry.mtp_model = Some(p);
+            }
+            if let Some(draft) = flag(rest, "--draft-model") {
+                let p = launch_file(&draft)
+                    .ok_or_else(|| anyhow::anyhow!("Draft model file not found: '{draft}'"))?;
+                entry.draft_model = Some(p);
+            }
+            if let Some(mmproj) = flag(rest, "--mmproj") {
+                let p = launch_file(&mmproj)
+                    .ok_or_else(|| anyhow::anyhow!("Vision mmproj file not found: '{mmproj}'"))?;
+                entry.mmproj_model = Some(p);
+            }
+            if has_flag(rest, "--swa-full") {
+                entry.swa_full = Some(true);
+            }
+            if has_flag(rest, "--no-swa-full") {
+                entry.swa_full = Some(false);
+            }
+
+            let saved_path = cfg.upsert_model_entry(entry)?;
+            if has_flag(rest, "--select") {
+                let created = cfg.set_model(&saved_path)?;
+                if created {
+                    let hw = tuner::HardwareProfile::from_sys(&cli.info, &cfg);
+                    let opts = tuner::TuneOptions::from_config(&cfg);
+                    let generated = tuner::generate_profiles(&hw, &opts);
+                    cfg.apply_generated_profiles(generated, hw.gpu_name.clone(), true);
+                    cfg.save()?;
+                }
+            }
+            let display = cfg.model_display_name(std::path::Path::new(&saved_path));
+            let eng = cfg.engine_label_for_model(std::path::Path::new(&saved_path));
+            println!("Saved model {display} ({eng}) -> {saved_path}");
+            Ok(())
+        }
+        Some("remove") => {
+            let target = args.get(1).filter(|s| !s.starts_with('-')).ok_or_else(|| {
+                anyhow::anyhow!("brain models remove requires a model name or path")
+            })?;
+            let resolved = find_model(cli, target).unwrap_or_else(|| target.clone());
+            let mut cfg = cli.config.clone();
+            if cfg.remove_model_entry(&resolved)? {
+                println!("Removed model entry for {resolved}");
+            } else {
+                anyhow::bail!("No saved custom model or override found for '{target}'");
+            }
+            Ok(())
+        }
+        Some("dir") => match args.get(1).map(String::as_str) {
+            None => {
+                println!("Model folders:");
+                for (i, d) in cli.config.all_models_dirs().iter().enumerate() {
+                    let role = if i == 0 { "primary" } else { "extra" };
+                    println!("  {:<8} {d}", role);
+                }
+                Ok(())
+            }
+            Some(action @ ("set" | "add" | "remove")) => {
+                let raw = args.get(2).ok_or_else(|| {
+                    anyhow::anyhow!("brain models dir {action} requires a folder path")
+                })?;
+                let abs = std::path::absolute(raw)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| raw.clone());
+                let mut cfg = cli.config.clone();
+                match action {
+                    "set" => {
+                        anyhow::ensure!(
+                            std::path::Path::new(&abs).is_dir(),
+                            "Folder not found: '{abs}'"
+                        );
+                        cfg.set_models_dir(&abs)?;
+                        println!("Primary models folder set to {abs}");
+                    }
+                    "add" => {
+                        anyhow::ensure!(
+                            std::path::Path::new(&abs).is_dir(),
+                            "Folder not found: '{abs}'"
+                        );
+                        if cfg.add_extra_models_dir(&abs)? {
+                            println!("Added model folder {abs}");
+                        } else {
+                            println!("Model folder already configured: {abs}");
+                        }
+                    }
+                    "remove" => {
+                        if cfg.remove_extra_models_dir(&abs)? || cfg.remove_extra_models_dir(raw)? {
+                            println!("Removed model folder {raw}");
+                        } else {
+                            anyhow::bail!("Extra model folder not found in config: '{raw}'");
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            }
+            Some(other) => anyhow::bail!("Unknown dir subcommand '{other}' (use set, add, remove)"),
+        },
+        Some(other) => anyhow::bail!("Unknown models subcommand '{other}' (use add, remove, dir)"),
+    }
+}
+
 /// The models, the adapters and the draft head that are on disk.
 fn list_models(cli: &Cli) {
-    println!("Models · {}", cli.config.models_dir);
+    let dirs = cli.config.all_models_dirs();
+    println!("Models · {}", dirs.join(" · "));
     for m in cli.config.found() {
         let kind = match m.kind {
             crate::models::Kind::Base => "model",
@@ -1441,10 +1635,24 @@ fn list_models(cli: &Cli) {
             crate::models::Kind::Draft => "draft",
             crate::models::Kind::Mmproj => "projector",
         };
+        let label = if m.kind == crate::models::Kind::Base {
+            let name = cli.config.model_display_name(&m.path);
+            let eng = cli.config.engine_label_for_model(&m.path);
+            let tag = if cli.config.is_custom_only_model(&m.path) {
+                " [custom]"
+            } else if cli.config.model_entry(&m.path).is_some() {
+                " [override]"
+            } else {
+                ""
+            };
+            format!("{name} ({eng}){tag}")
+        } else {
+            m.name.clone()
+        };
         println!(
-            "  {:<8} {:<52} {:>8.1} GiB",
+            "  {:<9} {:<56} {:>8.1} GiB",
             kind,
-            m.name,
+            label,
             m.size as f64 / 1073741824.0
         );
     }
@@ -1613,6 +1821,9 @@ fn power_cmd(cli: &Cli, args: &[String]) -> Result<()> {
 
 /// Is the flag in the list?
 fn validate_options(command: &str, args: &[String]) -> Result<()> {
+    if command == "models" {
+        return validate_models_options(args);
+    }
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match (command, option.as_str()) {
@@ -1655,7 +1866,10 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
                 | "--bench-prompt",
             )
             | ("power", "--gpu" | "--cpu-watts" | "--cpu-pl2" | "--cpu-mhz" | "--epp")
-            | ("config", "--vram-margin" | "--ram-margin" | "--renderer") => {
+            | (
+                "config",
+                "--vram-margin" | "--ram-margin" | "--renderer" | "--models-dir" | "--lora-dir",
+            ) => {
                 anyhow::ensure!(
                     args.next().is_some_and(
                         |v| !v.is_empty() && (!v.starts_with('-') || v.parse::<f64>().is_ok())
@@ -1667,6 +1881,56 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn validate_models_options(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None => Ok(()),
+        Some("add") => {
+            anyhow::ensure!(
+                args.get(1)
+                    .is_some_and(|v| !v.is_empty() && !v.starts_with('-')),
+                "brain models add requires a model file path"
+            );
+            let mut it = args[2..].iter();
+            while let Some(opt) = it.next() {
+                match opt.as_str() {
+                    "--select" | "--swa-full" | "--no-swa-full" => continue,
+                    "--name" | "--engine" | "--mtp-model" | "--draft-model" | "--mmproj" => {
+                        anyhow::ensure!(
+                            it.next()
+                                .is_some_and(|v| !v.is_empty() && !v.starts_with('-')),
+                            "{opt} requires a value"
+                        );
+                    }
+                    _ => anyhow::bail!("Unexpected argument '{opt}' for brain models add"),
+                }
+            }
+            Ok(())
+        }
+        Some("remove") => {
+            anyhow::ensure!(
+                args.len() == 2 && !args[1].is_empty() && !args[1].starts_with('-'),
+                "Usage: brain models remove <name-or-path>"
+            );
+            Ok(())
+        }
+        Some("dir") => match args.get(1).map(String::as_str) {
+            None => Ok(()),
+            Some("set" | "add" | "remove") => {
+                anyhow::ensure!(
+                    args.len() == 3 && !args[2].is_empty() && !args[2].starts_with('-'),
+                    "Usage: brain models dir {} <path>",
+                    args[1]
+                );
+                Ok(())
+            }
+            Some(other) => {
+                anyhow::bail!("Unexpected argument '{other}' for brain models dir")
+            }
+        },
+        Some(other) => anyhow::bail!("Unexpected argument '{other}' for brain models"),
+    }
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -1707,15 +1971,22 @@ fn launch_file(value: &str) -> Option<String> {
     path.into_os_string().into_string().ok()
 }
 
-/// A model we know: by path, or by name.
+/// A model we know: by path, filename group name, or custom display name.
 fn find_model(cli: &Cli, value: &str) -> Option<String> {
     if let Some(path) = launch_file(value) {
-        return Some(path);
+        return Some(models::first_shard(std::path::Path::new(&path)));
     }
     cli.config
         .found()
         .into_iter()
-        .find(|m| m.name == value && m.kind == models::Kind::Base)
+        .find(|m| {
+            m.kind == models::Kind::Base
+                && (m.name == value
+                    || cli
+                        .config
+                        .model_display_name(&m.path)
+                        .eq_ignore_ascii_case(value))
+        })
         .map(|m| m.path.to_string_lossy().to_string())
 }
 
@@ -1853,5 +2124,39 @@ mod tests {
             .is_ok()
         );
         assert!(validate_options("power", &["--reset".into()]).is_ok());
+        assert!(
+            validate_options(
+                "models",
+                &[
+                    "add",
+                    "/models/Gemma-27B.gguf",
+                    "--name",
+                    "Gemma 27B",
+                    "--engine",
+                    "llama-server",
+                    "--draft-model",
+                    "/models/draft.gguf",
+                    "--mmproj",
+                    "/models/mmproj.gguf",
+                    "--swa-full",
+                    "--select",
+                ]
+                .map(String::from)
+            )
+            .is_ok()
+        );
+        assert!(validate_options("models", &["remove", "Gemma 27B"].map(String::from)).is_ok());
+        assert!(
+            validate_options("models", &["dir", "add", "/mnt/models"].map(String::from)).is_ok()
+        );
+        assert!(validate_options("models", &["dir"].map(String::from)).is_ok());
+        assert!(validate_options("models", &["add"].map(String::from)).is_err());
+        assert!(
+            validate_options(
+                "config",
+                &["--models-dir", "/mnt/models", "--lora-dir", "/mnt/loras"].map(String::from)
+            )
+            .is_ok()
+        );
     }
 }

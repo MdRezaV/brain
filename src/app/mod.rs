@@ -80,7 +80,28 @@ pub(super) struct PendingOpenCode {
     started_at: Instant,
 }
 
-/// Shared state for the six pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrowseTarget {
+    ModelFile,
+    DraftFile,
+    MmprojFile,
+    AddFolder,
+    SetModelsDir,
+    SetLoraDir,
+}
+
+pub(super) struct ModelEditor {
+    pub original_path: Option<String>,
+    pub path_input: Entity<gpui_component::input::InputState>,
+    pub name_input: Entity<gpui_component::input::InputState>,
+    pub draft_input: Entity<gpui_component::input::InputState>,
+    pub mmproj_input: Entity<gpui_component::input::InputState>,
+    pub engine: Option<String>,
+    pub draft_is_mtp: bool,
+    pub swa_full: Option<bool>,
+}
+
+/// Shared state for the seven pages.
 pub struct Brain {
     config: Config,
     tab: Tab,
@@ -90,6 +111,7 @@ pub struct Brain {
     live: live::Live,
     models: Vec<Model>,
     adapters: Vec<Adapter>,
+    editing_model: Option<ModelEditor>,
     selected: usize,
     profile_order: profiles::Order,
     profile_scroll: gpui::ScrollHandle,
@@ -185,6 +207,7 @@ impl Brain {
             live: live::Live::default(),
             models,
             adapters,
+            editing_model: None,
             selected,
             profile_order: profiles::Order::Profile,
             profile_scroll: gpui::ScrollHandle::new(),
@@ -747,8 +770,12 @@ impl Brain {
             self.say("Model already selected", true);
             return;
         }
+        self.select_model_path(&path, None);
+    }
+
+    fn select_model_path(&mut self, path: &str, custom_msg: Option<String>) {
         let mut config = self.config.clone();
-        let created = match config.set_model(&path) {
+        let created = match config.set_model(path) {
             Ok(created) => created,
             Err(e) => {
                 self.say(format!("Could not save settings. {e}"), false);
@@ -776,6 +803,7 @@ impl Brain {
         self.editing_original_name = None;
         self.editing_auto_name = false;
         self.config = config;
+        self.doctor_at = None;
         if !self.tune.running {
             if let Some(entry) = crate::tuner::load_tune_history(&self.config.model_path()) {
                 self.tune.load_history(entry);
@@ -783,8 +811,465 @@ impl Brain {
                 self.tune.clear_history();
             }
         }
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
         let name = self.config.model_id();
-        self.say(format!("Selected {name}"), true);
+        self.say(
+            custom_msg.unwrap_or_else(|| format!("Selected {name}")),
+            true,
+        );
+    }
+
+    /// Open the inline editor to add a new GGUF model from anywhere on disk.
+    pub fn begin_add_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx).placeholder("/path/to/model.gguf")
+        });
+        let name_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx).placeholder("Auto (from filename)")
+        });
+        let draft_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Auto-detect companion (optional)")
+        });
+        let mmproj_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Auto-detect mmproj (optional)")
+        });
+        self.editing_model = Some(ModelEditor {
+            original_path: None,
+            path_input,
+            name_input,
+            draft_input,
+            mmproj_input,
+            engine: None,
+            draft_is_mtp: true,
+            swa_full: None,
+        });
+    }
+
+    /// Open the inline editor to configure an existing discovered or custom model.
+    pub fn begin_edit_model(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let norm = crate::models::first_shard(std::path::Path::new(&path));
+        let entry = self
+            .config
+            .model_entry(std::path::Path::new(&norm))
+            .cloned()
+            .unwrap_or_else(|| crate::config::ModelEntry {
+                path: norm.clone(),
+                ..crate::config::ModelEntry::default()
+            });
+        let (draft_val, draft_is_mtp) = if let Some(ref mtp) = entry.mtp_model {
+            (mtp.clone(), true)
+        } else if let Some(ref d) = entry.draft_model {
+            (d.clone(), false)
+        } else {
+            let is_llama = self.config.engine_for_model(std::path::Path::new(&norm))
+                == crate::server::Engine::LlamaServer;
+            (String::new(), !is_llama)
+        };
+        let path_val = entry.path.clone();
+        let name_val = entry.name.clone().unwrap_or_default();
+        let mmproj_val = entry.mmproj_model.clone().unwrap_or_default();
+
+        let path_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("/path/to/model.gguf")
+                .default_value(path_val)
+        });
+        let name_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Auto (from filename)")
+                .default_value(name_val)
+        });
+        let draft_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Auto-detect companion (optional)")
+                .default_value(draft_val)
+        });
+        let mmproj_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder("Auto-detect mmproj (optional)")
+                .default_value(mmproj_val)
+        });
+        self.editing_model = Some(ModelEditor {
+            original_path: Some(norm),
+            path_input,
+            name_input,
+            draft_input,
+            mmproj_input,
+            engine: entry.normalized_engine().map(str::to_string),
+            draft_is_mtp,
+            swa_full: entry.swa_full,
+        });
+    }
+
+    pub fn cancel_edit_model(&mut self) {
+        self.editing_model = None;
+    }
+
+    /// Open the OS native file or folder picker for a model, companion, or scan folder.
+    pub(super) fn browse_path(
+        &mut self,
+        target: BrowseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (files, directories, title) = match target {
+            BrowseTarget::ModelFile => (true, false, "Select GGUF model file"),
+            BrowseTarget::DraftFile => (true, false, "Select MTP / Draft GGUF file"),
+            BrowseTarget::MmprojFile => (true, false, "Select vision mmproj GGUF file"),
+            BrowseTarget::AddFolder => (false, true, "Add folder to scan for GGUF models"),
+            BrowseTarget::SetModelsDir => (false, true, "Choose primary models folder"),
+            BrowseTarget::SetLoraDir => (false, true, "Choose LoRA adapters folder"),
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files,
+            directories,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(picked) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.apply_browsed_path(target, picked, window, cx);
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(e)) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.say(
+                        format!("File picker unavailable ({e}) — paste the path directly"),
+                        false,
+                    );
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn apply_browsed_path(
+        &mut self,
+        target: BrowseTarget,
+        picked: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            BrowseTarget::ModelFile => {
+                let norm = crate::models::first_shard(&picked);
+                if let Some(ref editor) = self.editing_model {
+                    editor
+                        .path_input
+                        .update(cx, |s, cx| s.set_value(norm, window, cx));
+                }
+            }
+            BrowseTarget::DraftFile => {
+                let norm = crate::models::first_shard(&picked);
+                let is_mtp = picked
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("mtp-"));
+                if let Some(ref mut editor) = self.editing_model {
+                    editor.draft_is_mtp = is_mtp;
+                    editor
+                        .draft_input
+                        .update(cx, |s, cx| s.set_value(norm, window, cx));
+                }
+            }
+            BrowseTarget::MmprojFile => {
+                let norm = crate::models::first_shard(&picked);
+                if let Some(ref editor) = self.editing_model {
+                    editor
+                        .mmproj_input
+                        .update(cx, |s, cx| s.set_value(norm, window, cx));
+                }
+            }
+            BrowseTarget::AddFolder => self.add_models_folder(picked),
+            BrowseTarget::SetModelsDir => self.set_models_dir(picked),
+            BrowseTarget::SetLoraDir => self.set_lora_dir(picked),
+        }
+    }
+
+    pub fn save_edited_model(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editing_model.as_ref() else {
+            return;
+        };
+        let raw_path = editor.path_input.read(cx).value().trim().to_string();
+        let name_val = editor.name_input.read(cx).value().trim().to_string();
+        let draft_val = editor.draft_input.read(cx).value().trim().to_string();
+        let mmproj_val = editor.mmproj_input.read(cx).value().trim().to_string();
+        let engine = editor.engine.clone();
+        let draft_is_mtp = editor.draft_is_mtp;
+        let swa_full = editor.swa_full;
+        let original_path = editor.original_path.clone();
+
+        if raw_path.is_empty() {
+            self.say("Choose or enter a .gguf model path first", false);
+            return;
+        }
+        let abs_path =
+            std::path::absolute(&raw_path).unwrap_or_else(|_| std::path::PathBuf::from(&raw_path));
+        if !abs_path.is_file() {
+            self.say(
+                format!("Model file not found: {}", abs_path.display()),
+                false,
+            );
+            return;
+        }
+        if !abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            self.say("Model file must be a .gguf file", false);
+            return;
+        }
+        if !draft_val.is_empty() && !std::path::Path::new(&draft_val).is_file() {
+            self.say(format!("Draft / MTP file not found: {draft_val}"), false);
+            return;
+        }
+        if !mmproj_val.is_empty() && !std::path::Path::new(&mmproj_val).is_file() {
+            self.say(format!("Vision mmproj file not found: {mmproj_val}"), false);
+            return;
+        }
+
+        let norm_path = crate::models::first_shard(&abs_path);
+        let resolved_is_llama = match engine.as_deref() {
+            Some("llama-server") | Some("llama-puli") => true,
+            Some("rustingstrata") => false,
+            _ => {
+                crate::server::Engine::for_model(std::path::Path::new(&norm_path))
+                    == crate::server::Engine::LlamaServer
+            }
+        };
+        let (mtp_model, draft_model) = if draft_val.is_empty() {
+            (None, None)
+        } else if !resolved_is_llama && draft_is_mtp {
+            (Some(draft_val), None)
+        } else {
+            (None, Some(draft_val))
+        };
+
+        let entry = crate::config::ModelEntry {
+            path: norm_path.clone(),
+            name: (!name_val.is_empty()).then_some(name_val),
+            engine,
+            mtp_model,
+            draft_model,
+            mmproj_model: (!mmproj_val.is_empty()).then_some(mmproj_val),
+            swa_full: resolved_is_llama.then_some(swa_full).flatten(),
+        };
+
+        let mut config = self.config.clone();
+        if let Some(ref orig) = original_path
+            && orig != &norm_path
+        {
+            let _ = config.remove_model_entry(orig);
+        }
+        let saved_path = match config.upsert_model_entry(entry) {
+            Ok(p) => p,
+            Err(e) => {
+                self.say(format!("Could not save model. {e}"), false);
+                return;
+            }
+        };
+
+        let is_new = original_path.is_none();
+        self.config = config;
+        self.models = self.config.found();
+        self.adapters = self.config.found_adapters();
+        self.editing_model = None;
+        self.selected = self
+            .config
+            .profiles
+            .iter()
+            .position(|p| p.name == self.config.serve_profile)
+            .unwrap_or(0);
+        self.doctor_at = None;
+
+        let display = self
+            .config
+            .model_display_name(std::path::Path::new(&saved_path));
+        if is_new && self.config.model_path() != saved_path {
+            self.select_model_path(&saved_path, Some(format!("Added and selected {display}")));
+        } else {
+            let _ = self
+                .work
+                .send(poller::Work::Refresh(Box::new(self.config.clone())));
+            self.say(
+                if is_new {
+                    format!("Added {display}")
+                } else {
+                    format!("Updated {display}")
+                },
+                true,
+            );
+        }
+    }
+
+    pub fn remove_edited_model(&mut self) {
+        let Some(orig) = self
+            .editing_model
+            .as_ref()
+            .and_then(|e| e.original_path.clone())
+        else {
+            return;
+        };
+        let was_custom_only = self
+            .config
+            .is_custom_only_model(std::path::Path::new(&orig));
+        let display = self.config.model_display_name(std::path::Path::new(&orig));
+        let mut config = self.config.clone();
+        match config.remove_model_entry(&orig) {
+            Ok(true) => {
+                self.config = config;
+                self.models = self.config.found();
+                self.adapters = self.config.found_adapters();
+                self.editing_model = None;
+                self.selected = self
+                    .config
+                    .profiles
+                    .iter()
+                    .position(|p| p.name == self.config.serve_profile)
+                    .unwrap_or(0);
+                self.doctor_at = None;
+                let _ = self
+                    .work
+                    .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                self.say(
+                    if was_custom_only {
+                        format!("Removed {display}")
+                    } else {
+                        format!("Reset overrides for {display}")
+                    },
+                    true,
+                );
+            }
+            Ok(false) => {
+                self.editing_model = None;
+                self.say("No saved overrides to clear", true);
+            }
+            Err(e) => self.say(format!("Could not remove model. {e}"), false),
+        }
+    }
+
+    pub fn rescan_models(&mut self) {
+        self.models = self.config.found();
+        self.adapters = self.config.found_adapters();
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        let base_count = self
+            .models
+            .iter()
+            .filter(|m| m.kind == crate::models::Kind::Base)
+            .count();
+        self.say(
+            format!(
+                "Found {base_count} model(s) · {} adapter(s)",
+                self.adapters.len()
+            ),
+            true,
+        );
+    }
+
+    pub fn add_models_folder(&mut self, dir: std::path::PathBuf) {
+        if !dir.is_dir() {
+            self.say(format!("Folder not found: {}", dir.display()), false);
+            return;
+        }
+        let path = dir.to_string_lossy().to_string();
+        let mut config = self.config.clone();
+        match config.add_extra_models_dir(&path) {
+            Ok(true) => {
+                self.config = config;
+                self.models = self.config.found();
+                self.doctor_at = None;
+                let _ = self
+                    .work
+                    .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                let base_count = self
+                    .models
+                    .iter()
+                    .filter(|m| m.kind == crate::models::Kind::Base)
+                    .count();
+                self.say(
+                    format!("Added folder {path} ({base_count} models total)"),
+                    true,
+                );
+            }
+            Ok(false) => self.say("Folder is already scanned", true),
+            Err(e) => self.say(format!("Could not add folder. {e}"), false),
+        }
+    }
+
+    pub fn remove_models_folder(&mut self, dir: String) {
+        let mut config = self.config.clone();
+        match config.remove_extra_models_dir(&dir) {
+            Ok(true) => {
+                self.config = config;
+                self.models = self.config.found();
+                self.doctor_at = None;
+                let _ = self
+                    .work
+                    .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                self.say(format!("Removed folder {dir}"), true);
+            }
+            Ok(false) => {}
+            Err(e) => self.say(format!("Could not remove folder. {e}"), false),
+        }
+    }
+
+    pub fn set_models_dir(&mut self, dir: std::path::PathBuf) {
+        if !dir.is_dir() {
+            self.say(format!("Folder not found: {}", dir.display()), false);
+            return;
+        }
+        let path = dir.to_string_lossy().to_string();
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_models_dir(&path) {
+            self.say(format!("Could not save models folder. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.models = self.config.found();
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(format!("Primary models folder set to {path}"), true);
+    }
+
+    pub fn set_lora_dir(&mut self, dir: std::path::PathBuf) {
+        if !dir.is_dir() {
+            self.say(format!("Folder not found: {}", dir.display()), false);
+            return;
+        }
+        let path = dir.to_string_lossy().to_string();
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_lora_dir(&path) {
+            self.say(format!("Could not save LoRA folder. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.adapters = self.config.found_adapters();
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!(
+                "LoRA folder set to {path} ({} adapters)",
+                self.adapters.len()
+            ),
+            true,
+        );
     }
 
     /// Load an adapter, or leave it out.
@@ -1809,7 +2294,7 @@ impl Render for Brain {
                     .text_color(theme::text_muted())
                     .child(format!(
                         "{}  /  {}",
-                        crate::server::Engine::label_for_model(std::path::Path::new(
+                        self.config.engine_label_for_model(std::path::Path::new(
                             &self.config.model_path()
                         )),
                         self.config.addr

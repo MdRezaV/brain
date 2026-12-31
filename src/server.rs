@@ -66,12 +66,9 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
-/// Resolve the llama.cpp server binary path for `model_path`.
-///
-/// Standard models always use normal `llama-server` (`PATH`, then `/usr/bin/llama-server`).
-/// Only `TQ1_G` models fall back to `llama-puli` (`~/.local/bin/llama-puli`, then `PATH`).
-pub fn llama_server_cmd_for(model_path: &Path) -> String {
-    if crate::models::is_tq1_g(model_path) {
+/// Resolve the executable path for a specific llama.cpp binary name (`llama-server` or `llama-puli`).
+pub fn llama_server_cmd_for_bin(bin: &str) -> String {
+    if bin == LLAMA_PULI_BIN {
         if let Ok(home) = std::env::var("HOME") {
             let local = Path::new(&home).join(".local/bin").join(LLAMA_PULI_BIN);
             if local.is_file() {
@@ -80,14 +77,24 @@ pub fn llama_server_cmd_for(model_path: &Path) -> String {
         }
         return find_in_path(LLAMA_PULI_BIN).unwrap_or_else(|| LLAMA_PULI_BIN.to_string());
     }
-    if let Some(found) = find_in_path(LLAMA_SERVER_BIN) {
+    if let Some(found) = find_in_path(bin) {
         return found;
     }
-    let system = Path::new("/usr/bin").join(LLAMA_SERVER_BIN);
+    let system = Path::new("/usr/bin").join(bin);
     if system.is_file() {
         return system.to_string_lossy().to_string();
     }
-    LLAMA_SERVER_BIN.to_string()
+    bin.to_string()
+}
+
+/// Resolve the llama.cpp server binary path for `model_path`.
+///
+/// Standard models always use normal `llama-server` (`PATH`, then `/usr/bin/llama-server`).
+/// Only `TQ1_G` models fall back to `llama-puli` (`~/.local/bin/llama-puli`, then `PATH`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn llama_server_cmd_for(model_path: &Path) -> String {
+    llama_server_cmd_for_bin(llama_bin_for_model(model_path))
 }
 
 /// Query `bin --list-devices` and return discovered GPU backend device lines.
@@ -203,7 +210,7 @@ pub fn llama_server_args(
     };
     let model_path = cfg.profile_model(profile);
     let first = crate::models::first_shard(Path::new(&model_path));
-    let is_tq1_g = crate::models::is_tq1_g(Path::new(&first));
+    let use_swa_full = cfg.swa_full_for_model(Path::new(&first));
     let (k_src, v_src) = match (&profile.k, &profile.v) {
         (Some(k), Some(v)) => (k.as_str(), v.as_str()),
         _ => (profile.kv.as_str(), profile.kv.as_str()),
@@ -256,7 +263,7 @@ pub fn llama_server_args(
         "--parallel".into(),
         profile.parallel.unwrap_or(1).max(1).to_string(),
     ];
-    if is_tq1_g {
+    if use_swa_full {
         args.push("--swa-full".into());
     }
     if is_llama_kv_host(profile.kv_host.as_deref()) {
@@ -519,10 +526,10 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     // the model the profile runs: its own, or the one the config names
     let model = cfg.profile_model(profile);
     let model_path = crate::models::first_shard(Path::new(&model));
-    let engine = Engine::for_model(Path::new(&model_path));
+    let engine = cfg.engine_for_model(Path::new(&model_path));
     if engine == Engine::LlamaServer {
-        let bin = llama_server_cmd_for(Path::new(&model_path));
-        let label = Engine::label_for_model(Path::new(&model_path));
+        let bin = cfg.llama_server_cmd_for(Path::new(&model_path));
+        let label = cfg.engine_label_for_model(Path::new(&model_path));
         let devices = llama_gpu_devices(&bin);
         anyhow::ensure!(
             !devices.is_empty(),
@@ -597,7 +604,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     // with one in the way
     clear_proxy(&mut cmd);
 
-    spawn_detached(cmd, Engine::label_for_model(Path::new(&model_path)))
+    spawn_detached(cmd, cfg.engine_label_for_model(Path::new(&model_path)))
 }
 
 /// Take the proxy out of the environment of the server.

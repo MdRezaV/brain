@@ -4,11 +4,347 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Styled, div, px};
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::Input;
 use gpui_kit_assets::IconName;
 
-use crate::app::Brain;
 use crate::app::widgets;
+use crate::app::{Brain, BrowseTarget, ModelEditor};
 use crate::theme;
+
+fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain>) -> AnyElement {
+    let is_new = editor.original_path.is_none();
+    let orig_path = editor.original_path.clone();
+    let is_custom_only = orig_path
+        .as_deref()
+        .is_some_and(|p| app.config.is_custom_only_model(std::path::Path::new(p)));
+    let has_saved_entry = orig_path
+        .as_deref()
+        .is_some_and(|p| app.config.model_entry(std::path::Path::new(p)).is_some());
+
+    let path_text = editor.path_input.read(cx).value().trim().to_string();
+    let auto_engine_label = if !path_text.is_empty() {
+        crate::server::Engine::label_for_model(std::path::Path::new(&path_text))
+    } else {
+        "rustingstrata"
+    };
+    let resolved_is_llama = match editor.engine.as_deref() {
+        Some("llama-server") | Some("llama-puli") => true,
+        Some("rustingstrata") => false,
+        _ => {
+            !path_text.is_empty()
+                && crate::server::Engine::for_model(std::path::Path::new(&path_text))
+                    == crate::server::Engine::LlamaServer
+        }
+    };
+
+    let row = |label: &'static str, controls: AnyElement| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py(px(5.))
+            .border_b_1()
+            .border_color(theme::border_soft())
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(controls))
+    };
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pb_2()
+        .border_b_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent())
+                        .child(if is_new {
+                            "Add GGUF model"
+                        } else {
+                            "Configure model"
+                        }),
+                )
+                .child(widgets::tag(if is_new {
+                    "Any folder · saved to config.toml"
+                } else if is_custom_only {
+                    "Custom model"
+                } else {
+                    "Auto-discovered"
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(!is_new && has_saved_entry, |d| {
+                    d.child(
+                        Button::new("model-ed-remove")
+                            .danger()
+                            .compact()
+                            .label(if is_custom_only {
+                                "Remove"
+                            } else {
+                                "Reset overrides"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.remove_edited_model();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("model-ed-cancel")
+                        .ghost()
+                        .compact()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_edit_model();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("model-ed-save")
+                        .primary()
+                        .compact()
+                        .label(if is_new { "Add model" } else { "Save" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_edited_model(cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+
+    let engine_chips = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_wrap()
+        .children(crate::config::ENGINE_CHOICES.iter().map(|&(key, label)| {
+            let active = match (editor.engine.as_deref(), key) {
+                (None, "auto") => true,
+                (Some(cur), k) => cur == k,
+                _ => false,
+            };
+            widgets::chip(
+                format!("model-ed-engine-{key}"),
+                label,
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(ref mut ed) = this.editing_model {
+                        ed.engine = if key == "auto" {
+                            None
+                        } else {
+                            Some(key.to_string())
+                        };
+                        if matches!(key, "llama-server" | "llama-puli") {
+                            ed.draft_is_mtp = false;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+        }))
+        .when(editor.engine.is_none(), |d| {
+            d.child(widgets::tag(format!("→ {auto_engine_label}")))
+        });
+
+    let swa_row = resolved_is_llama.then(|| {
+        let swa_opts: &[(&str, Option<bool>)] = &[
+            ("Auto", None),
+            ("On (--swa-full)", Some(true)),
+            ("Off", Some(false)),
+        ];
+        row(
+            "SWA full",
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .children(swa_opts.iter().map(|&(label, val)| {
+                    widgets::chip(
+                        format!("model-ed-swa-{label}"),
+                        label,
+                        editor.swa_full == val,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut ed) = this.editing_model {
+                                ed.swa_full = val;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                }))
+                .into_any_element(),
+        )
+    });
+
+    let draft_input = editor.draft_input.clone();
+    let mmproj_input = editor.mmproj_input.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .mb_2()
+        .bg(theme::surface_raised())
+        .border_1()
+        .border_color(theme::accent())
+        .rounded(px(theme::RADIUS_TAG))
+        .child(header)
+        .child(row(
+            "Model (.gguf)",
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Input::new(&editor.path_input)
+                        .flex_1()
+                        .h(px(28.))
+                        .bordered(true),
+                )
+                .child(
+                    Button::new("model-ed-browse-file")
+                        .secondary()
+                        .compact()
+                        .label("Browse…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_path(BrowseTarget::ModelFile, window, cx);
+                        })),
+                )
+                .into_any_element(),
+        ))
+        .child(row(
+            "Display name",
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Input::new(&editor.name_input)
+                        .flex_1()
+                        .h(px(28.))
+                        .bordered(true),
+                )
+                .into_any_element(),
+        ))
+        .child(row("Engine", engine_chips.into_any_element()))
+        .when_some(swa_row, |d, r| d.child(r))
+        .child(row(
+            if resolved_is_llama {
+                "Draft model"
+            } else {
+                "MTP / Draft"
+            },
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Input::new(&editor.draft_input)
+                        .flex_1()
+                        .h(px(28.))
+                        .bordered(true),
+                )
+                .when(!resolved_is_llama, |d| {
+                    d.child(widgets::chip(
+                        "model-ed-draft-mtp",
+                        "MTP",
+                        editor.draft_is_mtp,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(ref mut ed) = this.editing_model {
+                                ed.draft_is_mtp = true;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(widgets::chip(
+                        "model-ed-draft-ext",
+                        "Draft",
+                        !editor.draft_is_mtp,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(ref mut ed) = this.editing_model {
+                                ed.draft_is_mtp = false;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
+                .child(
+                    Button::new("model-ed-browse-draft")
+                        .secondary()
+                        .compact()
+                        .label("Browse…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_path(BrowseTarget::DraftFile, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("model-ed-clear-draft")
+                        .ghost()
+                        .compact()
+                        .label("Auto")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            draft_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ))
+        .child(row(
+            "Vision mmproj",
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Input::new(&editor.mmproj_input)
+                        .flex_1()
+                        .h(px(28.))
+                        .bordered(true),
+                )
+                .child(
+                    Button::new("model-ed-browse-mmproj")
+                        .secondary()
+                        .compact()
+                        .label("Browse…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_path(BrowseTarget::MmprojFile, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("model-ed-clear-mmproj")
+                        .ghost()
+                        .compact()
+                        .label("Auto")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            mmproj_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ))
+        .into_any_element()
+}
 
 pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let current = app.config.model_path();
@@ -133,6 +469,14 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     // ---- the base models --------------------------------------------------
 
+    let primary_dir = app.config.models_dir.clone();
+    let extra_dirs = app.config.extra_models_dirs.clone();
+    let base_count = app
+        .models
+        .iter()
+        .filter(|m| m.kind == crate::models::Kind::Base)
+        .count();
+
     let models: Vec<AnyElement> = app
         .models
         .iter()
@@ -141,10 +485,43 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .map(|(i, m)| {
             let idx = i;
             let path = m.path.to_string_lossy().to_string();
+            let edit_path = path.clone();
             let picked = path == current;
-            let live = running_model == Some(m.name.as_str());
+            let display = app.config.model_display_name(&m.path);
+            let live =
+                running_model == Some(m.name.as_str()) || running_model == Some(display.as_str());
+            let engine_label = app.config.engine_label_for_model(&m.path);
+            let has_override = app.config.model_entry(&m.path).is_some();
+            let is_custom_only = app.config.is_custom_only_model(&m.path);
+            let outside_primary = !primary_dir.is_empty() && !m.path.starts_with(&primary_dir);
+            let parent_hint = outside_primary
+                .then(|| m.path.parent().map(|p| p.to_string_lossy().to_string()))
+                .flatten();
+            let meta_line = match parent_hint {
+                Some(dir) => format!(
+                    "{} · {} · {dir}",
+                    crate::sys::size_text(crate::sys::gib(m.size)),
+                    m.shards_label(),
+                ),
+                None => format!(
+                    "{} · {}",
+                    crate::sys::size_text(crate::sys::gib(m.size)),
+                    m.shards_label(),
+                ),
+            };
+            let title_text = if app
+                .config
+                .model_entry(&m.path)
+                .and_then(|e| e.name.as_deref())
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                display
+            } else {
+                m.family()
+            };
+
             div()
-                .id(format!("model-{}", m.name))
+                .id(format!("model-row-{i}"))
                 .flex()
                 .items_center()
                 .gap_3()
@@ -191,24 +568,19 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     theme::text_dim()
                                 })
                                 .truncate()
-                                .child(m.family()),
+                                .child(title_text),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .font_family(theme::MONO)
                                 .text_color(theme::text_muted())
-                                .child(format!(
-                                    "{} · {}",
-                                    crate::sys::size_text(crate::sys::gib(m.size)),
-                                    m.shards_label(),
-                                )),
+                                .truncate()
+                                .child(meta_line),
                         ),
                 )
-                .when(
-                    crate::server::Engine::for_model(&m.path) == crate::server::Engine::LlamaServer,
-                    |d| d.child(widgets::tag(crate::server::llama_bin_for_model(&m.path))),
-                )
+                .when(is_custom_only, |d| d.child(widgets::tag("custom")))
+                .child(widgets::tag(engine_label))
                 .when(!m.quant().is_empty(), |d| d.child(widgets::tag(m.quant())))
                 .when(picked || live, |d| {
                     d.child(
@@ -218,14 +590,103 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .child(if live { "Running" } else { "Selected" }),
                     )
                 })
+                .child(
+                    Button::new(("edit-model", i))
+                        .ghost()
+                        .compact()
+                        .label(if has_override { "Config" } else { "Edit" })
+                        .tooltip("Configure engine, display name, or draft/vision companions")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_edit_model(edit_path.clone(), window, cx);
+                            cx.notify();
+                        })),
+                )
                 .into_any_element()
         })
         .collect();
 
-    let models_body: AnyElement = if models.is_empty() {
+    let folders_strip = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .flex_wrap()
+        .px_2()
+        .py(px(6.))
+        .mb_1()
+        .bg(theme::bg())
+        .border_1()
+        .border_color(theme::border_soft())
+        .rounded(px(theme::RADIUS_TAG))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::text_muted())
+                        .mr_1()
+                        .child("Folders"),
+                )
+                .child(widgets::tag(primary_dir.clone()))
+                .children(extra_dirs.iter().enumerate().map(|(di, dir)| {
+                    let dir_rm = dir.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pl_2()
+                        .pr_1()
+                        .py(px(1.))
+                        .bg(theme::surface_raised())
+                        .border_1()
+                        .border_color(theme::border())
+                        .rounded(px(theme::RADIUS_TAG))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(theme::MONO)
+                                .text_color(theme::text_dim())
+                                .child(dir.clone()),
+                        )
+                        .child(
+                            Button::new(("rm-models-dir", di))
+                                .ghost()
+                                .compact()
+                                .label("×")
+                                .tooltip("Stop scanning this folder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_models_folder(dir_rm.clone());
+                                    cx.notify();
+                                })),
+                        )
+                })),
+        )
+        .child(
+            Button::new("change-primary-models-dir")
+                .ghost()
+                .compact()
+                .label("Change primary")
+                .tooltip("Choose the primary models directory")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browse_path(BrowseTarget::SetModelsDir, window, cx);
+                })),
+        );
+
+    let editor_el = app
+        .editing_model
+        .as_ref()
+        .map(|ed| render_model_editor(app, ed, cx));
+
+    let list_el: AnyElement = if models.is_empty() {
         widgets::empty(
             IconName::Box,
-            format!("No GGUF files in {}", app.config.models_dir),
+            "No GGUF models found — click + Add model or + Folder",
         )
     } else {
         div()
@@ -236,9 +697,64 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .into_any_element()
     };
 
-    let models_panel = widgets::panel(
+    let models_body = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when_some(editor_el, |d, el| d.child(el))
+        .child(folders_strip)
+        .child(list_el);
+
+    let models_actions = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new("rescan-models")
+                .ghost()
+                .compact()
+                .icon(Icon::new(IconName::RefreshCw))
+                .label("Rescan")
+                .tooltip("Rescan model folders for newly added GGUF files")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rescan_models();
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("add-models-folder")
+                .secondary()
+                .compact()
+                .icon(Icon::new(IconName::Plus))
+                .label("Folder")
+                .tooltip("Add another directory to scan for GGUF models")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browse_path(BrowseTarget::AddFolder, window, cx);
+                })),
+        )
+        .child(
+            Button::new("add-custom-model")
+                .primary()
+                .compact()
+                .icon(Icon::new(IconName::Plus))
+                .label("Add model")
+                .tooltip("Add a GGUF model from anywhere on disk")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.begin_add_model(window, cx);
+                    cx.notify();
+                })),
+        );
+
+    let folder_count = app.config.all_models_dirs().len();
+    let models_subtitle = if folder_count > 1 {
+        format!("{base_count} models · {folder_count} folders")
+    } else {
+        format!("{base_count} models · {}", app.config.models_dir)
+    };
+    let models_panel = widgets::panel_with(
         "Base models",
-        Some(app.config.models_dir.clone()),
+        Some(models_subtitle),
+        Some(models_actions.into_any_element()),
         models_body,
     );
 
@@ -307,9 +823,20 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .into_any_element()
     };
 
-    let adapters_panel = widgets::panel(
+    let adapters_panel = widgets::panel_with(
         "LoRA adapters",
         Some(app.config.lora_dir.clone()),
+        Some(
+            Button::new("change-lora-dir")
+                .ghost()
+                .compact()
+                .label("Folder")
+                .tooltip("Choose LoRA adapters directory")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browse_path(BrowseTarget::SetLoraDir, window, cx);
+                }))
+                .into_any_element(),
+        ),
         div().flex().flex_col().gap_3().child(adapters_body).child(
             div()
                 .flex()
@@ -369,28 +896,27 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     // ---- the draft head and the projector ----------------------------------
 
     let profile = app.profile();
-    let model_path = app.config.profile_model(profile);
-    let family = app.config.profile_family(profile);
-    let mtp_file = crate::models::mtp_for(&app.models, &family);
-    let draft_file = crate::models::draft_for_model(&app.models, std::path::Path::new(&model_path));
-    let mmproj_file = crate::models::mmproj_for(&app.models, &family);
+    let mtp_file = app.config.profile_mtp_model(profile);
+    let draft_file = app.config.profile_draft_model(profile);
+    let mmproj_file = app.config.profile_mmproj_model(profile);
     let effective_drafts = app.config.effective_mtp_drafts(profile);
-    let mtp_note = match (mtp_file, draft_file) {
+    let file_label = |p: &str| crate::models::name_of(std::path::Path::new(p));
+    let mtp_note = match (mtp_file.as_deref(), draft_file.as_deref()) {
         (Some(_), _) if !app.config.mtp_enabled(profile) => {
             format!("Disabled for {}", super::display_name(&profile.name))
         }
         (Some(m), _) => match effective_drafts {
-            1 => format!("1 draft · {}", m.name),
-            n => format!("{n} drafts · {}", m.name),
+            1 => format!("1 draft · {}", file_label(m)),
+            n => format!("{n} drafts · {}", file_label(m)),
         },
         (None, Some(_)) if !app.config.mtp_enabled(profile) => {
             format!("Disabled for {}", super::display_name(&profile.name))
         }
-        (None, Some(d)) => format!("DFlash ×{effective_drafts} · {}", d.name),
-        (None, None) => "No MTP or DFlash draft file found".into(),
+        (None, Some(d)) => format!("Draft ×{effective_drafts} · {}", file_label(d)),
+        (None, None) => "No MTP or draft file found".into(),
     };
-    let vision_note = match mmproj_file {
-        Some(m) => format!("CPU · {}", m.name),
+    let vision_note = match mmproj_file.as_deref() {
+        Some(m) => format!("CPU · {}", file_label(m)),
         None => "No mmproj file found".into(),
     };
     let opencode_note = if app.opencode_active {
@@ -1024,6 +1550,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .child(sampling_right),
     );
 
+    let models_panel_height = if app.editing_model.is_some() {
+        480.0
+    } else {
+        (140.0
+            + (base_count.max(1) as f32).min(5.0) * 52.0
+            + if extra_dirs.is_empty() { 0.0 } else { 24.0 })
+        .clamp(224.0, 420.0)
+    };
+
     div()
         .flex()
         .flex_col()
@@ -1033,7 +1568,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(card)
         .child(
             div()
-                .h(px(184.))
+                .h(px(models_panel_height))
                 .w_full()
                 .flex_shrink_0()
                 .child(models_panel),

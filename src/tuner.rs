@@ -4734,8 +4734,8 @@ where
     });
     let model = cfg.model_path();
     let first = crate::models::first_shard(Path::new(&model));
-    if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
-        let label = crate::server::Engine::label_for_model(Path::new(&first));
+    if cfg.engine_for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
+        let label = cfg.engine_label_for_model(Path::new(&first));
         emit(TuneEvent::Step {
             index: 1,
             total: 1,
@@ -5420,7 +5420,7 @@ fn bench_candidate_once(
     let effective_cfg = ctx.effective_cfg(cfg);
     let model = effective_cfg.profile_model(profile);
     let first = crate::models::first_shard(Path::new(&model));
-    if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
+    if effective_cfg.engine_for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
         return bench_candidate_llama(&effective_cfg, profile, pp, tg, reps, timeout, cancel);
     }
 
@@ -5669,8 +5669,8 @@ fn bench_candidate_llama(
     let model = cfg.profile_model(profile);
     let first = crate::models::first_shard(Path::new(&model));
     let first_path = Path::new(&first);
-    let bin = crate::server::llama_server_cmd_for(first_path);
-    let label = crate::server::Engine::label_for_model(first_path);
+    let bin = cfg.llama_server_cmd_for(first_path);
+    let label = cfg.engine_label_for_model(first_path);
     if crate::server::llama_gpu_devices(&bin).is_empty() {
         return BenchOutcome::Failed(format!(
             "{label} has no GPU backend installed (install ggml-cuda)"

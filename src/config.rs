@@ -672,11 +672,94 @@ pub struct ModelTable {
     pub sampling: Option<SamplingConfig>,
 }
 
-/// A fresh table for a model that has no profiles yet.
-fn default_model_table_for(path: &str) -> ModelTable {
-    let is_llama = crate::server::Engine::for_model(std::path::Path::new(path))
-        == crate::server::Engine::LlamaServer;
-    if is_llama {
+/// User-configured model entry: registers a GGUF file anywhere on disk and/or
+/// overrides its display name, inference engine, companion files, or `--swa-full`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    /// Path to the model GGUF file (normalized to the first shard when split).
+    pub path: String,
+    /// Optional custom display name / OpenCode alias (None = derived from filename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Engine override: `None` / `"auto"`, `"rustingstrata"`, `"llama-server"`, or `"llama-puli"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Optional explicit RustingStrata MTP draft head GGUF (`--mtp-model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_model: Option<String>,
+    /// Optional explicit external draft model GGUF (DFlash/DSpark/EAGLE `--draft-model` / `--spec-draft-model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    /// Optional explicit vision projector GGUF (`--mmproj`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_model: Option<String>,
+    /// Optional `--swa-full` override for llama.cpp engines (`None` = auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swa_full: Option<bool>,
+}
+
+impl ModelEntry {
+    /// Canonical engine key: `"rustingstrata"`, `"llama-server"`, `"llama-puli"`, or `None` (`auto`).
+    pub fn normalized_engine(&self) -> Option<&'static str> {
+        let raw = self.engine.as_deref()?.trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "" | "auto" => None,
+            "rustingstrata" | "strata" => Some("rustingstrata"),
+            "llama-server" | "llama" | "llama.cpp" => Some("llama-server"),
+            "llama-puli" | "puli" => Some("llama-puli"),
+            _ => None,
+        }
+    }
+
+    /// True if any per-model override field is configured beyond `path`.
+    pub fn has_overrides(&self) -> bool {
+        self.name.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.normalized_engine().is_some()
+            || self
+                .mtp_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .draft_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .mmproj_model
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.swa_full.is_some()
+    }
+
+    pub fn cleaned(mut self) -> Self {
+        let norm = |opt: Option<String>| -> Option<String> {
+            opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let trimmed = self.path.trim().to_string();
+        self.path = if trimmed.is_empty() {
+            trimmed
+        } else {
+            crate::models::first_shard(std::path::Path::new(&trimmed))
+        };
+        self.name = norm(self.name);
+        self.engine = self.normalized_engine().map(str::to_string);
+        self.mtp_model = norm(self.mtp_model);
+        self.draft_model = norm(self.draft_model);
+        self.mmproj_model = norm(self.mmproj_model);
+        self
+    }
+}
+
+/// Valid user-facing engine override values for `ModelEntry.engine`.
+pub const ENGINE_CHOICES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("rustingstrata", "RustingStrata"),
+    ("llama-server", "llama-server"),
+    ("llama-puli", "llama-puli"),
+];
+
+/// A fresh table for a model that has no profiles yet, matching its resolved engine.
+fn default_model_table_for_engine(engine: crate::server::Engine) -> ModelTable {
+    if engine == crate::server::Engine::LlamaServer {
         let profile = Profile {
             name: "Q4_0-32K".into(),
             ctx: 32768,
@@ -736,6 +819,12 @@ fn default_model_table() -> ModelTable {
 pub struct Config {
     /// the folder the base models are in
     pub models_dir: String,
+    /// additional folders scanned for GGUF models
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_models_dirs: Vec<String>,
+    /// explicitly added models and per-model engine/companion overrides
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_models: Vec<ModelEntry>,
     /// the folder the LoRA adapters are in
     #[serde(default)]
     pub lora_dir: String,
@@ -899,13 +988,19 @@ pub fn default_output(ctx: u32) -> u32 {
 /// adapters next to it. The folder is found rather than written down, so a
 /// fresh config works on this machine as it is.
 fn default_models_dir() -> String {
-    let candidates = ["/mnt/ext/Models/Qwen4-35B-A3B/base", "/mnt/ext/Models"];
-    for c in candidates {
+    let home_dir = home();
+    let candidates = [
+        "/mnt/ext/Models".to_string(),
+        format!("{home_dir}/Models"),
+        format!("{home_dir}/models"),
+        "/mnt/ext/Models/Qwen4-35B-A3B/base".to_string(),
+    ];
+    for c in &candidates {
         if std::path::Path::new(c).is_dir() {
-            return c.to_string();
+            return c.clone();
         }
     }
-    candidates[0].to_string()
+    candidates[0].clone()
 }
 
 /// The folder the LoRA adapters are in: the one next to the base folder.
@@ -1024,6 +1119,8 @@ impl Default for Config {
         let lora: Vec<String> = Vec::new();
         Config {
             models_dir: models.clone(),
+            extra_models_dirs: Vec::new(),
+            custom_models: Vec::new(),
             lora_dir,
             model: default_model(&models),
             addr: "127.0.0.1:8080".to_string(),
@@ -1215,7 +1312,12 @@ impl Config {
             changed = true;
         }
         if self.model.is_empty() || !std::path::Path::new(&self.model).exists() {
-            let found = default_model(&self.models_dir);
+            let found = self
+                .found()
+                .into_iter()
+                .find(|m| m.kind == crate::models::Kind::Base)
+                .map(|m| m.path.to_string_lossy().to_string())
+                .unwrap_or_default();
             if !found.is_empty() && found != self.model {
                 self.stash_active_table();
                 self.model = found;
@@ -1447,8 +1549,9 @@ impl Config {
         self.model = model.to_string();
         let created = !self.model_tables.contains_key(model);
         if created {
+            let engine = self.engine_for_model(std::path::Path::new(model));
             self.model_tables
-                .insert(model.to_string(), default_model_table_for(model));
+                .insert(model.to_string(), default_model_table_for_engine(engine));
         } else if self
             .model_tables
             .get(model)
@@ -1528,17 +1631,274 @@ impl Config {
         self.save()
     }
 
+    /// Look up the saved `ModelEntry` for a model path (matching normalized first shard).
+    pub fn model_entry(&self, path: &std::path::Path) -> Option<&ModelEntry> {
+        let needle = crate::models::first_shard(path);
+        self.custom_models.iter().find(|e| {
+            let ep = crate::models::first_shard(std::path::Path::new(&e.path));
+            ep == needle || e.path == needle
+        })
+    }
+
+    /// True when `path` is registered in `custom_models` and not already discovered
+    /// via `models_dir` or `extra_models_dirs`.
+    pub fn is_custom_only_model(&self, path: &std::path::Path) -> bool {
+        let needle = std::path::PathBuf::from(crate::models::first_shard(path));
+        if self.model_entry(&needle).is_none() {
+            return false;
+        }
+        !self.discovered_in_dirs().iter().any(|m| m.path == needle)
+    }
+
+    /// Display name for a model path: custom entry name if set, otherwise GGUF group name.
+    pub fn model_display_name(&self, path: &std::path::Path) -> String {
+        if let Some(custom) = self
+            .model_entry(path)
+            .and_then(|e| e.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
+        crate::models::name_of(path)
+    }
+
+    /// Effective inference engine for `path`, honoring any per-model `ModelEntry` override.
+    pub fn engine_for_model(&self, path: &std::path::Path) -> crate::server::Engine {
+        match self
+            .model_entry(path)
+            .and_then(ModelEntry::normalized_engine)
+        {
+            Some("rustingstrata") => crate::server::Engine::RustingStrata,
+            Some("llama-server") | Some("llama-puli") => crate::server::Engine::LlamaServer,
+            _ => crate::server::Engine::for_model(path),
+        }
+    }
+
+    /// Human-readable engine binary label for `path` (`rustingstrata`, `llama-server`, or `llama-puli`).
+    pub fn engine_label_for_model(&self, path: &std::path::Path) -> &'static str {
+        match self
+            .model_entry(path)
+            .and_then(ModelEntry::normalized_engine)
+        {
+            Some("rustingstrata") => "rustingstrata",
+            Some("llama-server") => crate::server::LLAMA_SERVER_BIN,
+            Some("llama-puli") => crate::server::LLAMA_PULI_BIN,
+            _ => crate::server::Engine::label_for_model(path),
+        }
+    }
+
+    /// Llama binary name (`llama-server` or `llama-puli`) for `path`.
+    pub fn llama_bin_for_model(&self, path: &std::path::Path) -> &'static str {
+        match self
+            .model_entry(path)
+            .and_then(ModelEntry::normalized_engine)
+        {
+            Some("llama-puli") => crate::server::LLAMA_PULI_BIN,
+            Some("llama-server") => crate::server::LLAMA_SERVER_BIN,
+            _ => crate::server::llama_bin_for_model(path),
+        }
+    }
+
+    /// Resolved executable path for a llama.cpp-backed model, honoring `ModelEntry.engine`.
+    pub fn llama_server_cmd_for(&self, path: &std::path::Path) -> String {
+        crate::server::llama_server_cmd_for_bin(self.llama_bin_for_model(path))
+    }
+
+    /// Whether `--swa-full` should be passed to llama.cpp for `path`.
+    pub fn swa_full_for_model(&self, path: &std::path::Path) -> bool {
+        self.model_entry(path)
+            .and_then(|e| e.swa_full)
+            .unwrap_or_else(|| crate::models::is_tq1_g(path))
+    }
+
     /// Engine used by the active model.
     pub fn active_engine(&self) -> crate::server::Engine {
         let model = self.model_path();
-        crate::server::Engine::for_model(std::path::Path::new(&model))
+        self.engine_for_model(std::path::Path::new(&model))
     }
 
     /// Engine used by a specific profile's model.
     pub fn profile_engine(&self, profile: &Profile) -> crate::server::Engine {
         let model = self.profile_model(profile);
         let first = crate::models::first_shard(std::path::Path::new(&model));
-        crate::server::Engine::for_model(std::path::Path::new(&first))
+        self.engine_for_model(std::path::Path::new(&first))
+    }
+
+    /// All configured model scan folders (`models_dir` followed by unique `extra_models_dirs`).
+    pub fn all_models_dirs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.models_dir.trim().is_empty() {
+            out.push(self.models_dir.trim().to_string());
+        }
+        for d in &self.extra_models_dirs {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Register or update a custom/configured model entry, returning its normalized first-shard path.
+    pub fn upsert_model_entry(&mut self, entry: ModelEntry) -> Result<String> {
+        let cleaned = entry.cleaned();
+        anyhow::ensure!(!cleaned.path.is_empty(), "Model path cannot be empty");
+        let path = cleaned.path.clone();
+        let old_engine = self.engine_for_model(std::path::Path::new(&path));
+
+        let is_discovered = self
+            .discovered_in_dirs()
+            .iter()
+            .any(|m| m.path == std::path::Path::new(&path));
+        if is_discovered && !cleaned.has_overrides() {
+            self.custom_models.retain(|e| {
+                let ep = crate::models::first_shard(std::path::Path::new(&e.path));
+                ep != path && e.path != path
+            });
+        } else if let Some(existing) = self.custom_models.iter_mut().find(|e| {
+            crate::models::first_shard(std::path::Path::new(&e.path)) == path || e.path == path
+        }) {
+            *existing = cleaned;
+        } else {
+            self.custom_models.push(cleaned);
+        }
+
+        let new_engine = self.engine_for_model(std::path::Path::new(&path));
+        if old_engine != new_engine {
+            self.adapt_model_for_engine(&path, new_engine);
+        }
+        self.save()?;
+        Ok(path)
+    }
+
+    /// Remove a `ModelEntry` by normalized path (deleting a custom model or clearing overrides
+    /// on an auto-discovered model). Returns `true` if an entry was removed.
+    pub fn remove_model_entry(&mut self, path: &str) -> Result<bool> {
+        let needle = crate::models::first_shard(std::path::Path::new(path.trim()));
+        let old_engine = self.engine_for_model(std::path::Path::new(&needle));
+        let before = self.custom_models.len();
+        self.custom_models.retain(|e| {
+            let ep = crate::models::first_shard(std::path::Path::new(&e.path));
+            ep != needle && e.path != needle
+        });
+        if self.custom_models.len() == before {
+            return Ok(false);
+        }
+
+        let still_discovered = self
+            .discovered_in_dirs()
+            .iter()
+            .any(|m| m.path == std::path::Path::new(&needle));
+        if still_discovered {
+            let new_engine = self.engine_for_model(std::path::Path::new(&needle));
+            if old_engine != new_engine {
+                self.adapt_model_for_engine(&needle, new_engine);
+            }
+        } else if crate::models::first_shard(std::path::Path::new(&self.model)) == needle
+            && let Some(fallback) = self
+                .found()
+                .into_iter()
+                .find(|m| m.kind == crate::models::Kind::Base)
+        {
+            let next = fallback.path.to_string_lossy().to_string();
+            let _ = self.set_model(&next);
+            return Ok(true);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Remap profile KV formats and `tune_kvs` when a model's engine changes so existing
+    /// profiles remain launchable instead of failing with unsupported KV errors.
+    fn adapt_model_for_engine(&mut self, model_path: &str, engine: crate::server::Engine) {
+        let is_llama = engine == crate::server::Engine::LlamaServer;
+        let fix_profile = |p: &mut Profile| {
+            if is_llama {
+                if let Some(mapped) = crate::server::map_llama_kv(&p.kv) {
+                    p.kv = mapped.to_string();
+                } else {
+                    p.kv = "q4_0".into();
+                }
+                if let Some(ref k) = p.k {
+                    p.k = Some(crate::server::map_llama_kv(k).unwrap_or("q4_0").to_string());
+                }
+                if let Some(ref v) = p.v {
+                    p.v = Some(crate::server::map_llama_kv(v).unwrap_or("q4_0").to_string());
+                }
+                p.ple_rows = None;
+                p.pin = false;
+                p.prefill_cpu = false;
+                p.fast_cpu = false;
+            } else {
+                p.kv = match p.kv.to_ascii_lowercase().as_str() {
+                    "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => "q4".into(),
+                    "q8_0" => "q8".into(),
+                    "bf16" | "f32" => "f16".into(),
+                    _ => p.kv.clone(),
+                };
+                p.k = None;
+                p.v = None;
+            }
+            p.quality_pct = Profile::quality_for_kv(&p.kv);
+        };
+
+        let active_key = crate::models::first_shard(std::path::Path::new(&self.model));
+        if active_key == model_path || self.model == model_path {
+            for p in &mut self.profiles {
+                fix_profile(p);
+            }
+            self.tune_kvs = self.enabled_tune_kvs_for(engine);
+        }
+        if let Some(table) = self.model_tables.get_mut(model_path) {
+            for p in &mut table.profiles {
+                fix_profile(p);
+            }
+            table.tune_kvs = Some(if is_llama {
+                default_llama_tune_kvs()
+            } else {
+                default_tune_kvs()
+            });
+        }
+    }
+
+    pub fn set_models_dir(&mut self, dir: &str) -> Result<()> {
+        let trimmed = dir.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Models folder cannot be empty");
+        self.models_dir = trimmed.to_string();
+        self.extra_models_dirs.retain(|d| d.trim() != trimmed);
+        self.save()
+    }
+
+    pub fn add_extra_models_dir(&mut self, dir: &str) -> Result<bool> {
+        let trimmed = dir.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Folder path cannot be empty");
+        if self.models_dir.trim() == trimmed
+            || self.extra_models_dirs.iter().any(|d| d.trim() == trimmed)
+        {
+            return Ok(false);
+        }
+        self.extra_models_dirs.push(trimmed.to_string());
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn remove_extra_models_dir(&mut self, dir: &str) -> Result<bool> {
+        let trimmed = dir.trim();
+        let before = self.extra_models_dirs.len();
+        self.extra_models_dirs.retain(|d| d.trim() != trimmed);
+        if self.extra_models_dirs.len() == before {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn set_lora_dir(&mut self, dir: &str) -> Result<()> {
+        let trimmed = dir.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "LoRA folder cannot be empty");
+        self.lora_dir = trimmed.to_string();
+        self.save()
     }
 
     /// Enabled KV cache quantizations in canonical order for `engine`.
@@ -1848,9 +2208,60 @@ impl Config {
             .unwrap_or_else(|| default_output(profile.ctx))
     }
 
-    /// The models, the draft head and the projector that are on disk.
+    /// Models discovered purely from `models_dir` and `extra_models_dirs`.
+    fn discovered_in_dirs(&self) -> Vec<crate::models::Model> {
+        let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+        let mut out = Vec::new();
+        for dir in self.all_models_dirs() {
+            for m in crate::models::discover(std::path::Path::new(&dir)) {
+                if seen.insert(m.path.clone()) {
+                    out.push(m);
+                }
+            }
+        }
+        out
+    }
+
+    /// The models, the draft heads, and the projectors on disk across `models_dir`,
+    /// `extra_models_dirs`, and explicitly registered `custom_models`.
     pub fn found(&self) -> Vec<crate::models::Model> {
-        crate::models::discover(std::path::Path::new(&self.models_dir))
+        let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+        let mut out = Vec::new();
+        for m in self.discovered_in_dirs() {
+            if seen.insert(m.path.clone()) {
+                out.push(m);
+            }
+        }
+        for entry in &self.custom_models {
+            let p = std::path::Path::new(&entry.path);
+            if let Some(m) = crate::models::inspect_file(p, Some(crate::models::Kind::Base))
+                && seen.insert(m.path.clone())
+            {
+                out.push(m);
+            }
+            if let Some(parent) = p.parent() {
+                for comp in crate::models::discover_companions_in(parent) {
+                    if seen.insert(comp.path.clone()) {
+                        out.push(comp);
+                    }
+                }
+            }
+            for (opt_path, kind) in [
+                (entry.mtp_model.as_deref(), crate::models::Kind::Mtp),
+                (entry.draft_model.as_deref(), crate::models::Kind::Draft),
+                (entry.mmproj_model.as_deref(), crate::models::Kind::Mmproj),
+            ] {
+                if let Some(cp) = opt_path.filter(|s| !s.is_empty())
+                    && let Some(comp) =
+                        crate::models::inspect_file(std::path::Path::new(cp), Some(kind))
+                    && seen.insert(comp.path.clone())
+                {
+                    out.push(comp);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        out
     }
 
     /// The LoRA adapters that are on disk.
@@ -1858,12 +2269,20 @@ impl Config {
         crate::models::adapters(std::path::Path::new(&self.lora_dir))
     }
 
-    /// The id the server reports in /v1/models: the name of the model.
+    /// The id the server reports in /v1/models: the custom alias if set, else the model name.
     ///
     /// A split model is called after the whole model, not after the shard
     /// the server is given.
     pub fn model_id(&self) -> String {
         let path = std::path::Path::new(&self.model);
+        if let Some(custom) = self
+            .model_entry(path)
+            .and_then(|e| e.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return "model".to_string();
         };
@@ -1903,10 +2322,16 @@ impl Config {
     /// The name a profile's model answers to.
     pub fn profile_model_id(&self, profile: &Profile) -> String {
         let path = self.profile_model(profile);
-        match std::path::Path::new(&path)
-            .file_name()
-            .and_then(|n| n.to_str())
+        let p = std::path::Path::new(&path);
+        if let Some(custom) = self
+            .model_entry(p)
+            .and_then(|e| e.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            return custom.to_string();
+        }
+        match p.file_name().and_then(|n| n.to_str()) {
             Some(name) => crate::models::group_name(name),
             None => "model".to_string(),
         }
@@ -1919,21 +2344,47 @@ impl Config {
 
     /// The MTP draft head that belongs to a profile's model.
     pub fn profile_mtp_model(&self, profile: &Profile) -> Option<String> {
+        let model = self.profile_model(profile);
+        if let Some(explicit) = self
+            .model_entry(std::path::Path::new(&model))
+            .and_then(|e| e.mtp_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+        {
+            return Some(crate::models::first_shard(std::path::Path::new(explicit)));
+        }
         let found = self.found();
         crate::models::mtp_for(&found, &self.profile_family(profile))
             .map(|m| m.path.to_string_lossy().to_string())
     }
 
-    /// The separate DFlash/DFlash2 drafter that belongs to a profile's model.
+    /// The separate DFlash/DFlash2/EAGLE drafter that belongs to a profile's model.
     pub fn profile_draft_model(&self, profile: &Profile) -> Option<String> {
-        let found = self.found();
         let model = self.profile_model(profile);
+        if let Some(explicit) = self
+            .model_entry(std::path::Path::new(&model))
+            .and_then(|e| e.draft_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+        {
+            return Some(crate::models::first_shard(std::path::Path::new(explicit)));
+        }
+        let found = self.found();
         crate::models::draft_for_model(&found, std::path::Path::new(&model))
             .map(|m| m.path.to_string_lossy().to_string())
     }
 
     /// The projector that belongs to a profile's model.
     pub fn profile_mmproj_model(&self, profile: &Profile) -> Option<String> {
+        let model = self.profile_model(profile);
+        if let Some(explicit) = self
+            .model_entry(std::path::Path::new(&model))
+            .and_then(|e| e.mmproj_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+        {
+            return Some(crate::models::first_shard(std::path::Path::new(explicit)));
+        }
         let found = self.found();
         crate::models::mmproj_for(&found, &self.profile_family(profile))
             .map(|m| m.path.to_string_lossy().to_string())
@@ -2369,5 +2820,114 @@ mod tests {
         let serialized = toml::to_string(&t).unwrap();
         let back: TuneTargets = toml::from_str(&serialized).unwrap();
         assert_eq!(back, t);
+    }
+
+    #[test]
+    fn custom_models_extra_dirs_engine_and_companion_overrides_work() {
+        let root = std::env::temp_dir().join(format!(
+            "brain-custom-models-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b/nested_org/model_x");
+        let dir_c = root.join("standalone");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let m_a = dir_a.join("Alpha-7B-Q4_K_M.gguf");
+        let m_b = dir_b.join("Beta-14B-Q4_K_M.gguf");
+        let m_c1 = dir_c.join("Gamma-32B-Q4_K_M-00001-of-00002.gguf");
+        let m_c2 = dir_c.join("Gamma-32B-Q4_K_M-00002-of-00002.gguf");
+        let draft_c = dir_c.join("custom-drafter.gguf");
+        let mmproj_c = dir_c.join("custom-vision.gguf");
+        for f in [&m_a, &m_b, &m_c1, &m_c2, &draft_c, &mmproj_c] {
+            std::fs::write(f, b"gguf").unwrap();
+        }
+
+        let mut cfg = Config {
+            models_dir: dir_a.to_string_lossy().to_string(),
+            extra_models_dirs: vec![root.join("dir_b").to_string_lossy().to_string()],
+            model: m_a.to_string_lossy().to_string(),
+            profiles: vec![Profile {
+                name: "Q2-32K".into(),
+                ctx: 32768,
+                kv: "q2".into(),
+                chunk: 1024,
+                mtp: true,
+                ..Profile::default()
+            }],
+            serve_profile: "Q2-32K".into(),
+            custom_models: vec![
+                // Point at shard 2 of 2 to verify automatic normalization to shard 1!
+                ModelEntry {
+                    path: m_c2.to_string_lossy().to_string(),
+                    name: Some("Gamma Custom".into()),
+                    engine: Some("llama-server".into()),
+                    mtp_model: None,
+                    draft_model: Some(draft_c.to_string_lossy().to_string()),
+                    mmproj_model: Some(mmproj_c.to_string_lossy().to_string()),
+                    swa_full: Some(true),
+                }
+                .cleaned(),
+            ],
+            ..Config::default()
+        };
+
+        // Shard 2 normalized to shard 1
+        assert_eq!(cfg.custom_models[0].path, m_c1.to_string_lossy());
+        assert_eq!(
+            cfg.engine_for_model(&m_c1),
+            crate::server::Engine::LlamaServer
+        );
+        assert_eq!(cfg.engine_label_for_model(&m_c1), "llama-server");
+        assert!(cfg.swa_full_for_model(&m_c1));
+        assert_eq!(cfg.model_display_name(&m_c1), "Gamma Custom");
+        assert!(cfg.is_custom_only_model(&m_c1));
+        assert!(!cfg.is_custom_only_model(&m_a));
+
+        // found() discovers dir_a, nested extra dir_b, and custom standalone split model
+        let found = cfg.found();
+        let base_paths: Vec<PathBuf> = found
+            .iter()
+            .filter(|m| m.kind == crate::models::Kind::Base)
+            .map(|m| m.path.clone())
+            .collect();
+        assert!(base_paths.contains(&m_a));
+        assert!(base_paths.contains(&m_b));
+        assert!(base_paths.contains(&m_c1));
+        let gamma = found.iter().find(|m| m.path == m_c1).unwrap();
+        assert_eq!(gamma.shards.len(), 2);
+        assert_eq!(gamma.size, 8);
+
+        // Explicit companions and alias work on profiles pointing at Gamma
+        cfg.model = m_c1.to_string_lossy().to_string();
+        assert_eq!(cfg.model_id(), "Gamma Custom");
+        let p = Profile::default();
+        assert_eq!(
+            cfg.profile_draft_model(&p).as_deref(),
+            Some(draft_c.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cfg.profile_mmproj_model(&p).as_deref(),
+            Some(mmproj_c.to_string_lossy().as_ref())
+        );
+
+        // Switching engine adapts incompatible KV formats (q2 -> q4_0)
+        cfg.adapt_model_for_engine(&m_c1.to_string_lossy(), crate::server::Engine::LlamaServer);
+        assert_eq!(cfg.profiles[0].kv, "q4_0");
+        assert_eq!(cfg.profiles[0].ple_rows, None);
+
+        // Round-trip serialization preserves custom_models and extra_models_dirs
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.extra_models_dirs, cfg.extra_models_dirs);
+        assert_eq!(decoded.custom_models, cfg.custom_models);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
