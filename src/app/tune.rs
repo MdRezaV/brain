@@ -376,9 +376,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .mr_1()
                                         .child("UI"),
                                 )
-                                .children(["auto", "nvidia", "intel"].into_iter().map(|r| {
+                                .children(["software", "auto", "nvidia", "intel"].into_iter().map(|r| {
                                     let active = renderer.eq_ignore_ascii_case(r);
                                     let label = match r {
+                                        "software" => "Software",
                                         "auto" => "Auto",
                                         "nvidia" => "NVIDIA",
                                         _ => "Intel",

@@ -935,32 +935,44 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
     let info = SysInfo::probe(cfg);
 
-    let gl_out = sh("glxinfo -B 2>/dev/null");
-    let renderer = parse_glx_renderer(&gl_out);
-    let intel = renderer.to_lowercase().contains("intel");
-    let expect_intel = info.has_igpu && cfg.renderer.eq_ignore_ascii_case("intel");
-    out.push(check(
-        "Desktop renderer",
-        if renderer.is_empty() {
-            CheckState::Warn
-        } else if !expect_intel || intel {
-            CheckState::Pass
-        } else {
-            CheckState::Fail
-        },
-        if renderer.is_empty() {
-            "Could not detect the renderer with glxinfo".into()
-        } else {
-            renderer.clone()
-        },
-        if expect_intel && !intel && !renderer.is_empty() {
-            Some("Expected the Intel iGPU".into())
-        } else if !info.has_igpu && !renderer.is_empty() {
-            Some("Single-GPU desktop".into())
-        } else {
-            None
-        },
-    ));
+    let software = crate::gpu::Renderer::from_text(&cfg.renderer) == crate::gpu::Renderer::Software;
+    if software {
+        // The window renders on the CPU (llvmpipe): the desktop GL renderer
+        // is irrelevant, and no VRAM is used for the window.
+        out.push(check(
+            "Desktop renderer",
+            CheckState::Pass,
+            "Software (llvmpipe) · window renders on CPU, no VRAM".into(),
+            None,
+        ));
+    } else {
+        let gl_out = sh("glxinfo -B 2>/dev/null");
+        let renderer = parse_glx_renderer(&gl_out);
+        let intel = renderer.to_lowercase().contains("intel");
+        let expect_intel = info.has_igpu && cfg.renderer.eq_ignore_ascii_case("intel");
+        out.push(check(
+            "Desktop renderer",
+            if renderer.is_empty() {
+                CheckState::Warn
+            } else if !expect_intel || intel {
+                CheckState::Pass
+            } else {
+                CheckState::Fail
+            },
+            if renderer.is_empty() {
+                "Could not detect the renderer with glxinfo".into()
+            } else {
+                renderer.clone()
+            },
+            if expect_intel && !intel && !renderer.is_empty() {
+                Some("Expected the Intel iGPU".into())
+            } else if !info.has_igpu && !renderer.is_empty() {
+                Some("Single-GPU desktop".into())
+            } else {
+                None
+            },
+        ));
+    }
 
     let gpu = info.gpu_name.as_str();
     let mut detail = format!("{} MiB free", info.vram_free());
