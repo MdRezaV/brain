@@ -12,7 +12,7 @@ versions follow [semantic versioning](https://semver.org/).
 
 ### Changed
 
-- The window defaults to the Intel iGPU and uses the `brain.desktop` app ID.
+- The window defaults to software rendering (llvmpipe, CPU, no VRAM) and uses the `brain.desktop` app ID; `intel`, `nvidia` and `auto` remain selectable.
 - Labelled pixel icons, charcoal panels and a consistent blue and peach palette distinguish
   prefill from decode. Selecting a profile saves the default immediately.
 - Server polling runs independently of GPU probes, diagnostics and shutdown.

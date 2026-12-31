@@ -180,7 +180,7 @@ mtp_drafts = 1
 lora = []
 lora_off = []
 lora_scale = 1.0
-renderer = "intel"
+renderer = "software"
 
 [[profiles]]
 name = "Q4-64K"
@@ -196,7 +196,7 @@ works = true
 note = ""
 ```
 
-- `renderer` selects the desktop GPU. Choose `intel`, `nvidia` or `auto` to follow the session.
+- `renderer` selects how the window is drawn. Choose `software` (CPU/llvmpipe, no VRAM — the default), `intel`, `nvidia` or `auto` to follow the session.
 - `serve_profile` sets the default for the window and CLI.
 - `log_file` must point to the running server's log for live prefill readings.
 - `effort` supplies the server default. A request can override it.
