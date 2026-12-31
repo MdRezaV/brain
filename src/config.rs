@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Server settings and benchmark results for one context size.
@@ -395,6 +396,61 @@ impl PowerConfig {
     }
 }
 
+/// One model's own profile table and tuning settings.
+///
+/// The top-level `profiles`, `serve_profile` and `tune_*` fields of `Config`
+/// hold the active model's copy; `Config::save` writes it back here under the
+/// active model's path and `Config::set_model` swaps it when the model changes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelTable {
+    #[serde(default)]
+    pub serve_profile: String,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub tune_kvs: Option<Vec<String>>,
+    #[serde(default)]
+    pub tune_contexts_k: Option<Vec<u32>>,
+    #[serde(default)]
+    pub tune_mtp_on: Option<bool>,
+    #[serde(default)]
+    pub tune_mtp_off: Option<bool>,
+    #[serde(default)]
+    pub tune_host_kv: Option<bool>,
+    #[serde(default)]
+    pub tune_find_max_ctx: Option<bool>,
+    #[serde(default)]
+    pub tune_realistic_prompt: Option<bool>,
+    #[serde(default)]
+    pub bench_prompt_file: Option<String>,
+}
+
+/// A fresh table for a model that has no profiles yet.
+fn default_model_table() -> ModelTable {
+    let profile = Profile {
+        name: "Q4-16K".into(),
+        ctx: 16384,
+        kv: "q4".into(),
+        chunk: 1024,
+        mtp: true,
+        quality_pct: 100.0,
+        goal: "balanced".into(),
+        ..Profile::default()
+    };
+    ModelTable {
+        serve_profile: profile.name.clone(),
+        profiles: vec![profile],
+        tune_kvs: Some(default_tune_kvs()),
+        tune_contexts_k: Some(default_tune_contexts()),
+        tune_mtp_on: Some(true),
+        tune_mtp_off: Some(true),
+        tune_host_kv: Some(true),
+        tune_find_max_ctx: Some(true),
+        tune_realistic_prompt: Some(true),
+        bench_prompt_file: None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// the folder the base models are in
@@ -480,6 +536,9 @@ pub struct Config {
     /// Saved GPU and CPU power/frequency limit targets
     #[serde(default)]
     pub power: PowerConfig,
+    /// Each model's own profile table and tuning settings, keyed by model path.
+    #[serde(default)]
+    pub model_tables: BTreeMap<String, ModelTable>,
     pub profiles: Vec<Profile>,
 }
 
@@ -705,6 +764,7 @@ impl Default for Config {
             bench_prompt_file: None,
             sampling: SamplingConfig::default(),
             power: PowerConfig::default(),
+            model_tables: BTreeMap::new(),
             profiles: measured_profiles(),
         }
     }
@@ -764,15 +824,30 @@ impl Config {
     fn replace_profiles(&mut self, text: &str, selected: &str) -> Result<usize> {
         #[derive(Deserialize)]
         struct Table {
+            #[serde(default)]
             profiles: Vec<Profile>,
+            #[serde(default)]
+            serve_profile: String,
+            #[serde(default)]
+            model_tables: BTreeMap<String, ModelTable>,
         }
         let table: Table = toml::from_str(text)?;
-        let index = table
-            .profiles
+        // the active model's own table wins over the top-level copy, which
+        // may belong to another model after a CLI switch
+        let (profiles, serve_profile) = match table.model_tables.get(&self.model) {
+            Some(entry) if !entry.profiles.is_empty() => {
+                (entry.profiles.clone(), entry.serve_profile.clone())
+            }
+            _ => (table.profiles, table.serve_profile),
+        };
+        let index = profiles
             .iter()
             .position(|p| p.name == selected)
             .with_context(|| format!("Profile {selected} is missing from config.toml"))?;
-        self.profiles = table.profiles;
+        self.profiles = profiles;
+        if !serve_profile.is_empty() && self.profile(&serve_profile).is_some() {
+            self.serve_profile = serve_profile;
+        }
         Ok(index)
     }
 
@@ -792,6 +867,7 @@ impl Config {
             .and_then(|text| Ok(toml::from_str::<Config>(&text)?));
         match loaded {
             Ok(mut cfg) => {
+                cfg.restore_active_table();
                 cfg.fill_in_the_gaps();
                 Ok(cfg)
             }
@@ -851,7 +927,9 @@ impl Config {
         if self.model.is_empty() || !std::path::Path::new(&self.model).exists() {
             let found = default_model(&self.models_dir);
             if !found.is_empty() && found != self.model {
+                self.stash_active_table();
                 self.model = found;
+                self.restore_active_table();
                 changed = true;
             }
         }
@@ -875,9 +953,77 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, toml::to_string_pretty(self)?)
+        // the active table goes into the map under the active model, so the
+        // file always holds every model's own profiles and tuning settings
+        let mut snapshot = self.clone();
+        snapshot.stash_active_table();
+        std::fs::write(&path, toml::to_string_pretty(&snapshot)?)
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(())
+    }
+
+    /// Copy the active model's profile table and tuning settings into
+    /// `model_tables` under the active model's path.
+    fn stash_active_table(&mut self) {
+        if self.model.is_empty() {
+            return;
+        }
+        let table = ModelTable {
+            serve_profile: self.serve_profile.clone(),
+            profiles: self.profiles.clone(),
+            tune_kvs: Some(self.tune_kvs.clone()),
+            tune_contexts_k: Some(self.tune_contexts_k.clone()),
+            tune_mtp_on: Some(self.tune_mtp_on),
+            tune_mtp_off: Some(self.tune_mtp_off),
+            tune_host_kv: Some(self.tune_host_kv),
+            tune_find_max_ctx: Some(self.tune_find_max_ctx),
+            tune_realistic_prompt: Some(self.tune_realistic_prompt),
+            bench_prompt_file: self.bench_prompt_file.clone(),
+        };
+        self.model_tables.insert(self.model.clone(), table);
+    }
+
+    /// Copy a stored model table into the active top-level fields.
+    fn apply_table(&mut self, table: &ModelTable) {
+        if !table.profiles.is_empty() {
+            self.profiles = table.profiles.clone();
+            if !table.serve_profile.is_empty()
+                && self.profiles.iter().any(|p| p.name == table.serve_profile)
+            {
+                self.serve_profile = table.serve_profile.clone();
+            } else if self.profile(&self.serve_profile).is_none() {
+                self.serve_profile = self.profiles[0].name.clone();
+            }
+        }
+        if let Some(v) = &table.tune_kvs {
+            self.tune_kvs = v.clone();
+        }
+        if let Some(v) = &table.tune_contexts_k {
+            self.tune_contexts_k = v.clone();
+        }
+        if let Some(v) = table.tune_mtp_on {
+            self.tune_mtp_on = v;
+        }
+        if let Some(v) = table.tune_mtp_off {
+            self.tune_mtp_off = v;
+        }
+        if let Some(v) = table.tune_host_kv {
+            self.tune_host_kv = v;
+        }
+        if let Some(v) = table.tune_find_max_ctx {
+            self.tune_find_max_ctx = v;
+        }
+        if let Some(v) = table.tune_realistic_prompt {
+            self.tune_realistic_prompt = v;
+        }
+        self.bench_prompt_file = table.bench_prompt_file.clone();
+    }
+
+    /// Restore the active model's table from `model_tables`, when it has one.
+    fn restore_active_table(&mut self) {
+        if let Some(table) = self.model_tables.get(&self.model).cloned() {
+            self.apply_table(&table);
+        }
     }
 
     /// The profile with this name.
@@ -981,9 +1127,26 @@ impl Config {
     }
 
     /// Remember another model as the one the server runs.
-    pub fn set_model(&mut self, model: &str) -> Result<()> {
+    ///
+    /// Each model keeps its own profiles and tuning settings: the active
+    /// table is put away under the old model and the new model's table is
+    /// restored. A model seen for the first time starts with one default
+    /// profile; the caller may generate a full matrix for it. Returns true
+    /// when that default table was created.
+    pub fn set_model(&mut self, model: &str) -> Result<bool> {
+        if self.model == model {
+            return Ok(false);
+        }
+        self.stash_active_table();
         self.model = model.to_string();
-        self.save()
+        let created = !self.model_tables.contains_key(model);
+        if created {
+            self.model_tables
+                .insert(model.to_string(), default_model_table());
+        }
+        self.restore_active_table();
+        self.save()?;
+        Ok(created)
     }
 
     /// Remember another adapter as one that is loaded (or one that is not).
@@ -1379,6 +1542,13 @@ impl Config {
             .map(|m| m.path.to_string_lossy().to_string())
     }
 
+    /// The separate DFlash/DFlash2 drafter that belongs to a profile's model.
+    pub fn profile_draft_model(&self, profile: &Profile) -> Option<String> {
+        let found = self.found();
+        crate::models::draft_for(&found, &self.profile_family(profile))
+            .map(|m| m.path.to_string_lossy().to_string())
+    }
+
     /// The projector that belongs to a profile's model.
     pub fn profile_mmproj_model(&self, profile: &Profile) -> Option<String> {
         let found = self.found();
@@ -1407,6 +1577,74 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_model_keeps_its_own_profiles_and_tune_settings() {
+        let mut cfg = Config {
+            model: "/models/A.gguf".into(),
+            profiles: vec![Profile {
+                name: "A-32K".into(),
+                ctx: 32768,
+                kv: "q8".into(),
+                ..Profile::default()
+            }],
+            serve_profile: "A-32K".into(),
+            tune_kvs: vec!["q8".into()],
+            tune_contexts_k: vec![32],
+            tune_mtp_on: false,
+            ..Config::default()
+        };
+        cfg.stash_active_table();
+
+        // a model seen for the first time starts with its own default table
+        cfg.model = "/models/B.gguf".into();
+        cfg.model_tables
+            .insert(cfg.model.clone(), default_model_table());
+        cfg.restore_active_table();
+        assert_eq!(cfg.serve_profile, "Q4-16K");
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.tune_kvs, vec!["q2".to_string(), "q4".to_string()]);
+        assert_eq!(cfg.tune_contexts_k, vec![16, 32, 64, 128, 256, 512]);
+        assert!(cfg.tune_mtp_on);
+
+        // switching back brings A's table back
+        cfg.stash_active_table();
+        cfg.model = "/models/A.gguf".into();
+        cfg.restore_active_table();
+        assert_eq!(cfg.serve_profile, "A-32K");
+        assert_eq!(cfg.profiles[0].kv, "q8");
+        assert_eq!(cfg.tune_kvs, vec!["q8".to_string()]);
+        assert_eq!(cfg.tune_contexts_k, vec![32]);
+        assert!(!cfg.tune_mtp_on);
+
+        // both tables survive a save/load round trip
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.model_tables["/models/A.gguf"].serve_profile, "A-32K");
+        assert_eq!(back.model_tables["/models/B.gguf"].serve_profile, "Q4-16K");
+        assert_eq!(
+            back.model_tables["/models/A.gguf"].tune_kvs.as_deref(),
+            Some(&["q8".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn old_configs_without_model_tables_still_load() {
+        let cfg = Config {
+            model: "/models/A.gguf".into(),
+            ..Config::default()
+        };
+        let mut text = toml::to_string_pretty(&cfg).unwrap();
+        // drop the new table section to mimic a pre-feature file
+        text = text
+            .lines()
+            .filter(|l| !l.contains("model_tables"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(back.model_tables.is_empty());
+        assert!(!back.profiles.is_empty());
+    }
 
     #[test]
     fn reload_picks_up_chunk_changes_and_preserves_selection_by_name() {

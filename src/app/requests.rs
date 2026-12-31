@@ -137,6 +137,7 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
         )],
     };
 
+    let rows_scroll = widgets::scroll_handle("request-rows");
     let table = widgets::panel(
         "Recent requests",
         Some("Newest first".into()),
@@ -153,6 +154,8 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
                     .id("request-rows")
                     .flex_1()
                     .min_h_0()
+                    .track_scroll(&rows_scroll)
+                    .on_scroll(widgets::isolate_scroll(&rows_scroll))
                     .overflow_y_scroll()
                     .child(div().flex().flex_col().children(rows)),
             ),
@@ -165,8 +168,9 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
         .p_4()
         .w_full()
         // the page fills the window: the numbers stay where they are, and the
-        // table scrolls inside its own panel
+        // table scrolls inside its own panel; a short window scrolls the page
         .h_full()
+        .min_h(px(520.))
         .child(summary)
         .child(div().flex_1().min_h_0().child(table))
         .into_any_element()

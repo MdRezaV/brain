@@ -247,6 +247,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .flex_col()
                     .p_1()
                     .track_scroll(&app.log_scroll)
+                    .on_scroll(widgets::isolate_scroll(&app.log_scroll))
                     .overflow_y_scroll()
                     .children(body),
             ),
@@ -259,8 +260,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .p_4()
         .w_full()
         // the page fills the window: the toolbar stays where it is, and the
-        // lines scroll inside the panel
+        // lines scroll inside the panel; a short window scrolls the page
         .h_full()
+        .min_h(px(480.))
         .child(div().flex_1().min_h_0().child(panel))
         .into_any_element()
 }

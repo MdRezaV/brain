@@ -36,10 +36,12 @@ impl HardwareProfile {
     pub fn from_sys(info: &SysInfo, cfg: &Config) -> Self {
         let ram_total_mb = info.ram_total / (1024 * 1024);
         let cores = info.cores.trim().parse::<u32>().unwrap_or(4).max(1);
-        let has_mtp = cfg
-            .found()
-            .iter()
-            .any(|m| m.kind == crate::models::Kind::Mtp);
+        let has_mtp = cfg.found().iter().any(|m| {
+            matches!(
+                m.kind,
+                crate::models::Kind::Mtp | crate::models::Kind::Draft
+            )
+        });
         Self {
             gpu_name: if info.gpu_name.is_empty() {
                 "NVIDIA GPU".into()
@@ -2556,6 +2558,21 @@ where
         total: 1,
     });
     let model = cfg.model_path();
+    let first = crate::models::first_shard(Path::new(&model));
+    if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
+        emit(TuneEvent::Step {
+            index: 1,
+            total: 1,
+            label: "Calibrating llama engine".into(),
+            detail: "llama-puli uses its own defaults; nothing to calibrate".into(),
+        });
+        emit(TuneEvent::Finished {
+            summary: "llama-puli needs no separate calibration".into(),
+            ok: true,
+            cancelled: false,
+        });
+        return Ok(cfg);
+    }
     let kv = opts.primary_kv();
     let mut cmd = Command::new("rustingstrata");
     cmd.arg("calibrate")
@@ -2870,6 +2887,10 @@ fn bench_candidate(
     let _ = std::fs::remove_file(&json_path);
 
     let model = cfg.profile_model(profile);
+    let first = crate::models::first_shard(Path::new(&model));
+    if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
+        return bench_candidate_llama(cfg, profile, pp, tg, timeout, cancel);
+    }
     let mut cmd = Command::new("rustingstrata");
     cmd.arg("bench")
         .arg("--model")
@@ -3002,6 +3023,209 @@ fn bench_candidate(
         }),
         Err(e) => BenchOutcome::Failed(format!("Invalid bench JSON: {e}")),
     }
+}
+
+/// A free localhost port for a temporary `llama-puli` server.
+fn free_local_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|addr| addr.port())
+}
+
+/// Stop a temporary server process and reap its reader threads.
+fn stop_bench_child(child: &mut std::process::Child, readers: Vec<std::thread::JoinHandle<()>>) {
+    let _ = child.kill();
+    let _ = child.wait();
+    for reader in readers {
+        let _ = reader.join();
+    }
+}
+
+/// Benchmark one profile on the llama engine: start `llama-puli` on a spare
+/// port, send one chat completion whose prompt is about `pp` tokens and read
+/// the prefill and decode rates from the server's timings.
+fn bench_candidate_llama(
+    cfg: &Config,
+    profile: &Profile,
+    pp: u32,
+    tg: u32,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> BenchOutcome {
+    let Some(port) = free_local_port() else {
+        return BenchOutcome::Failed("No free local port for the benchmark server".into());
+    };
+    let model = cfg.profile_model(profile);
+    let first = crate::models::first_shard(Path::new(&model));
+    let free_vram = SysInfo::probe(cfg).vram_free();
+    let mut args = crate::server::llama_server_args(cfg, profile, Some(free_vram));
+    for pair in args.chunks_mut(2) {
+        if pair.len() < 2 {
+            continue;
+        }
+        if pair[0] == "--host" {
+            pair[1] = "127.0.0.1".into();
+        } else if pair[0] == "--port" {
+            pair[1] = port.to_string();
+        }
+    }
+    let mut cmd = Command::new(crate::server::llama_server_cmd());
+    cmd.arg("--model")
+        .arg(&first)
+        .arg("--alias")
+        .arg(cfg.profile_model_id(profile))
+        .arg("--no-warmup")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    crate::server::clear_proxy(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return BenchOutcome::Failed(format!("Could not run llama-puli: {e}")),
+    };
+    let pid = child.id();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let buf = Arc::clone(&captured);
+        readers.push(std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                if let Ok(mut g) = buf.lock() {
+                    g.push_str(&line);
+                    g.push('\n');
+                }
+            }
+        }));
+    }
+
+    let started = Instant::now();
+    let health = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut ready = false;
+    while started.elapsed() < timeout {
+        if cancel.load(Ordering::Relaxed) {
+            stop_bench_child(&mut child, readers);
+            return BenchOutcome::Cancelled;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+            stop_bench_child(&mut child, readers);
+            return BenchOutcome::Failed(classify_bench_error(&log));
+        }
+        if let Some(client) = health.as_ref()
+            && let Ok(resp) = client.get(format!("{base}/health")).send()
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<Value>()
+            && v.get("status").and_then(Value::as_str) == Some("ok")
+        {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !ready {
+        let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+        stop_bench_child(&mut child, readers);
+        return BenchOutcome::Failed(classify_bench_error(&log));
+    }
+    let mut peak_vram_mb = process_vram_mb(pid);
+
+    // about `pp` tokens of the benchmark prompt (roughly four characters a token)
+    let prompt_text = resolve_bench_prompt_file(cfg)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_else(|| REALISTIC_BENCH_PROMPT.to_string());
+    let target_chars = (pp as usize).saturating_mul(4).max(64);
+    let mut content = String::with_capacity(target_chars + prompt_text.len());
+    while content.chars().count() < target_chars {
+        content.push_str(&prompt_text);
+    }
+    content = content.chars().take(target_chars).collect();
+
+    let body = serde_json::json!({
+        "model": cfg.profile_model_id(profile),
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": tg.max(1),
+        "temperature": 0.0,
+        "stream": false
+    });
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            stop_bench_child(&mut child, readers);
+            return BenchOutcome::Failed(format!("Could not build the benchmark client: {e}"));
+        }
+    };
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send();
+    if let Some(mb) = process_vram_mb(pid) {
+        peak_vram_mb = Some(peak_vram_mb.map_or(mb, |prev| prev.max(mb)));
+    }
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+            stop_bench_child(&mut child, readers);
+            if cancel.load(Ordering::Relaxed) {
+                return BenchOutcome::Cancelled;
+            }
+            return BenchOutcome::Failed(if log.trim().is_empty() {
+                format!("Benchmark request failed: {e}")
+            } else {
+                classify_bench_error(&log)
+            });
+        }
+    };
+    let value: Value = match response.json() {
+        Ok(value) => value,
+        Err(e) => {
+            let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+            stop_bench_child(&mut child, readers);
+            return BenchOutcome::Failed(if log.trim().is_empty() {
+                format!("Invalid benchmark response: {e}")
+            } else {
+                classify_bench_error(&log)
+            });
+        }
+    };
+    let timings = value.get("timings");
+    let prefill = timings
+        .and_then(|t| t.get("prompt_per_second"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.);
+    let decode = timings
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.);
+    stop_bench_child(&mut child, readers);
+    if prefill <= 0. || decode <= 0. {
+        return BenchOutcome::Failed("llama-puli returned no timings".into());
+    }
+    BenchOutcome::Ok(BenchResult {
+        prefill_tok_s: prefill,
+        decode_tok_s: decode,
+        vram_used_mb: peak_vram_mb,
+    })
 }
 
 fn process_vram_mb(pid: u32) -> Option<u64> {

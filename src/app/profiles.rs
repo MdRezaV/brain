@@ -251,6 +251,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .flex_1()
                 .min_h_0()
                 .track_scroll(&app.profile_scroll)
+                .on_scroll(widgets::isolate_scroll(&app.profile_scroll))
                 .overflow_y_scroll()
                 .p_1()
                 .children(rows),
@@ -268,6 +269,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .gap_3()
         .p_4()
         .size_full()
+        // keep the list and details usable in a short window: below this the
+        // page outgrows the viewport and the page scroller takes over
+        .min_h(px(560.))
         .child(strip)
         .child(
             div()
@@ -347,7 +351,12 @@ fn render_detail(
         );
 
     if let Some(srv) = app.info.server.as_ref()
-        && !srv.matches(&app.config, p, app.vision_enabled())
+        && !srv.matches(
+            &app.config,
+            p,
+            app.vision_enabled(),
+            app.info.vram_free() + app.info.server_vram(),
+        )
     {
         actions = actions.child(
             Button::new("run-profile")

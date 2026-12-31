@@ -1114,6 +1114,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .gap_3()
         .p_4()
         .size_full()
+        // short windows scroll the page instead of squeezing the panels flat
+        .min_h(px(620.))
         .child(hw_card)
         .child(
             div()

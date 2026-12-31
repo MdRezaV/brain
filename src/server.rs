@@ -19,7 +19,7 @@ pub enum Engine {
 
 impl Engine {
     pub fn for_model(path: &Path) -> Self {
-        if crate::models::is_tq1_g(path) {
+        if crate::models::is_tq1_g(path) || crate::models::is_muse_glimmer(path) {
             Self::LlamaServer
         } else {
             Self::RustingStrata
@@ -65,16 +65,74 @@ pub fn llama_effective_ctx(ctx: u32) -> u32 {
     ctx.min(65536)
 }
 
-/// Build the CLI arguments for `llama-puli` (CUDA TQ2_G backend).
-pub fn llama_server_args(cfg: &Config, profile: &Profile) -> Vec<String> {
+/// Rough VRAM (MiB) the model, the DFlash drafter and the K/V cache need on
+/// the llama engine: the weights, the drafter, a fixed sliding-window cache
+/// plus a per-token part for the global attention layers, and the runtime
+/// buffers. Measured on a 12 GiB RTX 3060 with the 2.5bpw model and the
+/// INT4 Q4_K drafter at 64K q4_0 KV: ~10.3 GiB on the card, ~10.4 GiB by
+/// this estimate (free VRAM was ~10.6 GiB before launch).
+fn muse_draft_vram_mb(cfg: &Config, profile: &Profile, draft: &Path) -> u64 {
+    let model = cfg.profile_model(profile);
+    let model_mb = crate::models::model_size(Path::new(&model)) / (1024 * 1024);
+    let draft_mb = std::fs::metadata(draft).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
+    let ctx = llama_effective_ctx(profile.ctx) as u64;
+    let kv_mb = 128
+        + match profile.kv.to_ascii_lowercase().as_str() {
+            "q8" | "q8_0" => ctx * 7 / 1024,
+            "q4" | "q4_0" | "q2" => ctx * 4 / 1024,
+            _ => ctx * 13 / 1024,
+        };
+    // keep 128 MiB spare so the first decode does not OOM on the CUDA graph
+    model_mb + draft_mb + kv_mb + 128
+}
+
+/// True when the free VRAM can hold the model, the DFlash drafter and the
+/// K/V cache together. On a 12 GiB card this fits with q4_0 KV at 64K; f16 KV
+/// needs more room than the desktop session leaves free.
+pub fn draft_fits(cfg: &Config, profile: &Profile, free_vram_mb: u64) -> bool {
+    let Some(draft) = cfg.profile_draft_model(profile) else {
+        return false;
+    };
+    muse_draft_vram_mb(cfg, profile, Path::new(&draft)) <= free_vram_mb
+}
+
+/// Build the CLI arguments for `llama-puli` (CUDA llama.cpp backend).
+///
+/// Loyal Puli's `TQ1_G` needs `--swa-full` and keeps the full SWA cache in
+/// VRAM. Muse-Glimmer runs with the standard sliding-window cache and, when
+/// the draft toggle is on, its `dflash-*` drafter is on disk and the free
+/// VRAM holds it, speculative decoding through the DFlash2 drafter.
+pub fn llama_server_args(
+    cfg: &Config,
+    profile: &Profile,
+    free_vram_mb: Option<u64>,
+) -> Vec<String> {
     use crate::config::SamplingConfig;
     let (host, port) = split_addr(&cfg.addr);
+    let model_path = cfg.profile_model(profile);
+    let muse = crate::models::is_muse_glimmer(Path::new(&model_path));
     let (k_src, v_src) = match (&profile.k, &profile.v) {
         (Some(k), Some(v)) => (k.as_str(), v.as_str()),
         _ => (profile.kv.as_str(), profile.kv.as_str()),
     };
-    let batch = profile.chunk.clamp(128, 2048);
-    let ubatch = profile.chunk.clamp(128, 256);
+    let draft = if muse && cfg.mtp_enabled(profile) {
+        cfg.profile_draft_model(profile)
+            .filter(|_| free_vram_mb.is_none_or(|free| draft_fits(cfg, profile, free)))
+    } else {
+        None
+    };
+    // the drafter leaves little VRAM for CUDA graphs on a 12 GiB card, so
+    // keep the batch buffers small when it runs
+    let batch = if draft.is_some() {
+        profile.chunk.clamp(128, 512)
+    } else {
+        profile.chunk.clamp(128, 2048)
+    };
+    let ubatch = if draft.is_some() {
+        profile.chunk.clamp(128, 128)
+    } else {
+        profile.chunk.clamp(128, 256)
+    };
     let mut args = vec![
         "--host".into(),
         host.into(),
@@ -82,7 +140,6 @@ pub fn llama_server_args(cfg: &Config, profile: &Profile) -> Vec<String> {
         port.into(),
         "--ctx-size".into(),
         llama_effective_ctx(profile.ctx).to_string(),
-        "--swa-full".into(),
         "--n-gpu-layers".into(),
         "999".into(),
         "--flash-attn".into(),
@@ -100,6 +157,27 @@ pub fn llama_server_args(cfg: &Config, profile: &Profile) -> Vec<String> {
         "--parallel".into(),
         profile.parallel.unwrap_or(1).max(1).to_string(),
     ];
+    if !muse {
+        args.push("--swa-full".into());
+    }
+    if let Some(draft) = draft {
+        args.push("--spec-type".into());
+        args.push("draft-dflash".into());
+        args.push("--spec-draft-model".into());
+        args.push(draft);
+        args.push("--spec-draft-ngl".into());
+        args.push("999".into());
+        args.push("--spec-draft-n-max".into());
+        args.push("4".into());
+        // a small draft batch and q4_0 draft K/V keep the first decode from
+        // OOMing on the CUDA graph alongside the 8.3 GiB target model
+        args.push("--spec-draft-n-ubatch".into());
+        args.push("64".into());
+        args.push("--spec-draft-type-k".into());
+        args.push("q4_0".into());
+        args.push("--spec-draft-type-v".into());
+        args.push("q4_0".into());
+    }
     if matches!(profile.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
         args.push("--reasoning-effort".into());
         args.push(profile.effort.clone());
@@ -206,13 +284,16 @@ pub fn engine_args(cfg: &Config, profile: &Profile) -> Vec<String> {
     if profile.fast_cpu {
         args.push("--fast-cpu".to_string());
     }
-    // the MTP draft head
+    // the MTP draft head, or a separate DFlash drafter when the model has one
     if cfg.mtp_enabled(profile) {
         if let Some(mtp) = cfg.profile_mtp_model(profile) {
             args.push("--mtp".to_string());
             args.push(cfg.effective_mtp_drafts(profile).to_string());
             args.push("--mtp-model".to_string());
             args.push(mtp);
+        } else if let Some(draft) = cfg.profile_draft_model(profile) {
+            args.push("--draft-model".to_string());
+            args.push(draft);
         }
     } else {
         // the server finds the head next to the model on its own, so it has
@@ -300,8 +381,12 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
             .arg(&model_path)
             .arg("--alias")
             .arg(cfg.profile_model_id(profile));
-        for arg in llama_server_args(cfg, profile) {
+        let free_vram_mb = crate::sys::SysInfo::probe(cfg).vram_free();
+        for arg in llama_server_args(cfg, profile, Some(free_vram_mb)) {
             cmd.arg(arg);
+        }
+        if vision && let Some(mmproj) = cfg.profile_mmproj_model(profile) {
+            cmd.arg("--mmproj").arg(mmproj);
         }
         cmd.stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
@@ -599,6 +684,97 @@ mod tests {
     }
 
     #[test]
+    fn muse_glimmer_uses_llama_engine_and_dflash_drafter() {
+        let root = std::env::temp_dir().join(format!(
+            "brain-muse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("Muse-Glimmer-1.5-30B-Ora");
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf");
+        let draft = dir.join("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&draft, b"d").unwrap();
+
+        assert_eq!(Engine::for_model(&model), Engine::LlamaServer);
+        assert!(!crate::models::is_muse_glimmer(Path::new(
+            "/m/Qwen4-35B-A3B-Q4_K_M.gguf"
+        )));
+
+        let cfg = Config {
+            models_dir: root.to_string_lossy().to_string(),
+            model: model.to_string_lossy().to_string(),
+            mtp: true,
+            ..Config::default()
+        };
+        let profile = Profile {
+            name: "Q8-64K".into(),
+            ctx: 131072,
+            kv: "q8".into(),
+            chunk: 1024,
+            mtp: true,
+            ..Profile::default()
+        };
+        let args = llama_server_args(&cfg, &profile, None);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(!args.iter().any(|a| a == "--swa-full"));
+        assert!(has_pair("--ctx-size", "65536"));
+        assert!(has_pair("--spec-type", "draft-dflash"));
+        assert!(has_pair("--spec-draft-model", &draft.to_string_lossy()));
+        assert!(has_pair("--spec-draft-ngl", "999"));
+        assert!(has_pair("--spec-draft-n-max", "4"));
+        assert!(has_pair("--spec-draft-n-ubatch", "64"));
+        assert!(has_pair("--spec-draft-type-k", "q4_0"));
+        assert!(has_pair("--spec-draft-type-v", "q4_0"));
+        assert!(has_pair("--batch-size", "512"));
+        assert!(has_pair("--ubatch-size", "128"));
+        // the drafter needs the model + drafter + K/V + runtime buffers
+        assert!(draft_fits(&cfg, &profile, 20_000));
+        let tight = llama_server_args(&cfg, &profile, Some(500));
+        assert!(!tight.iter().any(|a| a == "--spec-draft-model"));
+
+        // realistic sizes: q4_0 at 64K fits the 12 GiB card's free VRAM,
+        // q8_0 and f16 do not
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&model)
+            .unwrap()
+            .set_len(8_878_616_000)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&draft)
+            .unwrap()
+            .set_len(1_883_980_192)
+            .unwrap();
+        let q4 = Profile {
+            kv: "q4".into(),
+            ..profile.clone()
+        };
+        assert!(draft_fits(&cfg, &q4, 10_897));
+        assert!(!draft_fits(&cfg, &profile, 10_897));
+        let f16 = Profile {
+            kv: "f16".into(),
+            ..profile.clone()
+        };
+        assert!(!draft_fits(&cfg, &f16, 10_897));
+
+        // with the draft toggle off the drafter is left out
+        let off = Profile {
+            mtp: false,
+            ..profile.clone()
+        };
+        let args = llama_server_args(&cfg, &off, None);
+        assert!(!args.iter().any(|a| a == "--spec-draft-model"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn llama_server_args_emit_gpu_kv_and_sampling_flags() {
         let cfg = Config {
             addr: "127.0.0.1:9000".into(),
@@ -618,7 +794,7 @@ mod tests {
             effort: "high".into(),
             ..Profile::default()
         };
-        let args = llama_server_args(&cfg, &profile);
+        let args = llama_server_args(&cfg, &profile, None);
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(has_pair("--host", "127.0.0.1"));
         assert!(has_pair("--port", "9000"));

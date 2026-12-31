@@ -283,9 +283,17 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         vision = false;
     }
     // ---- the model --------------------------------------------------------
+    let mut model_changed = false;
     if let Some(value) = flag(args, "--model").or_else(|| flag(args, "-m")) {
         match find_model(cli, &value) {
-            Some(path) => config.model = path,
+            Some(path) => {
+                // each model brings its own profiles and tuning settings
+                if let Err(e) = config.set_model(&path) {
+                    eprintln!("brain: could not save model: {e}");
+                    std::process::exit(1);
+                }
+                model_changed = true;
+            }
             None => {
                 eprintln!("brain: unknown model '{value}'");
                 eprintln!("Available options");
@@ -297,6 +305,13 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+    if model_changed {
+        profile = config
+            .profile(&config.serve_profile)
+            .or_else(|| config.profiles.first())
+            .cloned()
+            .unwrap_or_default();
     }
 
     // ---- the adapters -----------------------------------------------------
@@ -356,7 +371,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
     }
 
     if let Some(value) = flag(args, "--context").or_else(|| flag(args, "-c")) {
-        match cli.config.profile_for_context(&value) {
+        match config.profile_for_context(&value) {
             Some(p) => profile = p,
             None => {
                 eprintln!("brain: unknown profile or context size '{value}'");
@@ -469,11 +484,17 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                 (Some(k), Some(v)) => (k.as_str(), v.as_str()),
                 _ => (profile.kv.as_str(), profile.kv.as_str()),
             };
+            let swa = if crate::models::is_muse_glimmer(std::path::Path::new(&model_path)) {
+                ""
+            } else {
+                " (swa-full)"
+            };
             println!(
-                "Profile {}\n  engine {}\n  ctx {} (swa-full) · kv {}/{} · batch {} · ubatch {} · effort {}",
+                "Profile {}\n  engine {}\n  ctx {}{} · kv {}/{} · batch {} · ubatch {} · effort {}",
                 profile.name,
                 engine.label(),
                 server::llama_effective_ctx(profile.ctx),
+                swa,
                 server::map_llama_kv(k_src),
                 server::map_llama_kv(v_src),
                 profile.chunk.clamp(128, 2048),
@@ -487,6 +508,17 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                 println!("  sampling: {}", config.sampling.summary());
             }
             println!("  model: {}", config.profile_model_id(&profile));
+            if crate::models::is_muse_glimmer(std::path::Path::new(&model_path)) {
+                let draft = config.profile_draft_model(&profile);
+                println!(
+                    "  draft: {}",
+                    match (config.mtp_enabled(&profile), draft) {
+                        (true, Some(d)) => format!("DFlash ({d})"),
+                        (true, None) => "on (no dflash file)".into(),
+                        (false, _) => "off".into(),
+                    }
+                );
+            }
             if !profile.works {
                 println!("  Unsupported KV format on this GPU");
             }
@@ -613,7 +645,12 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         // the projector is part of what the server is: a server without it
         // cannot read a picture, so it has to be restarted for it. The same
         // goes for the model, the adapters and the draft head.
-        let the_same = srv.matches(&config, &profile, vision);
+        let the_same = srv.matches(
+            &config,
+            &profile,
+            vision,
+            cli.info.vram_free() + cli.info.server_vram(),
+        );
         if the_same {
             println!("Already running (PID {})", srv.pid);
             // what runs is what is remembered, so the next start comes back
@@ -675,6 +712,12 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         config.addr,
         config.log_file
     );
+    if config.mtp_enabled(&profile)
+        && config.profile_draft_model(&profile).is_some()
+        && !server::draft_fits(&config, &profile, SysInfo::probe(&config).vram_free())
+    {
+        println!("  note: DFlash draft skipped, not enough free VRAM");
+    }
     // what runs is what is remembered, so the next start - of the app or of
     // the server - comes back to this state
     remember(&mut config, &profile, vision);
@@ -895,7 +938,17 @@ fn profiles_cmd(cli: &Cli, args: &[String]) -> Result<()> {
             let parsed = parse_kv_list(&kvs)?;
             cfg.tune_kvs = parsed;
         }
-        let opts = tuner::TuneOptions::from_config(&cfg);
+        let mut opts = tuner::TuneOptions::from_config(&cfg);
+        let model_path = cfg.model_path();
+        if server::Engine::for_model(std::path::Path::new(&model_path))
+            == server::Engine::LlamaServer
+        {
+            // the llama engine caps context on this card at 64K
+            opts.contexts_k.retain(|k| *k <= 64);
+            if opts.contexts_k.is_empty() {
+                opts.contexts_k = vec![16, 32, 64];
+            }
+        }
         let generated = tuner::generate_profiles(&hw, &opts);
         let count = generated.len();
         cfg.apply_generated_profiles(generated, hw.gpu_name.clone(), replace);
@@ -1186,7 +1239,8 @@ fn list_models(cli: &Cli) {
     for m in cli.config.found() {
         let kind = match m.kind {
             crate::models::Kind::Base => "model",
-            crate::models::Kind::Mtp => "draft",
+            crate::models::Kind::Mtp => "mtp",
+            crate::models::Kind::Draft => "draft",
             crate::models::Kind::Mmproj => "projector",
         };
         println!(

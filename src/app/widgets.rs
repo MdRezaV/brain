@@ -2,13 +2,60 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, SharedString,
-    Styled, Window, canvas, div, fill, point, px, size,
+    AnyElement, App, Bounds, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, Point,
+    ScrollEvent, ScrollHandle, SharedString, Styled, Window, canvas, div, fill, point, px, size,
 };
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::theme;
+
+thread_local! {
+    /// One scroll handle per named scroll area, kept across renders so the
+    /// position survives redraws and nested panels can be isolated.
+    static SCROLL_HANDLES: RefCell<HashMap<String, ScrollHandle>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The persistent scroll handle for a named scroll area.
+pub fn scroll_handle(key: &str) -> ScrollHandle {
+    SCROLL_HANDLES.with(|handles| {
+        handles
+            .borrow_mut()
+            .entry(key.to_string())
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    })
+}
+
+/// True when a scroll container with `max` scroll extent scrolls along the
+/// axis a wheel delta moves.
+///
+/// A container that has a scrollbar in that direction owns the wheel event
+/// outright: the page or panel behind it must not move, even when the inner
+/// container is already at its top or bottom edge. A container whose content
+/// fits (max 0) has no scrollbar and lets the event through to the outer one.
+pub fn scroll_consumes(max: Point<gpui::Pixels>, delta: Point<gpui::Pixels>) -> bool {
+    let eps = px(0.5);
+    (delta.y != px(0.) && max.y > eps) || (delta.x != px(0.) && max.x > eps)
+}
+
+/// A scroll listener for an inner scroll area: it stops the wheel event from
+/// bubbling to the page or panel behind it whenever the inner area has a
+/// scrollbar in that direction, so nested scroll areas never move together.
+pub fn isolate_scroll(
+    handle: &ScrollHandle,
+) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
+    let handle = handle.clone();
+    move |event, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height());
+        if scroll_consumes(handle.max_offset(), delta) {
+            cx.stop_propagation();
+        }
+    }
+}
 
 /// The size every interface icon is drawn at.
 pub const ICON: f32 = 16.;
@@ -32,6 +79,7 @@ pub fn panel_with(
     let title = title.into();
     // the name of the body, so that the scroll of it survives a redraw
     let body_id = format!("panel-body-{}", title);
+    let body_scroll = scroll_handle(&body_id);
     div()
         .flex()
         .flex_col()
@@ -76,13 +124,16 @@ pub fn panel_with(
         .child(
             div()
                 // the body scrolls on its own: the title bar of the panel
-                // stays where it is, and only the writing below it moves
+                // stays where it is, and only the writing below it moves;
+                // its wheel events do not chain to the page while it scrolls
                 .id(body_id)
                 .p_3()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .track_scroll(&body_scroll)
+                .on_scroll(isolate_scroll(&body_scroll))
                 .overflow_y_scroll()
                 .child(body),
         )
@@ -775,4 +826,29 @@ pub fn meter(total: u64, parts: Vec<Part>) -> impl IntoElement {
         );
 
     div().flex().flex_col().gap_3().child(bar).child(legend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::point;
+
+    #[test]
+    fn scroll_consumes_whenever_the_container_has_a_scrollbar_on_that_axis() {
+        let max = point(px(0.), px(400.));
+        let down = point(px(0.), px(-30.));
+        let up = point(px(0.), px(30.));
+
+        // a vertical scrollbar owns the wheel in both directions, also at edges
+        assert!(scroll_consumes(max, down));
+        assert!(scroll_consumes(max, up));
+        // a horizontal-only delta is not this container's business
+        assert!(!scroll_consumes(max, point(px(30.), px(0.))));
+        // no overflow: never consumes the wheel, so the page scrolls
+        let none = point(px(0.), px(0.));
+        assert!(!scroll_consumes(none, down));
+        assert!(!scroll_consumes(none, up));
+        // no delta leaves the container alone
+        assert!(!scroll_consumes(max, point(px(0.), px(0.))));
+    }
 }

@@ -17,8 +17,10 @@ pub struct ServerInfo {
     pub model: Option<String>,
     /// the adapters the server was given
     pub lora: Vec<String>,
-    /// the server uses the MTP draft head
+    /// the server uses the MTP draft head (or a DFlash drafter)
     pub mtp: bool,
+    /// the DFlash/DFlash2 drafter the llama engine was given
+    draft_model: Option<String>,
     effort: String,
     lora_scales: Vec<String>,
     drafts: u32,
@@ -35,7 +37,17 @@ pub struct ServerInfo {
 
 impl ServerInfo {
     /// Compare launch settings, including changes made on the Models and Tune pages.
-    pub fn matches(&self, cfg: &Config, p: &crate::config::Profile, vision: bool) -> bool {
+    ///
+    /// `free_vram_mb` decides whether the DFlash drafter would be launched:
+    /// the llama engine leaves it out when the card cannot hold it beside the
+    /// model, so a running server without it still matches.
+    pub fn matches(
+        &self,
+        cfg: &Config,
+        p: &crate::config::Profile,
+        vision: bool,
+        free_vram_mb: u64,
+    ) -> bool {
         let model = cfg.profile_model(p);
         let path = crate::models::first_shard(std::path::Path::new(&model));
         let want_engine = crate::server::Engine::for_model(std::path::Path::new(&path));
@@ -68,12 +80,20 @@ impl ServerInfo {
                 force_sampling: false,
                 ..cfg.sampling.clone()
             };
+            let want_draft = if cfg.mtp_enabled(p) {
+                cfg.profile_draft_model(p)
+                    .filter(|_| crate::server::draft_fits(cfg, p, free_vram_mb))
+            } else {
+                None
+            };
             return self.ctx == Some(crate::server::llama_effective_ctx(p.ctx))
                 && self.kv.as_deref() == Some(want_kv.as_str())
                 && self.chunk == Some(p.chunk.clamp(128, 2048))
                 && self.effort == want_effort
                 && self.model.as_deref() == Some(path.as_str())
                 && self.parallel == want_parallel
+                && self.mtp == want_draft.is_some()
+                && self.draft_model == want_draft
                 && self.sampling.approx_eq(&want_samp);
         }
         let scale = crate::config::scale_text(cfg.lora_scale);
@@ -259,9 +279,13 @@ impl SysInfo {
                     })
                     .collect()
             };
-            // the draft head is used when the server was told to use it
+            // the draft head (or DFlash drafter) is used when the server was told to use it
+            let draft_model = flag_value(&cmdline, "--spec-draft-model")
+                .or_else(|| flag_value(&cmdline, "--model-draft"))
+                .or_else(|| flag_value(&cmdline, "-md"))
+                .filter(|s| !s.is_empty());
             let mtp = if is_llama {
-                false
+                draft_model.is_some()
             } else {
                 match flag_value(&cmdline, "--mtp") {
                     Some(v) => v.parse::<u32>().map(|n| n > 0).unwrap_or(true),
@@ -269,7 +293,9 @@ impl SysInfo {
                 }
             };
             let drafts = if is_llama {
-                1
+                flag_value(&cmdline, "--spec-draft-n-max")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1)
             } else {
                 flag_value(&cmdline, "--mtp")
                     .and_then(|n| n.parse().ok())
@@ -372,6 +398,7 @@ impl SysInfo {
                 model,
                 lora,
                 mtp,
+                draft_model,
                 effort: flag_value(&cmdline, "--reasoning-effort").unwrap_or_default(),
                 lora_scales: flag_values(&cmdline, "--lora")
                     .iter()
@@ -1415,16 +1442,18 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     }
 
     let mtp = cfg.mtp_enabled(&serve);
-    let head = cfg.profile_mtp_model(&serve);
+    let head = cfg
+        .profile_mtp_model(&serve)
+        .or_else(|| cfg.profile_draft_model(&serve));
     out.push(check(
-        "MTP draft head",
+        "Draft head",
         if mtp && head.is_none() {
             CheckState::Warn
         } else {
             CheckState::Pass
         },
         if mtp {
-            head.unwrap_or_else(|| "Missing MTP file".into())
+            head.unwrap_or_else(|| "Missing draft file".into())
         } else {
             "Disabled".into()
         },

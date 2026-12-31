@@ -370,16 +370,21 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let family = app.config.profile_family(app.profile());
     let mtp_file = crate::models::mtp_for(&app.models, &family);
+    let draft_file = crate::models::draft_for(&app.models, &family);
     let mmproj_file = crate::models::mmproj_for(&app.models, &family);
-    let mtp_note = match mtp_file {
-        Some(_) if !app.profile().mtp => {
+    let mtp_note = match (mtp_file, draft_file) {
+        (Some(_), _) if !app.profile().mtp => {
             format!("Disabled for {}", super::display_name(&app.profile().name))
         }
-        Some(m) => match app.config.mtp_drafts {
+        (Some(m), _) => match app.config.mtp_drafts {
             1 => format!("1 draft · {}", m.name),
             n => format!("{n} drafts · {}", m.name),
         },
-        None => "No MTP file found".into(),
+        (None, Some(_)) if !app.profile().mtp => {
+            format!("Disabled for {}", super::display_name(&app.profile().name))
+        }
+        (None, Some(d)) => format!("DFlash draft · {}", d.name),
+        (None, None) => "No MTP or DFlash draft file found".into(),
     };
     let vision_note = match mmproj_file {
         Some(m) => format!("CPU · {}", m.name),
@@ -424,7 +429,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text())
-                                    .child("MTP draft head"),
+                                    .child("Draft head (MTP / DFlash)"),
                             )
                             .child(
                                 div()

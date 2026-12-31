@@ -33,6 +33,12 @@ After any code, dependency, installer, or asset change (`src/`, `assets/`, `Carg
 - **Always launch detached** (`setsid -f ... >/dev/null 2>&1 </dev/null`) so the desktop window stays open after the command exits.
 - Documentation-only changes (such as `README.md`, `AGENTS.md`, `CHANGELOG.md`, `docs/`) do not require rebuilding, reinstalling, or restarting the client unless explicitly requested.
 
+## Auto Commits
+
+- Commit after every completed task without waiting to be asked.
+- Commit only the files that belong to that task; leave unrelated work and scratch files alone.
+- Write a concise commit message describing the task, and do not push unless asked.
+
 ## Project Conventions
 
 - Follow the guidelines in `CONTRIBUTING.md`: keep changes focused, keep `cargo fmt`, `cargo clippy --all-targets`, and `cargo test --locked` clean.

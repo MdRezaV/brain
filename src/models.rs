@@ -19,6 +19,8 @@ pub enum Kind {
     Base,
     /// the MTP draft head: the part that writes the next tokens ahead
     Mtp,
+    /// a separate DFlash/DFlash2 drafter GGUF (Muse-Glimmer)
+    Draft,
     /// the vision projector: the part that reads a picture
     Mmproj,
 }
@@ -41,27 +43,16 @@ impl Model {
     /// The name of the model without the quantisation: "Qwen4-35B-A3B" for
     /// "Qwen4-35B-A3B-Q4_K_M".
     pub fn family(&self) -> String {
-        for q in QUANTS {
-            if let Some(rest) = self.name.strip_suffix(q) {
-                // the quantisation is written with an underscore before it
-                if rest.ends_with('-') {
-                    return rest.trim_end_matches('-').to_string();
-                }
-            }
-        }
-        self.name.clone()
+        split_quant(&self.name)
+            .map(|(family, _)| family.to_string())
+            .unwrap_or_else(|| self.name.clone())
     }
 
-    /// The quantisation of the model: "Q4_K_M".
+    /// The quantisation of the model: "Q4_K_M" or "2.5bpw".
     pub fn quant(&self) -> String {
-        for q in QUANTS {
-            if let Some(rest) = self.name.strip_suffix(q)
-                && rest.ends_with('-')
-            {
-                return (*q).to_string();
-            }
-        }
-        String::new()
+        split_quant(&self.name)
+            .map(|(_, quant)| quant.to_string())
+            .unwrap_or_default()
     }
 
     /// How the files are put together: "3 shards" or "one file".
@@ -124,6 +115,37 @@ pub fn is_tq1_g(path: &Path) -> bool {
     name.ends_with("-TQ1_G") || name.ends_with("_TQ1_G") || name.contains("-TQ1_G-")
 }
 
+/// True for Meta's Muse-Glimmer family. `llama-puli` (llama.cpp) keeps the
+/// attention and KV cache on the GPU for it and runs the DFlash2 drafter;
+/// RustingStrata's CUDA path keeps attention on the CPU.
+pub fn is_muse_glimmer(path: &Path) -> bool {
+    name_of(path).to_ascii_lowercase().contains("muse-glimmer")
+}
+
+/// Split "Name-Quant" into the family and the quantisation at the end.
+///
+/// Besides the fixed quant names this understands Ora's bits-per-weight names
+/// such as "2.5bpw" and "3.1bpw".
+fn split_quant(name: &str) -> Option<(&str, &str)> {
+    for q in QUANTS {
+        if let Some(rest) = name.strip_suffix(q)
+            && rest.ends_with('-')
+        {
+            return Some((rest.trim_end_matches('-'), q));
+        }
+    }
+    let (head, tail) = name.rsplit_once('-')?;
+    let lower = tail.to_ascii_lowercase();
+    let digits = lower.strip_suffix("bpw")?;
+    if !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.chars().any(|c| c.is_ascii_digit())
+    {
+        return Some((head, tail));
+    }
+    None
+}
+
 /// "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" is the first shard of the
 /// model "Qwen4-35B-A3B-Q4_K_M".
 ///
@@ -159,6 +181,8 @@ pub fn kind_of(name: &str) -> Kind {
     let lower = name.to_lowercase();
     if lower.starts_with("mtp-") {
         Kind::Mtp
+    } else if lower.starts_with("dflash-") || lower.starts_with("dspark-") {
+        Kind::Draft
     } else if lower.starts_with("mmproj") {
         Kind::Mmproj
     } else {
@@ -325,6 +349,44 @@ pub fn mtp_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
         .find(|m| m.name.to_lowercase().contains(&needle))
 }
 
+/// How many leading dash-separated tokens two model names share.
+fn common_prefix_tokens(a: &str, b: &str) -> usize {
+    a.to_ascii_lowercase()
+        .split('-')
+        .zip(b.to_ascii_lowercase().split('-'))
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// The separate DFlash/DFlash2 drafter that belongs to a model (Muse-Glimmer).
+///
+/// The drafter is named after the base model without the variant suffix, for
+/// example `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` for the
+/// `Muse-Glimmer-1.5-30B-Ora` family, so the best shared name prefix wins.
+pub fn draft_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
+    if family.is_empty() {
+        return None;
+    }
+    let needle = family.to_lowercase();
+    models
+        .iter()
+        .filter(|m| m.kind == Kind::Draft)
+        .filter_map(|m| {
+            let core = m
+                .name
+                .strip_prefix("dflash-")
+                .or_else(|| m.name.strip_prefix("dspark-"))
+                .unwrap_or(&m.name);
+            let core = split_quant(core).map(|(head, _)| head).unwrap_or(core);
+            let shared = common_prefix_tokens(family, core);
+            let contained =
+                m.name.to_lowercase().contains(&needle) || needle.contains(&core.to_lowercase());
+            (shared >= 3 || contained).then_some((shared, m))
+        })
+        .max_by_key(|(shared, _)| *shared)
+        .map(|(_, m)| m)
+}
+
 /// The projector that belongs to a model.
 ///
 /// Projectors are matched by model family so another model's projector is
@@ -411,14 +473,9 @@ pub fn name_of(path: &Path) -> String {
 /// "Qwen4-35B-A3B-Q4_K_M" is the family "Qwen4-35B-A3B".
 pub fn family_of(path: &Path) -> String {
     let name = name_of(path);
-    for q in QUANTS {
-        if let Some(rest) = name.strip_suffix(q)
-            && rest.ends_with('-')
-        {
-            return rest.trim_end_matches('-').to_string();
-        }
-    }
-    name
+    split_quant(&name)
+        .map(|(family, _)| family.to_string())
+        .unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -442,6 +499,78 @@ mod tests {
         assert!(!is_tq1_g(Path::new(
             "/mnt/ext/Models/Qwen4-35B-A3B/base/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
         )));
+    }
+
+    #[test]
+    fn parses_bpw_quant_and_matches_dflash_drafter() {
+        let model = Model {
+            path: PathBuf::from(
+                "/mnt/ext/Models/Muse-Glimmer-1.5-30B-Ora/Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+            ),
+            shards: vec![],
+            name: "Muse-Glimmer-1.5-30B-Ora-2.5bpw".into(),
+            size: 8_878_616_000,
+            kind: Kind::Base,
+        };
+        assert_eq!(model.family(), "Muse-Glimmer-1.5-30B-Ora");
+        assert_eq!(model.quant(), "2.5bpw");
+        assert!(is_muse_glimmer(&model.path));
+        assert_eq!(
+            family_of(Path::new(
+                "/m/models/Muse-Glimmer-1.5-30B-Ora/Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf"
+            )),
+            "Muse-Glimmer-1.5-30B-Ora"
+        );
+
+        let models = vec![
+            Model {
+                path: PathBuf::from("/m/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+                shards: vec![],
+                name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K".into(),
+                size: 1,
+                kind: kind_of("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+            },
+            Model {
+                path: PathBuf::from("/m/mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"),
+                shards: vec![],
+                name: "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M".into(),
+                size: 1,
+                kind: kind_of("mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"),
+            },
+        ];
+        assert_eq!(models[0].kind, Kind::Draft);
+        assert_eq!(
+            draft_for(&models, "Muse-Glimmer-1.5-30B-Ora").map(|m| m.name.as_str()),
+            Some("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K")
+        );
+        assert!(draft_for(&models, "Qwen4-35B-A3B-Uncensored").is_none());
+        assert!(draft_for(&models, "").is_none());
+    }
+
+    #[test]
+    fn matches_a_dflash_download_with_a_duplicate_suffix() {
+        let models = vec![
+            Model {
+                path: PathBuf::from("/m/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+                shards: vec![],
+                name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K".into(),
+                size: 1,
+                kind: Kind::Draft,
+            },
+            Model {
+                path: PathBuf::from("/m/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K (1).gguf"),
+                shards: vec![],
+                name: "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K (1)".into(),
+                size: 1,
+                kind: Kind::Draft,
+            },
+        ];
+        let picked = draft_for(&models, "Muse-Glimmer-1.5-30B-Ora").unwrap();
+        assert!(
+            picked
+                .name
+                .contains("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K")
+        );
     }
 
     #[test]

@@ -508,7 +508,12 @@ impl Brain {
             return;
         }
         if let Some(srv) = &self.info.server {
-            if srv.matches(&self.config, &profile, self.vision_enabled()) {
+            if srv.matches(
+                &self.config,
+                &profile,
+                self.vision_enabled(),
+                self.info.vram_free() + self.info.server_vram(),
+            ) {
                 self.say(
                     format!("{} is already running", display_name(&profile.name)),
                     true,
@@ -632,6 +637,9 @@ impl Brain {
 
     fn start_the_server(&mut self, profile: Profile) {
         let vision = self.config.vision && self.config.profile_mmproj_model(&profile).is_some();
+        let draft_skipped = self.config.mtp_enabled(&profile)
+            && self.config.profile_draft_model(&profile).is_some()
+            && !crate::server::draft_fits(&self.config, &profile, self.info.vram_free());
         match crate::server::start(&self.config, &profile, vision) {
             Ok(pid) => {
                 let target = crate::opencode::Target {
@@ -648,7 +656,14 @@ impl Brain {
                 });
                 self.saw_not_ready = true;
                 self.say(
-                    format!("Loading {} · PID {pid}", display_name(&profile.name)),
+                    if draft_skipped {
+                        format!(
+                            "Loading {} · PID {pid} · DFlash draft off (low free VRAM)",
+                            display_name(&profile.name)
+                        )
+                    } else {
+                        format!("Loading {} · PID {pid}", display_name(&profile.name))
+                    },
                     true,
                 );
                 self.refresh();
@@ -743,10 +758,41 @@ impl Brain {
             return;
         }
         let mut config = self.config.clone();
-        if let Err(e) = config.set_model(&path) {
-            self.say(format!("Could not save settings. {e}"), false);
-            return;
+        let created = match config.set_model(&path) {
+            Ok(created) => created,
+            Err(e) => {
+                self.say(format!("Could not save settings. {e}"), false);
+                return;
+            }
+        };
+        if created {
+            // a model seen for the first time gets its own profile matrix
+            let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &config);
+            let mut opts = crate::tuner::TuneOptions::from_config(&config);
+            if crate::server::Engine::for_model(std::path::Path::new(&path))
+                == crate::server::Engine::LlamaServer
+            {
+                opts.contexts_k.retain(|k| *k <= 64);
+                if opts.contexts_k.is_empty() {
+                    opts.contexts_k = vec![16, 32, 64];
+                }
+            }
+            let generated = crate::tuner::generate_profiles(&hw, &opts);
+            config.apply_generated_profiles(generated, hw.gpu_name.clone(), true);
+            if let Err(e) = config.save() {
+                self.say(format!("Could not save generated profiles. {e}"), false);
+                return;
+            }
         }
+        self.selected = config
+            .profiles
+            .iter()
+            .position(|p| p.name == config.serve_profile)
+            .unwrap_or(0);
+        self.reveal_profile = true;
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
         self.config = config;
         let name = self.config.model_id();
         self.say(format!("Selected {name}"), true);
@@ -890,11 +936,14 @@ impl Brain {
         );
     }
 
-    /// Turn the MTP draft head on or off.
+    /// Turn the draft head (MTP or DFlash) on or off.
     pub fn toggle_mtp(&mut self) {
         let on = !self.config.mtp_enabled(self.profile());
-        if on && self.config.profile_mtp_model(self.profile()).is_none() {
-            self.say("MTP requires a draft head file", false);
+        if on
+            && self.config.profile_mtp_model(self.profile()).is_none()
+            && self.config.profile_draft_model(self.profile()).is_none()
+        {
+            self.say("Draft requires an MTP or DFlash draft file", false);
             return;
         }
         let serve = self.config.serve_profile.clone();
@@ -909,7 +958,14 @@ impl Brain {
             return;
         }
         self.config = config;
-        self.say(if on { "MTP enabled" } else { "MTP disabled" }, true);
+        self.say(
+            if on {
+                "Draft enabled"
+            } else {
+                "Draft disabled"
+            },
+            true,
+        );
     }
 
     /// Update desktop VRAM reserve (`--vram-margin`) in MiB.
@@ -1095,7 +1151,17 @@ impl Brain {
 
     pub fn generate_profiles(&mut self, replace: bool) {
         let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
-        let opts = crate::tuner::TuneOptions::from_config(&self.config);
+        let mut opts = crate::tuner::TuneOptions::from_config(&self.config);
+        let model_path = self.config.model_path();
+        if crate::server::Engine::for_model(std::path::Path::new(&model_path))
+            == crate::server::Engine::LlamaServer
+        {
+            // the llama engine caps context on this card at 64K
+            opts.contexts_k.retain(|k| *k <= 64);
+            if opts.contexts_k.is_empty() {
+                opts.contexts_k = vec![16, 32, 64];
+            }
+        }
         let generated = crate::tuner::generate_profiles(&hw, &opts);
         let count = generated.len();
         let mut config = self.config.clone();
@@ -1136,15 +1202,6 @@ impl Brain {
         if model_path.is_empty() || !std::path::Path::new(&model_path).is_file() {
             self.say(
                 "Model file not ready yet — wait for the GGUF file to arrive",
-                false,
-            );
-            return;
-        }
-        if crate::server::Engine::for_model(std::path::Path::new(&model_path))
-            == crate::server::Engine::LlamaServer
-        {
-            self.say(
-                "Auto-tune currently supports rustingstrata models only",
                 false,
             );
             return;
