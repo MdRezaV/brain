@@ -1268,6 +1268,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let opencode = format!("{}/.config/opencode/opencode.json", home());
     let mut base_url = String::new();
     let mut model = String::new();
+    let mut model_ids: Vec<String> = Vec::new();
     let mut effort = String::new();
     if let Ok(text) = std::fs::read_to_string(&opencode)
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
@@ -1280,6 +1281,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             .unwrap_or("")
             .to_string();
         if let Some(models) = p.get("models").and_then(|m| m.as_object()) {
+            model_ids = models.keys().cloned().collect();
             // the first model of the provider is the one opencode uses
             if let Some((id, m)) = models.iter().next() {
                 model = id.clone();
@@ -1376,7 +1378,14 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             .map(str::to_string)
             .unwrap_or_else(|| cfg.profile_model_id(&serve));
         let expected_model = format!("strata/{running_model}");
-        if cfg.opencode_auto && active_model.as_deref() != Some(expected_model.as_str()) {
+        if server_ready && !model_ids.iter().any(|id| id == &running_model) {
+            out.push(check(
+                "OpenCode",
+                CheckState::Warn,
+                format!("Model missing in OpenCode · Expected {running_model}"),
+                Some("Run brain sync to configure OpenCode".into()),
+            ));
+        } else if cfg.opencode_auto && active_model.as_deref() != Some(expected_model.as_str()) {
             out.push(check(
                 "OpenCode",
                 CheckState::Warn,

@@ -101,6 +101,10 @@ pub fn has_backup() -> bool {
 pub fn active_model() -> Option<String> {
     let text = std::fs::read_to_string(config_path()).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
+    active_model_in(&json)
+}
+
+fn active_model_in(json: &Value) -> Option<String> {
     match json.get("model")? {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Object(obj) => {
@@ -149,12 +153,22 @@ pub fn takes_images() -> bool {
     }
 }
 
-/// The strata model in the opencode config.
+/// The active strata model in the opencode config.
 fn model() -> Option<Value> {
     let text = std::fs::read_to_string(config_path()).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
-    let models = json.get("providers")?.get("strata")?.get("models")?;
-    models.as_object()?.values().next().cloned()
+    let models = json
+        .get("providers")?
+        .get("strata")?
+        .get("models")?
+        .as_object()?;
+    if let Some(active) = active_model_in(&json)
+        && let Some(id) = active.strip_prefix("strata/")
+        && let Some(entry) = models.get(id)
+    {
+        return Some(entry.clone());
+    }
+    models.values().next().cloned()
 }
 
 /// Back up previous `model` and `providers.strata` keys (if not already backed up)
@@ -458,6 +472,18 @@ fn upsert_strata(json: &mut Value, target: &Target) -> Result<String> {
             .and_then(Value::as_object_mut)
             .context("Invalid Strata model")?;
 
+        if target_id != source
+            || obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert(
+                "name".to_string(),
+                Value::String(format!("{target_id} (Local)")),
+            );
+        }
+
         let limit = obj.entry("limit").or_insert_with(|| json!({}));
         anyhow::ensure!(limit.is_object(), "Invalid OpenCode model limit");
         limit["context"] = Value::from(target.ctx);
@@ -666,6 +692,10 @@ mod tests {
         let active = read_json(&cfg);
         assert_eq!(active["model"], "strata/NewModel");
         assert_eq!(
+            active["providers"]["strata"]["models"]["NewModel"]["name"],
+            "NewModel (Local)"
+        );
+        assert_eq!(
             active["providers"]["strata"]["settings"]["baseURL"],
             "http://127.0.0.1:8080/v1"
         );
@@ -729,6 +759,10 @@ mod tests {
 
         let active = read_json(&cfg);
         assert_eq!(active["model"], "strata/SecondModel");
+        assert_eq!(
+            active["providers"]["strata"]["models"]["SecondModel"]["name"],
+            "SecondModel (Local)"
+        );
         assert_eq!(
             active["providers"]["strata"]["models"]["SecondModel"]["limit"]["context"],
             131072
