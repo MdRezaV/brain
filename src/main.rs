@@ -87,6 +87,7 @@ fn gui(args: &[String]) -> Result<()> {
     match gpu::select(renderer) {
         gpu::Renderer::Nvidia => eprintln!("brain: NVIDIA renderer"),
         gpu::Renderer::Intel => eprintln!("brain: Intel renderer"),
+        gpu::Renderer::Software => eprintln!("brain: software (CPU) renderer"),
         gpu::Renderer::Auto => eprintln!("brain: using the session renderer"),
     }
 

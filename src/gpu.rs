@@ -1,4 +1,9 @@
-//! Which card the window is drawn on.
+//! Which device the window is drawn on.
+//!
+//! By default the window is drawn on the CPU: the Vulkan loader is pinned to
+//! Mesa's software driver (llvmpipe), so GPUI sees only a CPU adapter and
+//! the window uses no VRAM at all. The NVIDIA RTX 3050 is left for the model
+//! server alone, and the Intel iGPU carries no graphics either.
 //!
 //! The desktop renders on the Intel iGPU and the NVIDIA RTX 3050 is left for
 //! the model server alone, so the session pins the Vulkan loader to the Intel
@@ -7,7 +12,7 @@
 //! desktop, so it is drawn there as well: the NVIDIA card carries no graphics
 //! at all, and every MiB of it is the model's.
 //!
-//! The card is still asked for by name, and it has to be asked for before the
+//! The device is still asked for by name, and it has to be asked for before the
 //! window is opened, because the loader reads the environment when it loads
 //! the driver:
 //!
@@ -28,6 +33,9 @@ use std::path::Path;
 pub const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 /// the Vulkan ICD of the Intel iGPU
 pub const INTEL_ICD: &str = "/usr/share/vulkan/icd.d/intel_icd.json";
+/// the Vulkan ICD of Mesa's software driver (llvmpipe): CPU rasterization,
+/// no GPU, no VRAM
+pub const SOFTWARE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 
 /// The renderer the window wants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +44,8 @@ pub enum Renderer {
     Nvidia,
     /// the Intel iGPU
     Intel,
+    /// the CPU (llvmpipe software rasterizer)
+    Software,
     /// whatever the session already says
     Auto,
 }
@@ -49,8 +59,22 @@ impl Renderer {
         match text.trim().to_ascii_lowercase().as_str() {
             "nvidia" | "dgpu" | "rtx" => Renderer::Nvidia,
             "intel" | "igpu" => Renderer::Intel,
+            "software" | "cpu" | "llvmpipe" => Renderer::Software,
             _ => Renderer::Auto,
         }
+    }
+}
+
+/// The renderer brain recommends for a machine: software when the llvmpipe
+/// ICD is installed (no VRAM), else the Intel iGPU on a dual-GPU machine,
+/// else whatever the session already says.
+pub fn recommended(has_igpu: bool) -> &'static str {
+    if Path::new(SOFTWARE_ICD).exists() {
+        "software"
+    } else if has_igpu {
+        "intel"
+    } else {
+        "auto"
     }
 }
 
@@ -62,6 +86,7 @@ pub fn select(renderer: Renderer) -> Renderer {
     let icd = match renderer {
         Renderer::Nvidia => NVIDIA_ICD,
         Renderer::Intel => INTEL_ICD,
+        Renderer::Software => SOFTWARE_ICD,
         Renderer::Auto => return Renderer::Auto,
     };
 
@@ -83,4 +108,26 @@ pub fn select(renderer: Renderer) -> Renderer {
     }
 
     renderer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Renderer;
+
+    #[test]
+    fn software_aliases_map_to_software() {
+        assert_eq!(Renderer::from_text("software"), Renderer::Software);
+        assert_eq!(Renderer::from_text("CPU"), Renderer::Software);
+        assert_eq!(Renderer::from_text(" llvmpipe "), Renderer::Software);
+    }
+
+    #[test]
+    fn existing_aliases_stay_put() {
+        assert_eq!(Renderer::from_text("nvidia"), Renderer::Nvidia);
+        assert_eq!(Renderer::from_text("dgpu"), Renderer::Nvidia);
+        assert_eq!(Renderer::from_text("intel"), Renderer::Intel);
+        assert_eq!(Renderer::from_text("igpu"), Renderer::Intel);
+        assert_eq!(Renderer::from_text("auto"), Renderer::Auto);
+        assert_eq!(Renderer::from_text("nonsense"), Renderer::Auto);
+    }
 }
