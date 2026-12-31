@@ -1005,7 +1005,7 @@ impl Brain {
         let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
         let vram = hw.recommended_vram_margin_mb();
         let ram = hw.recommended_ram_margin_mb();
-        let renderer = if hw.has_igpu { "intel" } else { "auto" };
+        let renderer = crate::gpu::recommended(hw.has_igpu);
         let mut config = self.config.clone();
         config.vram_margin_mb = vram;
         config.ram_margin_mb = ram;

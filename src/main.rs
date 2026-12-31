@@ -1043,11 +1043,7 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     if has_flag(args, "--auto") {
         cfg.vram_margin_mb = hw.recommended_vram_margin_mb();
         cfg.ram_margin_mb = hw.recommended_ram_margin_mb();
-        cfg.renderer = if hw.has_igpu {
-            "intel".into()
-        } else {
-            "auto".into()
-        };
+        cfg.renderer = gpu::recommended(hw.has_igpu).into();
         changed = true;
     }
     if let Some(v) = flag(args, "--vram-margin") {

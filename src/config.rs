@@ -607,13 +607,10 @@ fn yes() -> bool {
     true
 }
 
-/// Choose Intel when an Intel Vulkan ICD is installed, otherwise follow the session.
+/// The recommended renderer for a machine with no hardware probe at hand:
+/// software (llvmpipe) when installed, otherwise follow the session.
 fn default_renderer() -> String {
-    if std::path::Path::new(crate::gpu::INTEL_ICD).exists() {
-        "intel".to_string()
-    } else {
-        "auto".to_string()
-    }
+    crate::gpu::recommended(false).to_string()
 }
 
 /// The serde default for one draft per step.
