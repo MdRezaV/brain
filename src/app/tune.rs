@@ -656,6 +656,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ("1×", Some(1)),
         ("2×", Some(2)),
         ("3×", Some(3)),
+        ("4×", Some(4)),
+        ("5×", Some(5)),
     ];
 
     let targets_section = div()
@@ -1318,7 +1320,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-selected",
             format!("Optimize {}", super::display_name(&selected_name)),
-            format!("Sweep chunks & MTP drafts for {selected_goal} goal"),
+            format!("Smart chunk, boundary & draft sweep ({selected_goal})"),
             "ONE",
             theme::text_dim(),
             TuneMode::SingleProfile(selected_name.clone()),
@@ -1569,14 +1571,33 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
             let rows = app.tune.trials.iter().enumerate().rev().map(|(idx, t)| {
                 let status_text = if t.ok {
-                    let vram = t.vram_used_mb.map(|m| format!("{m} MiB"));
-                    if t.targets_met {
-                        vram.unwrap_or_else(|| "OK".into())
+                    let mut parts = Vec::new();
+                    if t.confirmed {
+                        parts.push("★".to_string());
+                    }
+                    if !t.targets_met {
+                        parts.push(t.detail.clone());
+                    }
+                    if let Some(m) = t.vram_used_mb {
+                        parts.push(format!("{m} MiB"));
+                    }
+                    let jitter_pct = if t.expert_hit_pct.is_some() {
+                        t.prefill_spread_pct.or(t.decode_spread_pct)
                     } else {
-                        match vram {
-                            Some(v) => format!("{} · {v}", t.detail),
-                            None => t.detail.clone(),
-                        }
+                        t.decode_spread_pct.or(t.prefill_spread_pct)
+                    };
+                    if let Some(sp) = jitter_pct.filter(|v| *v >= 0.1) {
+                        parts.push(format!("±{sp:.1}%"));
+                    }
+                    if let Some(hit) = t.expert_hit_pct {
+                        parts.push(format!("hit {hit:.0}%"));
+                    } else if let Some(acc) = t.draft_accept_pct {
+                        parts.push(format!("draft {acc:.0}%"));
+                    }
+                    if parts.is_empty() {
+                        "OK".into()
+                    } else {
+                        parts.join(" · ")
                     }
                 } else {
                     t.detail.clone()

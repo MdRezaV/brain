@@ -1,619 +1,776 @@
-# Section 1: Multi-Turn Software Engineering Debugging Session (Rust / Tokio / GPUI)
+You are a senior systems engineer in a live workspace with tools (`read_file`, `run_shell`, `apply_patch`). Be concise, precise, and check edge cases.
 
-User: Our desktop app polls a local HTTP stats endpoint every 500ms from a background thread and forwards updates over a `std::sync::mpsc` channel to the UI event loop. Occasionally, right after the server restarts, the live throughput graph spikes to 4,200 tok/s for a single frame and then drops back to zero. I checked the server logs and the actual decode rate never went above 58 tok/s. Where should I look first?
+User: Alerts fired on `orders-api`: P99 jumped from 42ms to 1,890ms, with PostgreSQL lock waits on `webhook_events`:
 
-Assistant: A single-frame spike right across a server restart is almost always a counter delta computed across two different server lifetimes. Suppose the previous request ended with `tokens_generated = 1840` at `t = 12.0s`. When the server restarts, the new process either resets counters to zero or serves a fresh request with `tokens_generated = 12` at `t = 12.5s`. If your delta logic uses wrapping arithmetic, unsigned subtraction clamped poorly, or fails to reset the baseline when `server_pid` or `request_id` changes, you get a bogus rate.
-
-Let's check the three failure modes in order:
-1. Monotonicity check: if `current_tokens < previous_tokens`, treat it as a counter reset and discard the delta for that tick instead of emitting a rate.
-2. Timebase mismatch: always compute elapsed time using `std::time::Instant` rather than wall-clock `SystemTime`, and clamp `dt` to a sane floor (for example, `>= 50ms`). If a delayed poll drains two queued samples back-to-back and computes `dt = 0.002s`, even 8 tokens produces `4000 tok/s`.
-3. Process identity: include the server PID or startup timestamp in your poller snapshot. When it changes, clear the ring buffer and reset `last_sample = None`.
-
-User: Good catch on #2. We use `Instant::now()` when the UI receives the message, not when the HTTP request completed! When the main thread stalls during a window resize, two updates arrive 2ms apart. Should I stamp `Instant::now()` on the poller thread right after parsing the JSON?
-
-Assistant: Yes. Stamp the monotonic `Instant` immediately after the HTTP response body is received on the poller thread, before sending it through the channel. Better yet, if the backend exposes a cumulative decode duration in milliseconds, prefer the backend's own clock for instantaneous rates and use the poller's `Instant` only as a fallback.
-
-User: We also noticed that when the background `reqwest::blocking::Client` times out after 2 seconds while the server is loading weights, the UI briefly says "Offline" even though the process is still alive and allocating VRAM.
-
-Assistant: Separate *process liveness* from *HTTP readiness*. Have your state model distinguish three states: `Starting { pid, stage }`, `Ready(Stats)`, and `Offline`. While the process PID exists (via `/proc/<pid>` or `kill -0`) and `/api/stats` is either unreachable or returns `ready: false`, stay in `Starting` and surface the latest line from the server log tail. Only transition to `Offline` when no server PID is present.
-
----
-
-# Section 2: Production-Style Rust Parser & Code Review
+```text
+2026-11-14T09:12:04.218Z WARN  orders_api::webhook: slow query elapsed_ms=1742 event_id="evt_9f81c2" tenant="acme_eu"
+2026-11-14T09:12:04.901Z ERROR orders_api::webhook: deadlock on "webhook_events" (SQLSTATE 40P01)
+```
 
 ```rust
-use std::collections::BTreeMap;
-use std::fmt;
-use std::str::FromStr;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RateSample {
-    pub seq: u64,
-    pub prompt_tokens: usize,
-    pub completion_tokens: usize,
-    pub prefill_ms: f64,
-    pub decode_ms: f64,
-    pub expert_hit_rate: Option<f32>,
-    pub mtp_accepted: u32,
-    pub mtp_total: u32,
-    pub finish_reason: FinishReason,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinishReason {
-    Stop,
-    Length,
-    Cut,
-    ToolCalls,
-    Unknown,
-}
-
-impl FromStr for FinishReason {
-    type Err = std::convert::Infallible;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.trim().to_ascii_lowercase().as_str() {
-            "stop" | "eos" => Self::Stop,
-            "length" | "max_tokens" => Self::Length,
-            "cut" | "abort" | "cancelled" => Self::Cut,
-            "tool_calls" | "function_call" => Self::ToolCalls,
-            _ => Self::Unknown,
-        })
+pub async fn record_webhook(pool: &PgPool, ev: &WebhookEvent) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO webhook_events (id, tenant_id, payload, received_at) VALUES ($1, $2, $3, now()) ON CONFLICT (id) DO UPDATE SET retry_count = webhook_events.retry_count + 1")
+        .bind(&ev.id).bind(&ev.tenant_id).bind(&ev.payload)
+        .execute(&mut *tx).await?;
+    let rows = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM webhook_events WHERE tenant_id = $1 AND status = 'pending' FOR UPDATE"
+    ).bind(&ev.tenant_id).fetch_one(&mut *tx).await?;
+    if rows > 500 {
+        return Err(ApiError::Backpressure(ev.tenant_id.clone()));
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseError {
-    pub line: usize,
-    pub reason: String,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}: {}", self.line, self.reason)
-    }
-}
-
-impl std::error::Error for ParseError {}
-
-/// Parses key=value summary lines emitted by an inference server log.
-/// Example:
-/// `prompt=486 tok -> 121 tok in 3.22 s, decode 37.6 tok/s, prefill 143.9 tok/s, expert hit rate 66.4%, MTP drafts accepted 56/80 (70.0%), finish=stop`
-pub fn parse_kv_metrics(input: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for token in input.split(|c: char| c == ',' || c.is_whitespace()) {
-        if let Some((k, v)) = token.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"');
-            if !key.is_empty() && !val.is_empty() {
-                map.insert(key, val.to_string());
-            }
-        }
-    }
-    map
-}
-
-pub fn rolling_percentile(values: &[f64], quantile: f64) -> Option<f64> {
-    if values.is_empty() || !quantile.is_finite() {
-        return None;
-    }
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if sorted.is_empty() {
-        return None;
-    }
-    sorted.sort_by(f64::total_cmp);
-    let q = quantile.clamp(0.0, 1.0);
-    let rank = q * (sorted.len() - 1) as f64;
-    let lo = rank.floor() as usize;
-    let hi = rank.ceil() as usize;
-    if lo == hi {
-        Some(sorted[lo])
-    } else {
-        let frac = rank - lo as f64;
-        Some(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
-    }
-}
-
-pub fn summarize_latency_window(samples: &[RateSample]) -> String {
-    let mut decode_rates = Vec::with_capacity(samples.len());
-    let mut hit_rates = Vec::new();
-    let mut mtp_ok: u64 = 0;
-    let mut mtp_all: u64 = 0;
-
-    for s in samples {
-        if s.decode_ms > 0.0 && s.completion_tokens > 0 {
-            decode_rates.push(s.completion_tokens as f64 / (s.decode_ms / 1000.0));
-        }
-        if let Some(hr) = s.expert_hit_rate {
-            hit_rates.push(hr as f64);
-        }
-        mtp_ok += s.mtp_accepted as u64;
-        mtp_all += s.mtp_total as u64;
-    }
-
-    let p50 = rolling_percentile(&decode_rates, 0.50).unwrap_or(0.0);
-    let p95 = rolling_percentile(&decode_rates, 0.95).unwrap_or(0.0);
-    let mean_hr = if hit_rates.is_empty() {
-        0.0
-    } else {
-        hit_rates.iter().sum::<f64>() / hit_rates.len() as f64
-    };
-    let mtp_pct = if mtp_all == 0 {
-        0.0
-    } else {
-        (mtp_ok as f64 / mtp_all as f64) * 100.0
-    };
-
-    format!(
-        "decode p50={p50:.1} p95={p95:.1} tok/s | expert_hit={mean_hr:.1}% | mtp_accept={mtp_pct:.1}% ({mtp_ok}/{mtp_all})"
-    )
+    tx.commit().await?;
+    Ok(true)
 }
 ```
 
-Code Review Notes:
-- In `parse_kv_metrics`, splitting on commas and whitespace breaks quoted values containing spaces (e.g., `model="Qwen 4 35B"`). A small state-machine scanner tracking `in_quotes` would preserve them without pulling in a regex crate.
-- In `rolling_percentile`, `f64::total_cmp` correctly avoids panics if NaN were present, and filtering `!v.is_finite()` up front is even cleaner. Consider returning `Result<Option<f64>, ParseError>` if callers should treat negative latencies as invalid data rather than silently ignoring them.
-- `summarize_latency_window` computes weighted MTP acceptance (`sum(accepted) / sum(total)`), which is statistically sound—unlike averaging per-request percentages where a 1-token request would weigh the same as a 2,000-token coding response.
+Explain why this deadlocks under concurrent retries and give the minimal SQL + Rust fix keeping idempotency.
+
+Assistant: The deadlock comes from two interacting anti-patterns inside the same transaction:
+1. `SELECT ... FOR UPDATE` on a broad predicate (`tenant_id = $1 AND status = 'pending'`) acquires row-level exclusive locks in arbitrary index/heap scan order across up to 500+ rows. Two concurrent webhooks for the same tenant insert different rows, then scan and lock overlapping pending rows in opposite orders -> `40P01`.
+2. Using `FOR UPDATE` solely to count backlog rows serializes the entire tenant queue and holds row locks until commit.
+
+Tool call:
+```json
+{"tool": "run_shell", "arguments": {"command": "psql -X -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM webhook_events WHERE tenant_id='acme_eu' AND status='pending';\""}}
+```
+
+Tool result:
+```text
+Aggregate  (cost=18422.10..18422.11 rows=1 width=8) (actual time=312.441..312.442 rows=1 loops=1)
+  Buffers: shared hit=1420 read=9812
+  ->  Seq Scan on webhook_events  (cost=0.00..18418.90 rows=1280 width=0) (actual time=0.812..311.904 rows=418 loops=1)
+        Filter: ((tenant_id = 'acme_eu'::text) AND (status = 'pending'::text))
+        Rows Removed by Filter: 492811
+Planning Time: 0.312 ms
+Execution Time: 312.509 ms
+```
+
+Also note the missing partial index: PostgreSQL is doing a 493k-row sequential scan on every webhook! Let's inspect the Python async worker that drains `webhook_events` before writing the migration and patch.
+
+```python
+import asyncio
+import time
+from dataclasses import dataclass
+from typing import AsyncIterator
+
+@dataclass(slots=True)
+class DeliveryAttempt:
+    event_id: str
+    tenant_id: str
+    attempt: int
+    endpoint: str
+    body_bytes: bytes
+
+async def drain_batch(conn, batch_size: int = 64) -> list[DeliveryAttempt]:
+    rows = await conn.fetch(
+        """
+        WITH claimed AS (
+            SELECT id FROM webhook_events
+            WHERE status = 'pending' AND next_attempt_at <= now()
+            ORDER BY received_at ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT $1
+        )
+        UPDATE webhook_events w
+        SET status = 'in_flight', claimed_at = now()
+        FROM claimed
+        WHERE w.id = claimed.id
+        RETURNING w.id, w.tenant_id, w.retry_count, w.endpoint, w.payload
+        """,
+        batch_size,
+    )
+    return [DeliveryAttempt(r["id"], r["tenant_id"], r["retry_count"], r["endpoint"], r["payload"]) for r in rows]
+```
+
+Proposed unified diff for the Rust ingestor:
+```diff
+--- a/services/orders-api/src/webhook.rs
++++ b/services/orders-api/src/webhook.rs
+@@ -12,13 +12,14 @@ pub async fn record_webhook(pool: &PgPool, ev: &WebhookEvent) -> Result<bool, Ap
+-    let rows = sqlx::query_scalar::<_, i64>(
+-        "SELECT count(*) FROM webhook_events WHERE tenant_id = $1 AND status = 'pending' FOR UPDATE"
+-    ).bind(&ev.tenant_id).fetch_one(&mut *tx).await?;
++    let rows = sqlx::query_scalar::<_, i64>(
++        "SELECT count(*) FROM (SELECT 1 FROM webhook_events WHERE tenant_id = $1 AND status = 'pending' LIMIT 501) s"
++    ).bind(&ev.tenant_id).fetch_one(&mut *tx).await?;
+```
+
+And the online migration and verification check:
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_webhook_events_tenant_pending
+    ON webhook_events (tenant_id, received_at)
+    WHERE status = 'pending';
+
+-- Verify index-only scan after ANALYZE webhook_events:
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*) FROM (
+    SELECT 1 FROM webhook_events
+    WHERE tenant_id = 'acme_eu' AND status = 'pending'
+    LIMIT 501
+) bounded;
+```
+
+In addition, add a per-tenant `pg_try_advisory_xact_lock(hashtextextended($1, 0))` only if strict 500-row hard capping is required; otherwise MVCC snapshot reads with `LIMIT 501` give lock-free backpressure with < 1ms P99 and zero `40P01` retries.
+
+User: That eliminated the deadlocks and dropped P99 back to 19ms. Next task: our TypeScript dashboard streams live SSE metrics from the same service, and users report flickering sparklines and stale totals when switching tabs. Here is the React hook and a snippet of the server SSE payload:
+
+```tsx
+import { useEffect, useRef, useState } from "react";
+
+export interface TelemetryPoint {
+  ts: number;
+  p50Ms: number;
+  p99Ms: number;
+  inFlight: number;
+  errorRate: number;
+}
+
+export function useTelemetryStream(tenantId: string, windowSize = 120) {
+  const [points, setPoints] = useState<TelemetryPoint[]>([]);
+  const [connected, setConnected] = useState(false);
+  const bufRef = useRef<TelemetryPoint[]>([]);
+
+  useEffect(() => {
+    const es = new EventSource(`/api/v1/telemetry/stream?tenant=${encodeURIComponent(tenantId)}`);
+    es.onopen = () => setConnected(true);
+    es.onerror = () => setConnected(false);
+    es.onmessage = (evt) => {
+      const sample: TelemetryPoint = JSON.parse(evt.data);
+      bufRef.current = [...bufRef.current.slice(-(windowSize - 1)), sample];
+      setPoints(bufRef.current);
+    };
+    return () => {
+      es.close();
+      setConnected(false);
+    };
+  }, [tenantId, windowSize]);
+
+  return { points, connected };
+}
+```
+
+Linux / Nginx reverse-proxy config sitting in front of SSE:
+```nginx
+location /api/v1/telemetry/stream {
+    proxy_pass http://orders_upstream;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+    add_header X-Accel-Buffering no;
+}
+```
+
+Diagnose three bugs in `useTelemetryStream` (hint: tenant switch, out-of-order/duplicate frames, and tab visibility throttling) and also estimate the steady-state memory footprint if 15,000 tenants each emit a 180-byte event every 2 seconds across a 10-minute ring buffer.
+
+Assistant:
+### 1. Frontend Hook Bugs
+- **Tenant bleed-through**: When `tenantId` changes, `useEffect` closes the old `EventSource` and opens a new one, but `bufRef.current` is never cleared! For the first tick of the new tenant, `points` mixes the old tenant's tail with the new tenant's first sample. Reset `bufRef.current = []` and `setPoints([])` at the start of the effect.
+- **Unvalidated / out-of-order frames & JSON throws**: `JSON.parse(evt.data)` inside `onmessage` can throw on partial proxy errors or heartbeat comments; furthermore, after an automatic `EventSource` reconnect with `Last-Event-ID`, replayed events can duplicate or arrive with `sample.ts <= last.ts`. Guard parsing in `try/catch`, validate finite numbers, and deduplicate monotonically by `ts`.
+- **Background-tab burst redraws**: Browsers throttle `requestAnimationFrame` and timers in hidden tabs while still queuing network events. When the user focuses the tab, dozens of `setPoints` calls flush back-to-back, causing flicker. Batch updates via `requestAnimationFrame` (or a 250ms coalesce timer) so React commits at most once per paint frame.
+
+### 2. Capacity Math
+- Events per tenant over 10 minutes (600 s) at 1 event / 2 s = `300` samples.
+- Raw payload across 15,000 tenants: `15,000 * 300 * 180 B = 810,000,000 B` (~772.5 MiB).
+- With fixed-layout struct storage in Rust/C (`5 * 8 = 40 B` per `TelemetryPoint` instead of JSON text): `15,000 * 300 * 40 B = 180,000,000 B` (~171.7 MiB) plus ~2–4 MiB of hash table overhead — comfortably under 200 MiB total.
 
 ---
 
-# Section 3: Python Data Engineering, PyTorch & SQL Query Analysis
+User: Now let's investigate a separate systems problem in our Go storage node and C++ SIMD checksum library. Under heavy compaction, the Go process's RSS climbs past its 8 GiB cgroup limit and gets OOM-killed (`exit code 137`), even though `go tool pprof` shows only 2.1 GiB of live heap! Here are the kernel logs, Go worker code, and C CRC32C helper:
+
+```text
+[482911.402114] memory: usage 8388608kB, limit 8388608kB, failcnt 4821
+[482911.402189] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=storage-node.slice,mems_allowed=0
+[482911.402240] Out of memory: Killed process 89214 (storage-node) total-vm:14820912kB, anon-rss:7912448kB, file-rss:394120kB
+```
+
+```go
+package compact
+
+import (
+	"context"
+	"fmt"
+	"sync"
+)
+
+type Segment struct {
+	ID   uint64
+	Data []byte
+}
+
+func CompactParallel(ctx context.Context, segs []Segment, workers int, compress func([]byte) ([]byte, error)) ([][]byte, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(segs))
+	results := make([][]byte, len(segs))
+	errs := make(chan error, workers)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				out, err := compress(segs[idx].Data)
+				if err != nil {
+					errs <- fmt.Errorf("segment %d: %w", segs[idx].ID, err)
+					cancel()
+					return
+				}
+				results[idx] = out
+			}
+		}()
+	}
+
+	for i := range segs {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	close(errs)
+	if err, ok := <-errs; ok {
+		return nil, err
+	}
+	return results, nil
+}
+```
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} ScratchBuffer;
+
+int compress_block_cgo(const uint8_t *in, size_t in_len, uint8_t **out_ptr, size_t *out_len) {
+    if (!in || !out_ptr || !out_len) return -1;
+    size_t bound = in_len + (in_len >> 4) + 64;
+    uint8_t *dst = (uint8_t *)malloc(bound);
+    if (!dst) return -2;
+    /* Simplified RLE/framing stub representing native zstd/lz4 compressor */
+    memcpy(dst, in, in_len);
+    *out_ptr = dst;
+    *out_len = in_len;
+    return 0;
+}
+```
+
+Why is `anon-rss` 7.9 GiB when Go's heap profile shows only 2.1 GiB, what hidden bug exists in `CompactParallel` if `workers == 0` or `compress` fails across multiple goroutines, and how should we fix memory retention and concurrency?
+
+Assistant:
+### 1. Why `anon-rss` Is 7.9 GiB vs 2.1 GiB Go Heap
+1. **Cgo/glibc off-heap memory is invisible to Go's heap profiler**: `compress_block_cgo` calls `malloc(bound)` on the C heap! If the Go wrapper forgets `C.free(unsafe.Pointer(outPtr))` after copying into a Go `[]byte`, or if glibc's per-thread `malloc` arenas (`MALLOC_ARENA_MAX` defaults to `8 * cores` on 64-bit Linux) retain freed multi-megabyte chunks across dozens of cgo OS threads without calling `malloc_trim(0)`, `anon-rss` balloons to 8 GiB while `pprof` sees only Go-managed spans.
+2. **Go GC hysteresis + `GOMEMLIMIT` absent**: Without `GOMEMLIMIT=6400MiB` (roughly 80% of the 8 GiB cgroup), Go's default `GOGC=100` lets heap double during bursts, and `madvise(MADV_FREE)` pages on older kernels or fragmented spans keep RSS elevated until memory pressure forces reclamation — which in a tight cgroup triggers the OOM killer first.
+3. **Peak buffering in `CompactParallel`**: `results` holds ALL compressed segments simultaneously in memory alongside ALL uncompressed `segs[i].Data` slices. If `segs` totals 3 GiB, peak live bytes across Go + Cgo easily reaches 6–9 GiB.
+
+### 2. Concurrency Bugs in `CompactParallel`
+- If `workers <= 0`, zero workers spawn, `wg.Wait()` returns immediately, and `CompactParallel` silently returns a slice of `nil` buffers with `err == nil`! Clamp `workers = max(1, workers)`.
+- `select { case <-ctx.Done(): ... default: }` checks cancellation only before `compress`, not while enqueueing `jobs <- i`, though `jobs` is pre-sized to `len(segs)`. More importantly, `segs[idx].Data` isn't cleared after compression, pinning input slices until the entire batch finishes.
+- Stream outputs directly to an `io.Writer` or channel with bounded concurrency (`semaphore`) and reuse a pooled `[]byte` / C scratch buffer (`sync.Pool` or Go-side destination buffer passed into Cgo so C never calls `malloc` per block).
+
+---
+
+User: Let's switch gears to distributed consensus & Kubernetes deployment reliability. We're rolling out a 3-node Raft metadata cluster on Kubernetes and observing leader elections every 40–90 seconds under moderate disk I/O. Below are the StatefulSet manifest, Raft config, and Prometheus alerts:
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: meta-raft
+  namespace: storage-prod
+spec:
+  serviceName: meta-raft-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: meta-raft
+  template:
+    metadata:
+      labels:
+        app: meta-raft
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: raftd
+          image: registry.internal/meta-raft:2.4.1
+          args:
+            - "--heartbeat-interval=50ms"
+            - "--election-timeout=250ms"
+            - "--snapshot-interval=30s"
+            - "--wal-fsync=always"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+          volumeMounts:
+            - name: wal
+              mountPath: /var/lib/raft
+  volumeClaimTemplates:
+    - metadata:
+        name: wal
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3-standard
+        resources:
+          requests:
+            storage: 50Gi
+```
+
+```promql
+# Alert firing repeatedly
+histogram_quantile(0.99, sum(rate(raft_wal_fsync_duration_seconds_bucket[5m])) by (le, pod)) > 0.15
+increase(raft_leader_changes_total[10m]) > 2
+rate(container_cpu_cfs_throttled_seconds_total{container="raftd"}[5m]) > 0.25
+```
+
+Analyze the root cause from those three signals and give concrete configuration values plus the mathematical relationship between heartbeat interval, fsync latency, and election timeout.
+
+Assistant:
+### Root Cause Analysis
+All three metrics tell one unified story:
+1. **CFS CPU Throttling (`limits.cpu: 1000m`)**: Kubernetes translates `1000m` into a 100ms CFS quota period (`100ms / 100ms`). When `raftd` triggers a snapshot every 30s (compressing & serializing state while serving RPCs across multiple goroutines), it burns its 100ms CPU quota in ~20ms of wall time across 4 cores and is then **frozen by the Linux CFS scheduler for the remaining 80ms** — multiple periods in a row!
+2. **WAL `fsync` spikes (`p99 > 150ms`) on `gp3-standard` EBS**: Network-attached storage plus snapshot disk writes saturate IOPS/throughput, stalling WAL appends past 150ms.
+3. **Hair-trigger `election-timeout=250ms`**: A single 150ms `fsync` plus one 100ms CFS throttle window exceeds 250ms. Followers miss 3–5 heartbeats, increment their term, and start a leader election storm.
+4. **Too-short `terminationGracePeriodSeconds: 15`**: During rolling upgrades, a leader may get `SIGKILL`ed before leadership transfer (`TransferLeader`) and snapshot flush finish.
+
+### Tuning Rules & Concrete Fixes
+Let $T_{\text{rtt}}$ be network round-trip time, $T_{\text{fsync,p99}}$ be P99 WAL fsync latency, and $T_{\text{hb}}$ be heartbeat interval. Raft requires:
+$$T_{\text{rtt}} \ll T_{\text{hb}} \ll T_{\text{election}} \ll \text{MTBF}$$
+Practically, size $T_{\text{election}} \ge 10 \cdot T_{\text{hb}}$ and $T_{\text{election}} \ge 4 \cdot T_{\text{fsync,p99}}$:
+- Remove `limits.cpu` (keep `requests.cpu: "2000m"` so the pod gets guaranteed shares without artificial CFS freezes; keep `limits.memory == requests.memory: "4Gi"` for Guaranteed/Burstable stability).
+- Set `--heartbeat-interval=100ms`, `--election-timeout=1000ms` (randomized `[1000ms, 2000ms]`), and `--snapshot-interval=5m` (or entry-count based, e.g., every 100,000 log entries, rate-limited so compaction doesn't starve WAL writes).
+- Separate WAL onto a dedicated low-latency NVMe / provisioned-IOPS volume (`io2` or local NVMe with node anti-affinity) and set `topologySpreadConstraints` across availability zones.
+- Raise `terminationGracePeriodSeconds: 60` and add a `PodDisruptionBudget` with `minAvailable: 2`.
+
+---
+
+User: Next, please review a Python ML & data-pipeline module we're using for hybrid RAG retrieval and reranking. It's giving inconsistent relevance scores across batches and occasionally returning `NaN` in cosine similarity when a document chunk is empty or all-punctuation. Here's the code:
 
 ```python
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Sequence
-
-import torch
-import torch.nn.functional as F
+from typing import Sequence
+import numpy as np
 
 
 @dataclass(frozen=True)
-class RouterDiagnostics:
-    active_experts: int
-    total_experts: int
-    entropy_nats: float
-    gini_load: float
-    top_k_mass: float
+class ChunkHit:
+    doc_id: str
+    chunk_idx: int
+    bm25_score: float
+    dense_score: float
+    fused_score: float
 
 
-def compute_router_diagnostics(
-    router_logits: torch.Tensor,
-    top_k: int = 8,
-) -> RouterDiagnostics:
-    """Measure load balance and routing sparsity for a Mixture-of-Experts layer.
+def reciprocal_rank_fusion(
+    lexical_ranks: Sequence[tuple[str, int, float]],
+    dense_ranks: Sequence[tuple[str, int, float]],
+    k: int = 60,
+    alpha: float = 0.5,
+) -> list[ChunkHit]:
+    """Fuse lexical (BM25) and dense vector rankings via weighted RRF."""
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
 
-    Args:
-        router_logits: Tensor of shape (num_tokens, num_experts).
-        top_k: Number of experts selected per token.
-    """
-    if router_logits.ndim != 2:
-        raise ValueError(f"Expected 2D logits, got shape {tuple(router_logits.shape)}")
+    lex_sorted = sorted(lexical_ranks, key=lambda x: (-x[2], x[0], x[1]))
+    den_sorted = sorted(dense_ranks, key=lambda x: (-x[2], x[0], x[1]))
 
-    num_tokens, num_experts = router_logits.shape
-    probs = F.softmax(router_logits.float(), dim=-1)
-    topk_vals, topk_idx = torch.topk(probs, k=min(top_k, num_experts), dim=-1)
+    scores: dict[tuple[str, int], list[float]] = {}
+    for rank, (doc_id, chunk_idx, bm25) in enumerate(lex_sorted, start=1):
+        entry = scores.setdefault((doc_id, chunk_idx), [0.0, 0.0, 0.0])
+        entry[0] = bm25
+        entry[2] += (1.0 - alpha) / (k + rank)
 
-    counts = torch.bincount(topk_idx.reshape(-1), minlength=num_experts).float()
-    total_assignments = float(counts.sum().item())
-    if total_assignments == 0.0:
-        return RouterDiagnostics(0, num_experts, 0.0, 0.0, 0.0)
+    for rank, (doc_id, chunk_idx, dense) in enumerate(den_sorted, start=1):
+        entry = scores.setdefault((doc_id, chunk_idx), [0.0, 0.0, 0.0])
+        entry[1] = dense
+        entry[2] += alpha / (k + rank)
 
-    dist = counts / total_assignments
-    nonzero = dist[dist > 0]
-    entropy = float(-(nonzero * nonzero.log()).sum().item())
-
-    sorted_dist, _ = torch.sort(dist)
-    index = torch.arange(1, num_experts + 1, device=dist.device, dtype=dist.dtype)
-    gini = float(((2.0 * index - num_experts - 1.0) * sorted_dist).sum().item() / num_experts)
-    top_k_mass = float(topk_vals.sum(dim=-1).mean().item())
-
-    return RouterDiagnostics(
-        active_experts=int((counts > 0).sum().item()),
-        total_experts=num_experts,
-        entropy_nats=round(entropy, 4),
-        gini_load=round(max(0.0, min(1.0, gini)), 4),
-        top_k_mass=round(top_k_mass, 4),
-    )
+    hits = [
+        ChunkHit(doc_id=doc_id, chunk_idx=chunk_idx, bm25_score=v[0], dense_score=v[1], fused_score=v[2])
+        for (doc_id, chunk_idx), v in scores.items()
+    ]
+    hits.sort(key=lambda h: (-h.fused_score, -h.dense_score, h.doc_id, h.chunk_idx))
+    return hits
 
 
-def cosine_warmup_lr(
-    step: int,
-    warmup_steps: int,
-    total_steps: int,
-    max_lr: float,
-    min_lr_ratio: float = 0.1,
-) -> float:
-    if step < 0:
-        raise ValueError("step must be non-negative")
-    if step < warmup_steps:
-        return max_lr * (step + 1) / max(1, warmup_steps)
-    if step >= total_steps:
-        return max_lr * min_lr_ratio
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return max_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+def batch_cosine_similarity(query: np.ndarray, corpus: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    """Compute cosine similarity between query (D,) and corpus (N, D) safely."""
+    q = np.asarray(query, dtype=np.float32)
+    c = np.asarray(corpus, dtype=np.float32)
+    if q.ndim != 1 or c.ndim != 2 or c.shape[1] != q.shape[0]:
+        raise ValueError(f"Shape mismatch: query {q.shape} vs corpus {c.shape}")
+
+    q_norm = float(np.linalg.norm(q))
+    if not math.isfinite(q_norm) or q_norm <= eps:
+        return np.zeros(c.shape[0], dtype=np.float32)
+
+    c_norms = np.linalg.norm(c, axis=1)
+    safe_norms = np.where(np.isfinite(c_norms) & (c_norms > eps), c_norms, 1.0)
+    dots = c @ q
+    sims = np.where(np.isfinite(c_norms) & (c_norms > eps), dots / (safe_norms * q_norm), 0.0)
+    return np.clip(sims, -1.0, 1.0).astype(np.float32)
 ```
 
-PostgreSQL Schema & Performance Query:
+Identify subtle numerical or ranking flaws in the code above and suggest how to benchmark query throughput honestly across skewed document lengths.
+
+Assistant:
+1. **`NaN` propagation in `dots` before `np.where`**: If any row of `corpus` contains `NaN` or `Inf` (for example from FP16 overflow during embedding quantization), `c_norms` is non-finite, so `safe_norms` becomes `1.0`, **but** `dots / (safe_norms * q_norm)` is still evaluated eagerly by NumPy for all elements before `np.where` masks it (raising runtime warnings), and if a single element in `q` is `NaN`, `q_norm` catches it, whereas an `Inf` in `c` with `0.0` in `q` yields `NaN` inside `c @ q`. Sanitize non-finite rows with `np.all(np.isfinite(c), axis=1)` and replace invalid rows before multiplying, or accumulate in `float64` when `D >= 1536` to avoid FP32 catastrophic cancellation.
+2. **Duplicate `(doc_id, chunk_idx)` entries in `reciprocal_rank_fusion`**: If a caller passes duplicate chunk IDs in `dense_ranks` (e.g., from multi-vector late interaction or overlapping HNSW shards), the loop adds `alpha / (k + rank)` *multiple times* to the same chunk, artificially inflating its fused score! Deduplicate each input list keeping the highest score per `(doc_id, chunk_idx)` before assigning ranks.
+3. **Deterministic tie-breaking & calibration**: Notice the tuple sort key `(-x[2], x[0], x[1])` is already deterministic when scores tie — good! For honest retrieval benchmarking across skewed document lengths, stratify test queries by token length (`short: 5-15 tok`, `medium: 40-120 tok`, `long: 500+ tok`), disable OS page-cache cheating on cold-index tests, warm up BLAS/SIMD threads first, and report median (`p50`) + `p95`/`p99` latency alongside Recall@10 and NDCG@10.
+
+---
+
+User: I also need a quick security audit of our multi-tenant file-export endpoint and JWT session middleware. Here is the Express/TypeScript handler and an example SQL query:
+
+```ts
+import path from "node:path";
+import fs from "node:fs/promises";
+import crypto from "node:crypto";
+import type { Request, Response } from "express";
+
+const EXPORT_ROOT = "/srv/exports";
+
+export async function downloadExport(req: Request, res: Response) {
+  const tenantId = req.user?.tenantId;
+  const requested = String(req.query.file ?? "");
+  if (!tenantId || !requested) {
+    return res.status(400).json({ error: "missing tenant or file" });
+  }
+  const tenantDir = path.resolve(EXPORT_ROOT, tenantId);
+  const resolved = path.resolve(tenantDir, requested);
+  if (!resolved.startsWith(tenantDir)) {
+    return res.status(403).json({ error: "forbidden" });
+  }
+  const stat = await fs.stat(resolved);
+  res.setHeader("Content-Length", String(stat.size));
+  res.setHeader("Content-Type", "application/octet-stream");
+  const data = await fs.readFile(resolved);
+  return res.send(data);
+}
+
+export function verifyWebhookSignature(secret: string, rawBody: Buffer, headerSig: string): boolean {
+  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  return expected === headerSig;
+}
+```
+
+List every vulnerability in those two functions, ranked by severity, with exact attack inputs and concrete fixes.
+
+Assistant:
+1. **[Critical] Prefix-boundary path traversal (`!resolved.startsWith(tenantDir)`)**:
+   - Because `tenantDir` lacks a trailing `path.sep` (`/`), if `tenantId = "acme"` (`tenantDir = "/srv/exports/acme"`) and an attacker sends `file=../acme_enterprise/payroll.csv`, `resolved` becomes `"/srv/exports/acme_enterprise/payroll.csv"`, which **starts with** `"/srv/exports/acme"`!
+   - **Fix**: Check `resolved.startsWith(tenantDir + path.sep)` (or compute `path.relative(tenantDir, resolved)` and reject empty, `..`, or `path.isAbsolute(rel)`), AND reject symlinks by resolving `fs.realpath(resolved)` and re-checking containment against `fs.realpath(tenantDir)`! Also validate `tenantId` against `/^[a-z0-9_-]{1,64}$/` so `tenantId` itself cannot escape `EXPORT_ROOT`.
+2. **[High] Unhandled `ENOENT` / `EISDIR` and full-file RAM buffering DoS**:
+   - `fs.stat(resolved)` throws an unhandled rejection on missing files (leaking stack traces or crashing older Node handlers), does not check `stat.isFile()`, and `fs.readFile(resolved)` buffers an arbitrarily huge export into V8 heap (instant OOM DoS under concurrent downloads).
+   - **Fix**: Open the file descriptor directly with `O_NOFOLLOW` where available, verify `fstat.isFile()`, stream via `createReadStream`, and set `Content-Disposition: attachment; filename="..."` with sanitized basename + `X-Content-Type-Options: nosniff`.
+3. **[Medium] Timing side-channel in `verifyWebhookSignature`**:
+   - String `===` short-circuits on the first mismatched byte.
+   - **Fix**: Decode both hex digests into equal-length `Buffer`s (checking length & valid hex first) and compare with `crypto.timingSafeEqual(expectedBuf, actualBuf)`. Also include a timestamp header and reject signatures older than 5 minutes to prevent replay attacks.
+
+---
+
+User: Now let's review a compact compiler / query-expression parser in Rust that evaluates filter predicates on streaming telemetry records (e.g. `latency_ms >= 250 && (region == "eu-west" || status != 200)`). We want zero allocations on the hot evaluation path after compilation, plus strict bounds against deeply nested inputs:
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compare { field: usize, op: CmpOp, literal: Value },
+}
+
+pub trait RecordView {
+    fn get_int(&self, field: usize) -> Option<i64>;
+    fn get_float(&self, field: usize) -> Option<f64>;
+    fn get_str(&self, field: usize) -> Option<&str>;
+    fn get_bool(&self, field: usize) -> Option<bool>;
+}
+
+pub fn eval_expr<R: RecordView>(expr: &Expr, rec: &R) -> bool {
+    match expr {
+        Expr::And(a, b) => eval_expr(a, rec) && eval_expr(b, rec),
+        Expr::Or(a, b) => eval_expr(a, rec) || eval_expr(b, rec),
+        Expr::Not(inner) => !eval_expr(inner, rec),
+        Expr::Compare { field, op, literal } => match literal {
+            Value::Int(rhs) => rec.get_int(*field).is_some_and(|lhs| cmp_ord(lhs.cmp(rhs), *op)),
+            Value::Float(rhs) => rec.get_float(*field).is_some_and(|lhs| {
+                lhs.partial_cmp(rhs).is_some_and(|ord| cmp_ord(ord, *op))
+            }),
+            Value::Str(rhs) => rec.get_str(*field).is_some_and(|lhs| cmp_ord(lhs.cmp(rhs.as_str()), *op)),
+            Value::Bool(rhs) => rec.get_bool(*field).is_some_and(|lhs| match op {
+                CmpOp::Eq => lhs == *rhs,
+                CmpOp::Ne => lhs != *rhs,
+                _ => false,
+            }),
+        },
+    }
+}
+
+fn cmp_ord(ord: std::cmp::Ordering, op: CmpOp) -> bool {
+    use std::cmp::Ordering::*;
+    match op {
+        CmpOp::Eq => ord == Equal,
+        CmpOp::Ne => ord != Equal,
+        CmpOp::Lt => ord == Less,
+        CmpOp::Le => ord != Greater,
+        CmpOp::Gt => ord == Greater,
+        CmpOp::Ge => ord != Less,
+    }
+}
+```
+
+How can we flatten `Expr` into a cache-friendly bytecode or index arena so deep user expressions never overflow the call stack and evaluate faster per record?
+
+Assistant:
+Replace recursive `Box<Expr>` trees with a flat `Vec<Instr>` post-order or jump-threaded bytecode (or a `Vec<Node>` indexed by `u32` with an explicit small evaluation stack `[bool; 64]`):
+- **Parse-time safety**: Enforce `MAX_DEPTH = 32` and `MAX_NODES = 256` during parsing so untrusted input cannot trigger stack overflow or quadratic CPU cost.
+- **Short-circuiting jump bytecode**: Emit `CmpInt { field, op, rhs }`, `JumpIfFalse(target)`, `JumpIfTrue(target)`, `Not`, `Halt`. Every instruction is 16–24 bytes in a contiguous slice, eliminating pointer chasing across heap-allocated `Box` nodes and keeping the entire filter hot in L1 cache.
+- **NaN semantics check**: Note that in `eval_expr`, `Float(NaN) != 1.0` returns `false` because `partial_cmp` yields `None`. Decide explicitly whether `NaN != x` should follow IEEE-754 (`true`) or SQL three-valued logic (`false`/unknown), and document it in tests.
+- **Numeric promotion**: If a user writes `latency_ms >= 250` (parsed as `Int(250)`) against a `Float` field, resolve the field's schema type at compile time and coerce `Int(250)` to `Float(250.0)` once during compilation rather than checking both types on every record.
+
+---
+
+User: Let's do a quantitative performance & architecture review of our hybrid GPU+CPU Mixture-of-Experts inference node before running an extended hardware sweep. Here are our measured telemetry snapshots across three workload profiles on an RTX 3060 12 GiB paired with a 6-core DDR4 desktop:
+
+| Workload | Prompt Tokens | Reply Tokens | Active Experts/Layer | Resident GPU Experts | Expert Hit Rate | Prefill (tok/s) | Decode (tok/s) | MTP Accept |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Short Q&A | 256 | 96 | 8 / 256 | 3,580 / 10,496 | 91.4% | 512.0 | 67.8 | 74.2% |
+| Agent Coding | 2,048 | 192 | 8 / 256 | 3,580 / 10,496 | 84.6% | 748.5 | 58.4 | 68.1% |
+| Long Diff Audit | 16,384 | 384 | 8 / 256 | 3,120 / 10,496 | 79.2% | 695.2 | 51.9 | 71.5% |
+
+Suppose a user has two hard operational constraints:
+1. Interactive prompt processing must stay at or above `500 tok/s` (`min_prefill = 500`), and any prefill speed above `500 tok/s` is treated as optional (tie-breaker only) so the optimizer maximizes steady-state decode throughput.
+2. Desktop responsiveness requires leaving at least `1,024 MiB` of VRAM headroom so the compositor and browser never stutter or trigger CUDA OOM during multi-chunk prefill.
+
+Let's model the trade-off between prefill chunk size $C$, prefill scratch VRAM $V_{\text{scratch}}(C)$, GPU-resident expert count $E(C)$, and decode latency per token $t_{\text{dec}}$:
+
+$$V_{\text{experts}}(C) = V_{\text{budget}} - V_{\text{weights}} - V_{\text{KV}}(L, q) - V_{\text{scratch}}(C)$$
+
+$$t_{\text{dec}} \approx t_{\text{dense}} + t_{\text{attn}}(L, \text{host}) + \sum_{\ell=1}^{N} \left[ h_\ell(E) \cdot t_{\text{gpu\_exp}} + (1 - h_\ell(E)) \cdot t_{\text{cpu\_exp}} \right]$$
+
+For a single 12 GiB card where each MoE expert occupies ~1.82 MiB in Q4_K, cutting prefill chunk $C$ from `2048` (`624 MiB` scratch) to `1280` (`~410 MiB` scratch) recovers ~214 MiB of VRAM — enough for ~117 additional hot experts on GPU. Whether those 117 experts raise decode speed more than the extra chunk passes slow prefill depends on the slope of the Zipfian expert-frequency tail $h'(E)$ and whether prefill stays above the 500 tok/s floor!
+
+Furthermore, consider speculative decoding with $k$ drafted tokens per verification step and per-token acceptance rate $\alpha$:
+- Expected tokens emitted per verification step: $E[\text{tok}] = \frac{1 - \alpha^{k+1}}{1 - \alpha}$.
+- Verification cost on a partially offloaded MoE model grows with the **union** of experts routed across all $k + 1$ candidate positions in the verification batch! If token $t$ activates 8 experts and token $t+1$ activates 8 experts with overlap $\rho \in [0, 1]$, verifying $k = 1$ draft activates $8(2 - \rho)$ unique experts; verifying $k = 3$ drafts activates up to $8(1 + 3(1 - \rho))$ unique experts, dramatically increasing CPU expert misses per step whenever $(1 - h)$ is non-trivial!
+- Therefore:
+  - When KV cache moves to pinned host RAM (`--kv-host all`), recovering e.g. 720–1,440 MiB of VRAM adds 400–800 extra GPU-resident experts, pushing $h(E)$ higher — which can shift the optimal draft count from $k=1$ to $k=2$ even though $k=2$ lost under GPU-resident KV!
+  - That coupling between `(kv_host, chunk, mtp_drafts)` means pure single-variable greedy search can get trapped in a local optimum unless it jointly explores top placements with draft counts and refines intermediate chunks around constraint boundaries.
+
+---
+
+User: Let's inspect one more real-world troubleshooting case: a multi-stage Dockerfile and systemd service for running an offline telemetry collector on edge Linux boxes (ARM64 + x86_64) with read-only rootfs and bounded journald disk usage:
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+FROM rust:1.88-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
+COPY src ./src
+RUN touch src/main.rs && cargo build --release --locked
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/target/release/edge-collector /usr/local/bin/edge-collector
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/edge-collector"]
+```
+
+```ini
+[Unit]
+Description=Edge Telemetry Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/edge-collector --config /etc/edge/collector.toml
+Restart=on-failure
+RestartSec=3s
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=80%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/edge-collector
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Spot the two subtle operational issues in that `Dockerfile` and systemd unit, and explain how to verify them before deploying to 400 remote devices.
+
+Assistant:
+1. **`StartLimitIntervalSec` / `StartLimitBurst` are in the wrong systemd section**: In systemd, `StartLimitIntervalSec=` and `StartLimitBurst=` belong under `[Unit]`, **not** `[Service]`! Placing them under `[Service]` causes systemd to ignore them with a warning in `systemd-analyze verify`, leaving the unit with default restart-rate limits (5 restarts in 10s, which won't even trip with `RestartSec=3s`!).
+2. **`Type=notify` requires explicit `sd_notify("READY=1")`**: Unless `edge-collector` sends `READY=1` over `$NOTIFY_SOCKET` before `TimeoutStartSec` (90s default), systemd treats startup as failed and enters a restart loop. If the binary doesn't implement `sd_notify`, use `Type=simple` (or `Type=exec`) instead.
+3. **Dockerfile cache & reproducibility detail**: Using `rust:1.88-bookworm` without pinning the digest works for builds, and `touch src/main.rs` avoids stale mtimes, but if `Cargo.toml` has `[[bin]]` or workspace members or `build.rs`, the dummy `src/main.rs` pre-build fails or invalidates cache. Also verify the linked `glibc` version in `rust:1.88-bookworm` matches `distroless/cc-debian12` (both Debian 12 / glibc 2.36 — compatible) and run `systemd-analyze verify` + `systemd-analyze security edge-collector.service` in CI before fleet rollout.
+
+---
+
+User: Now review a real-world database & financial ledger reconciliation problem. Our multi-currency billing engine computes invoice settlements in PostgreSQL and exports daily audit CSVs. Accountants flagged occasional 1-cent rounding drift between the line-item sum and the invoice total when percentage discounts and regional VAT apply across multiple lines. Here is the SQL schema and Python reconciliation verifier:
 
 ```sql
-CREATE TABLE inference_requests (
-    id              BIGSERIAL PRIMARY KEY,
-    started_at      TIMESTAMPTZ NOT NULL,
-    model_alias     TEXT NOT NULL,
-    profile_name    TEXT NOT NULL,
-    prompt_tokens   INTEGER NOT NULL CHECK (prompt_tokens >= 0),
-    cached_tokens   INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
-    output_tokens   INTEGER NOT NULL CHECK (output_tokens >= 0),
-    prefill_tok_s   DOUBLE PRECISION,
-    decode_tok_s    DOUBLE PRECISION,
-    expert_hit_pct  REAL,
-    mtp_accepted    INTEGER NOT NULL DEFAULT 0,
-    mtp_total       INTEGER NOT NULL DEFAULT 0,
-    finish_reason   TEXT NOT NULL
+CREATE TABLE invoices (
+    invoice_id       UUID PRIMARY KEY,
+    account_id       UUID NOT NULL,
+    currency_code    CHAR(3) NOT NULL,
+    tax_rate_bps     INTEGER NOT NULL CHECK (tax_rate_bps BETWEEN 0 AND 5000),
+    discount_bps     INTEGER NOT NULL DEFAULT 0 CHECK (discount_bps BETWEEN 0 AND 10000),
+    status           TEXT NOT NULL CHECK (status IN ('draft', 'issued', 'paid', 'void')),
+    issued_at        TIMESTAMPTZ
 );
 
-CREATE INDEX idx_inf_req_model_time
-    ON inference_requests (model_alias, started_at DESC)
-    INCLUDE (decode_tok_s, expert_hit_pct, output_tokens);
+CREATE TABLE invoice_lines (
+    line_id          BIGSERIAL PRIMARY KEY,
+    invoice_id       UUID NOT NULL REFERENCES invoices(invoice_id) ON DELETE CASCADE,
+    sku              TEXT NOT NULL,
+    quantity         INTEGER NOT NULL CHECK (quantity > 0),
+    unit_minor       BIGINT NOT NULL CHECK (unit_minor >= 0),
+    taxable          BOOLEAN NOT NULL DEFAULT TRUE
+);
 
-WITH hourly AS (
+WITH line_calc AS (
     SELECT
-        date_trunc('hour', started_at) AS bucket,
-        profile_name,
-        count(*) AS req_count,
-        sum(output_tokens) AS total_out_tok,
-        percentile_cont(0.5) WITHIN GROUP (ORDER BY decode_tok_s) AS p50_decode,
-        percentile_cont(0.95) WITHIN GROUP (ORDER BY decode_tok_s) AS p95_decode,
-        avg(expert_hit_pct) AS avg_hit_pct,
-        CASE
-            WHEN sum(mtp_total) > 0
-                THEN round((100.0 * sum(mtp_accepted)::numeric / sum(mtp_total)), 1)
-            ELSE NULL
-        END AS mtp_accept_pct
-    FROM inference_requests
-    WHERE started_at >= now() - interval '7 days'
-      AND output_tokens >= 32
-      AND finish_reason IN ('stop', 'length', 'tool_calls')
-    GROUP BY 1, 2
+        l.invoice_id,
+        l.line_id,
+        l.quantity * l.unit_minor AS gross_minor,
+        ROUND((l.quantity * l.unit_minor)::numeric * i.discount_bps / 10000.0) AS disc_minor,
+        l.taxable,
+        i.tax_rate_bps
+    FROM invoice_lines l
+    JOIN invoices i ON i.invoice_id = l.invoice_id
+    WHERE i.status IN ('issued', 'paid')
 )
 SELECT
-    bucket,
-    profile_name,
-    req_count,
-    total_out_tok,
-    round(p50_decode::numeric, 1) AS p50_decode_tok_s,
-    round(p95_decode::numeric, 1) AS p95_decode_tok_s,
-    round(avg_hit_pct::numeric, 1) AS avg_expert_hit_pct,
-    mtp_accept_pct
-FROM hourly
-ORDER BY bucket DESC, req_count DESC;
+    invoice_id,
+    SUM(gross_minor - disc_minor) AS net_minor,
+    SUM(CASE WHEN taxable THEN ROUND((gross_minor - disc_minor) * tax_rate_bps / 10000.0) ELSE 0 END) AS line_tax_minor,
+    ROUND(SUM(CASE WHEN taxable THEN (gross_minor - disc_minor) ELSE 0 END) * MAX(tax_rate_bps) / 10000.0) AS invoice_tax_minor
+FROM line_calc
+GROUP BY invoice_id
+HAVING SUM(CASE WHEN taxable THEN ROUND((gross_minor - disc_minor) * tax_rate_bps / 10000.0) ELSE 0 END)
+    <> ROUND(SUM(CASE WHEN taxable THEN (gross_minor - disc_minor) ELSE 0 END) * MAX(tax_rate_bps) / 10000.0);
 ```
 
-Query Plan Notes:
-- Adding `INCLUDE (decode_tok_s, expert_hit_pct, output_tokens)` allows an index-only scan if the visibility map is fresh (`VACUUM ANALYZE inference_requests`).
-- If `profile_name` is frequently filtered alongside `model_alias`, consider partitioning by month on `started_at` once the table crosses 20M rows so old partitions can be dropped instantaneously without bloat.
+```python
+from decimal import Decimal, ROUND_HALF_EVEN
+
+def allocate_proportional(total_minor: int, weights: list[int]) -> list[int]:
+    """Largest-remainder (Hamilton) allocation ensuring sum(alloc) == total_minor."""
+    if not weights:
+        return []
+    weight_sum = sum(weights)
+    if weight_sum == 0:
+        return [0] * len(weights)
+    exact = [Decimal(total_minor * w) / Decimal(weight_sum) for w in weights]
+    floors = [int(x) for x in exact]
+    remainder = total_minor - sum(floors)
+    order = sorted(range(len(weights)), key=lambda i: (exact[i] - floors[i], -i), reverse=True)
+    for idx in order[:remainder]:
+        floors[idx] += 1
+    return floors
+```
+
+Notice the bug if `total_minor < 0` (credit memos / refunds!) in `allocate_proportional` — `int(x)` truncates toward zero instead of floor, making `remainder` negative so `order[:remainder]` slices from the end instead of decrementing! Explain the fix and summarize EU VAT vs US sales-tax rounding conventions.
+
+Assistant:
+### Fix for Negative Totals (Credit Notes / Refunds)
+Handle sign explicitly so `allocate_proportional` works symmetrically for both charges and refunds:
+- If `total_minor < 0`, compute `[-x for x in allocate_proportional(-total_minor, weights)]`.
+- Also reject negative `weights` (raising `ValueError`) and verify `sum(result) == total_minor` as a post-condition invariant.
+- In PostgreSQL, remember `ROUND(numeric)` rounds half *away from zero* (`2.5 -> 3`, `-2.5 -> -3`), whereas Python's `ROUND_HALF_EVEN` uses banker's rounding (`2.5 -> 2`, `3.5 -> 4`). Pick **one** rounding rule across SQL, backend services, and PDF generators, and store the finalized `tax_minor` and `discount_minor` snapshot on `invoices` + `invoice_lines` at issue time so historical ledgers never drift if tax rules change.
+
+### Tax-Rounding Conventions
+- **Invoice-level tax + Hamilton allocation**: Most jurisdictions (including EU VAT Directive Art. 226/227 and UK HMRC) allow calculating VAT once on the aggregated taxable base per tax rate, then allocating minor-unit remainders to lines only when per-line tax reporting is needed.
+- **Line-level tax**: Common in some US point-of-sale systems where individual SKUs carry distinct state/county/district exemptions. Whichever rule applies per jurisdiction, never mix invoice-level tax in the customer PDF with line-level tax in the GL journal entry.
 
 ---
 
-# Section 4: TypeScript / React Frontend & Accessibility Review
+User: Finally, help me draft a concise RFC & verification checklist for migrating our internal HTTP/JSON RPC bridge between our Rust control plane and worker daemons to Unix domain sockets with length-prefixed framing, strict timeouts, and graceful drain. Keep every step actionable, cover failure modes (partial reads, peer crash, stale socket file, backpressure, version negotiation), and provide the exact wire-frame header struct and state-machine transitions.
 
-```tsx
-import React, { useMemo, useState } from "react";
+Assistant:
+### RFC: Framed Unix Domain Socket Control Plane (`v1`)
 
-export interface ProfileRow {
-  name: string;
-  ctxTokens: number;
-  kvFormat: "q2" | "q4" | "q8" | "f16" | "turbo2" | "turbo3" | "turbo4";
-  chunkSize: number;
-  mtpDrafts: number | null;
-  prefillTokS: number;
-  decodeTokS: number;
-  vramUsedMb: number | null;
-  works: boolean;
-}
-
-interface ProfileTableProps {
-  profiles: ProfileRow[];
-  activeName: string;
-  onSelect: (name: string) => void;
-  onBench: (name: string) => void;
-  busy: boolean;
-}
-
-type SortKey = "name" | "ctxTokens" | "prefillTokS" | "decodeTokS";
-
-function formatCtx(tokens: number): string {
-  return tokens >= 1024 ? `${Math.round(tokens / 1024)}K` : String(tokens);
-}
-
-export function ProfileTable({
-  profiles,
-  activeName,
-  onSelect,
-  onBench,
-  busy,
-}: ProfileTableProps) {
-  const [sortKey, setSortKey] = useState<SortKey>("decodeTokS");
-  const [descending, setDescending] = useState(true);
-
-  const sorted = useMemo(() => {
-    const copy = [...profiles];
-    copy.sort((a, b) => {
-      const av = a[sortKey];
-      const bv = b[sortKey];
-      const cmp =
-        typeof av === "string" && typeof bv === "string"
-          ? av.localeCompare(bv)
-          : Number(av) - Number(bv);
-      return descending ? -cmp : cmp;
-    });
-    return copy;
-  }, [profiles, sortKey, descending]);
-
-  const toggleSort = (key: SortKey) => {
-    if (key === sortKey) {
-      setDescending((prev) => !prev);
-    } else {
-      setSortKey(key);
-      setDescending(key !== "name");
-    }
-  };
-
-  return (
-    <div role="region" aria-label="Inference profiles" className="overflow-x-auto">
-      <table className="w-full border-collapse text-sm">
-        <thead>
-          <tr>
-            {(
-              [
-                ["name", "Profile"],
-                ["ctxTokens", "Context"],
-                ["prefillTokS", "Prefill (tok/s)"],
-                ["decodeTokS", "Decode (tok/s)"],
-              ] as const
-            ).map(([key, label]) => (
-              <th
-                key={key}
-                scope="col"
-                aria-sort={
-                  sortKey === key
-                    ? descending
-                      ? "descending"
-                      : "ascending"
-                    : "none"
-                }
-                className="text-left px-3 py-2 border-b border-neutral-800"
-              >
-                <button
-                  type="button"
-                  onClick={() => toggleSort(key)}
-                  className="font-medium hover:underline focus-visible:outline focus-visible:outline-2"
-                >
-                  {label}
-                </button>
-              </th>
-            ))}
-            <th scope="col" className="px-3 py-2 border-b border-neutral-800 text-right">
-              Actions
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {sorted.map((p) => {
-            const isSelected = p.name === activeName;
-            return (
-              <tr
-                key={p.name}
-                aria-selected={isSelected}
-                onClick={() => onSelect(p.name)}
-                className={isSelected ? "bg-neutral-900" : "hover:bg-neutral-950"}
-              >
-                <td className="px-3 py-2 font-mono">{p.name}</td>
-                <td className="px-3 py-2 tabular-nums">{formatCtx(p.ctxTokens)}</td>
-                <td className="px-3 py-2 tabular-nums">{p.prefillTokS.toFixed(1)}</td>
-                <td className="px-3 py-2 tabular-nums font-semibold">
-                  {p.decodeTokS.toFixed(1)}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onBench(p.name);
-                    }}
-                    className="px-2 py-1 border border-neutral-700 disabled:opacity-40"
-                  >
-                    Bench
-                  </button>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-```
-
-Accessibility check: Make sure the row selection is also keyboard-accessible by putting a real `<button>` or radio inside the first cell rather than relying solely on `onClick` on `<tr>`, and use `tabular-nums` so numbers align cleanly while live benchmarks update.
-
----
-
-# Section 5: Linux Kernel, CUDA, PCIe & systemd Troubleshooting
-
+#### 1. Wire Frame Format (12-byte little-endian header)
 ```text
-$ nvidia-smi --query-gpu=name,driver_version,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,memory.total,memory.used,power.draw --format=csv
-NVIDIA GeForce RTX 3060, 570.124.04, 00000000:01:00.0, 4, 4, 16, 12288 MiB, 10971 MiB, 138.42 W
-
-$ journalctl -u llm-server.service -n 20 --no-pager
-Dec 27 00:58:46 workstation rustingstrata[2310815]: loading Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf
-Dec 27 00:58:47 workstation rustingstrata[2310815]: cuda device 0: NVIDIA GeForce RTX 3060, sm_86
-Dec 27 00:58:47 workstation rustingstrata[2310815]: calibration: ~/.cache/rusting_strata/strata-Qwen4-35B-A3B-Uncensored-Q4_K_M.json
-Dec 27 00:58:50 workstation rustingstrata[2310815]: GPU memory: 3635 MB for weights and state (KV 720 MB for 131072 tokens, prefill 359 MB); plus 3105 of 10496 experts on the GPU in 5650 MB
-Dec 27 00:58:50 workstation rustingstrata[2310815]: settings: ctx 131072, kv q4, chunk 1024 (flag), mtp 2 (flag), short 129 (calibration), threads 3 (calibration), cache-ram 4096 MB
-Dec 27 00:59:13 workstation rustingstrata[2310815]: VRAM: a 5 MiB buffer uses part of the 1024 MiB --vram-margin (964 MiB free)
-Dec 27 00:59:54 workstation rustingstrata[2310815]: done: prompt=13714 tok -> 0 tok, prefill 338.5 tok/s, expert hit rate 77.0%, finish=cut
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|   Magic ("BR" = 0x5242)       |  Version (1)  |  MsgType (u8) |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       Request ID (u32)                        |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                     Payload Length (u32)                      |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                   Payload (UTF-8 JSON, <= 4 MiB) ...          |
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-Troubleshooting Q&A:
-Q: Why did our MoE model show 85 tok/s during synthetic benchmarking but only 40 tok/s on real interactive prompts?
-A: Synthetic built-in prose typically activates a very narrow subset of Mixture-of-Experts routing paths. When only 30% of experts fit in GPU VRAM, narrow prose stays almost entirely inside the GPU-resident cache (high hit rate, minimal PCIe/CPU fallback). Real coding, SQL, JSON tool schemas, and multi-turn chat route across diverse experts in every layer. Each cache miss stalls the decode step waiting for CPU AVX2/RAM matvec execution and optional asynchronous cache swaps into VRAM.
+#### 2. Lifecycle & Failure-Mode Hardening
+1. **Stale socket cleanup without race conditions**: Never blindly `unlink()` a socket path that a live daemon might still own. Acquire an `flock(LOCK_EX | LOCK_NB)` on `<socket>.lock` first; if the lock succeeds, unlink any leftover socket file, `bind()` with `umask 0o077` (owner-only permissions `0600`), then `listen()`.
+2. **Version negotiation**: Immediately on connect, client sends `MsgType::Hello { min_ver, max_ver, capabilities }`; server replies with chosen version or `MsgType::Error { code: "UNSUPPORTED_VERSION" }` and closes cleanly.
+3. **Partial reads & framing bounds**: Always read the 12-byte header with `read_exact`. Reject `payload_len > 4 * 1024 * 1024` BEFORE allocating the buffer to prevent OOM from corrupt frames.
+4. **Deadlines & backpressure**: Enforce per-RPC deadline (`read_timeout` + `write_timeout`), cap in-flight requests per connection (`max_inflight = 64`), and return `OVERLOADED` immediately when the bounded worker channel is full instead of letting queues grow unbounded.
+5. **Graceful drain on `SIGTERM`**: Stop accepting new connections, reply `DRAINING` to new RPCs on existing connections, wait up to `drain_timeout` (e.g. 10s) for in-flight requests to finish, close sockets, and remove the socket path while still holding `<socket>.lock`.
 
-Q: How does `--kv-host all` interact with PCIe bandwidth and VRAM capacity?
-A: Moving the KV cache out of VRAM into pinned host RAM frees space for hundreds of extra hot experts on the GPU. For short-to-medium contexts, reading fewer CPU-offloaded experts outweighs the extra PCIe cost of fetching KV blocks from RAM. At very long contexts (256K–512K), KV attention reads grow linearly with sequence length, so benchmark both VRAM-resident quantized KV (`q4`/`q2`) and `--kv-host all` with a realistic multi-domain prompt file.
-
-Q: Does `LD_PRELOAD` with a SOCKS proxy library break CUDA kernel compilation?
-A: Yes. Some proxy wrappers intercept `dlopen`, `stat`, or socket calls used by NVRTC and the driver, causing severe slowdowns or mysterious hangs during first-run kernel compilation. Always strip `LD_PRELOAD` and proxy environment variables before spawning the inference engine, and set `HOME` explicitly so cached `.cubin` kernels and expert profiles are found reliably.
-
-Q: Why does a desktop compositor (KWin/Mutter/Hyprland) affect `--vram-margin`?
-A: Wayland compositors, browsers, and Electron apps allocate framebuffer and texture memory on the same GPU when no iGPU is active. Reserving 768–1024 MiB via `--vram-margin` prevents allocation failures and desktop stutter during large prompt prefills, while leaving the remaining budget for model weights, KV cache, and hot expert slots.
+#### 3. Verification Checklist
+- Fuzz the frame decoder with truncated headers, zero-length payloads, max-u32 lengths, and random bytes.
+- Kill the worker mid-response (`SIGKILL`) and verify the client surfaces `PeerDisconnected` within 50ms without leaking file descriptors.
+- Launch two daemons concurrently against the same socket path and verify the second fails fast with `AlreadyRunning` instead of hijacking the live socket.
+- Run a 10-minute soak test at 5,000 req/s measuring `p50`, `p95`, and `p99` round-trip latency alongside RSS stability.
 
 ---
 
-# Section 6: Structured Tool-Calling Schemas & Agent Turns
+User: That RFC is clear and thorough. Now let's review one more concrete task: given the telemetry collector, webhook ingestor, and Raft cluster we just analyzed, write a unified incident-response runbook and automated health-check script in Bash that verifies (1) PostgreSQL connection pool saturation and lock waits, (2) Raft leader stability and WAL fsync P99, (3) cgroup memory headroom and OOM event counts, and (4) Unix socket responsiveness, outputting structured JSON suitable for CI or paging alerts, and explain the exact alert thresholds and escalation order.
 
-```json
-{
-  "tools": [
-    {
-      "type": "function",
-      "function": {
-        "name": "search_repository",
-        "description": "Search source files using ripgrep with literal or regex patterns.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "query": { "type": "string", "description": "Pattern to search for." },
-            "path": { "type": "string", "description": "Relative directory or file path." },
-            "case_sensitive": { "type": "boolean", "default": false },
-            "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
-          },
-          "required": ["query"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "run_benchmark",
-        "description": "Execute a single benchmark trial against an existing inference profile.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "profile": { "type": "string", "description": "Saved profile name." },
-            "prompt_tokens": { "type": "integer", "enum": [512, 1024, 2048, 4096] },
-            "gen_tokens": { "type": "integer", "minimum": 16, "maximum": 512, "default": 64 },
-            "reps": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
-            "prompt_file": { "type": "string", "description": "Optional path to realistic corpus." }
-          },
-          "required": ["profile"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "read_file_range",
-        "description": "Read a contiguous line range from a UTF-8 text file.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "path": { "type": "string" },
-            "start_line": { "type": "integer", "minimum": 1 },
-            "end_line": { "type": "integer", "minimum": 1 }
-          },
-          "required": ["path", "start_line", "end_line"]
-        }
-      }
-    }
-  ]
-}
-```
-
-Assistant tool call:
-```json
-{
-  "tool_calls": [
-    {
-      "id": "call_9f2a1c",
-      "type": "function",
-      "function": {
-        "name": "search_repository",
-        "arguments": "{\"query\":\"bench_candidate\",\"path\":\"src\"}"
-      }
-    },
-    {
-      "id": "call_9f2a1d",
-      "type": "function",
-      "function": {
-        "name": "run_benchmark",
-        "arguments": "{\"profile\":\"Q4-128K\",\"prompt_tokens\":2048,\"gen_tokens\":64,\"reps\":2}"
-      }
-    }
-  ]
-}
-```
-
-Tool response (`call_9f2a1c`):
-```json
-{
-  "matches": [
-    { "file": "src/tuner.rs", "line": 977, "text": "match bench_candidate(" },
-    { "file": "src/tuner.rs", "line": 1252, "text": "match bench_candidate(" },
-    { "file": "src/tuner.rs", "line": 1465, "text": "match bench_candidate(" },
-    { "file": "src/tuner.rs", "line": 2154, "text": "fn bench_candidate(" }
-  ]
-}
-```
-
----
-
-# Section 7: Technical Writing, Algorithms & Reasoning
-
-### Speculative Decoding and Expected Speedup
-
-Consider speculative decoding with a draft head that proposes $k$ tokens per verification step. Suppose each drafted token is accepted independently with probability $\alpha \in [0, 1)$, and one target verification pass always emits either the first rejected position (resampled) or a bonus token when all $k$ drafts match. The expected number of accepted tokens per step is the truncated geometric sum:
-
-$$E[\text{tokens}] = \sum_{i=0}^{k} \alpha^i = \frac{1 - \alpha^{k+1}}{1 - \alpha}$$
-
-If drafting $k$ tokens adds fractional latency $c \cdot k$ relative to one target verification pass (where $c$ is typically $0.04$ to $0.15$ depending on whether the draft head fits on GPU and shares activations), the net speedup is approximately:
-
-$$S(k, \alpha, c) = \frac{1 - \alpha^{k+1}}{(1 - \alpha)(1 + c k)}$$
-
-When $\alpha = 0.68$ and $c = 0.12$:
-- For $k = 1$: $E = 1.68$, overhead $1.12$, net speedup $\approx 1.50\times$.
-- For $k = 2$: $E = 2.14$, overhead $1.24$, net speedup $\approx 1.73\times$.
-- For $k = 3$: $E = 2.46$, overhead $1.36$, net speedup $\approx 1.81\times$.
-
-In practice, draft acceptance drops at higher sampling temperatures and across entropy spikes (such as choosing variable names, starting a new sentence, or switching from prose to code). Even more importantly, in a hybrid GPU+CPU Mixture-of-Experts engine, verifying $k+1$ tokens simultaneously activates the union of their routed experts. If those tokens diverge into different topics, the extra CPU expert misses can wipe out the theoretical speculative speedup—making smaller $k$ (1 or 2) optimal for memory-constrained GPUs.
-
-### Planning an Incremental Cache Warmup Strategy
-
-Suppose you run a local coding assistant over a 150,000-line monorepo with four recurring workflows: Rust backend refactoring, SQL schema migrations, React UI components, and incident triage from systemd logs. If your GPU only holds 30% of model experts, cold-starting a session on one workflow and abruptly switching to another causes a brief dip in generation speed while the hot-expert cache adjusts.
-
-To keep latency predictable:
-1. Keep one persistent server process running across related tasks so the exponential moving average of expert activations (`profile-*.f32`) reflects your actual workload distribution rather than synthetic benchmarks.
-2. Benchmark candidate configurations (context length, KV quantization, chunk size, MTP drafts, and `--kv-host`) using a mixed corpus that spans all four workflows.
-3. Track median (`p50`) and tail (`p95`) decode speed alongside expert hit rate and MTP acceptance rate; raw peak tok/s from a repetitive paragraph rarely predicts interactive responsiveness.
-4. Reserve enough host RAM for the OS page cache and the server's prefix cache (`--cache-ram`) so long system prompts and repository context blocks are reused without paying full prefill latency on every turn.
-
-### Quick Math & Logic Check
-
-A distributed log collector ingests 48,000 events per second across 6 shards. Each event averages 640 bytes uncompressed and compresses to 28% of its original size with zstd level 3. Daily raw ingest is:
-- $48,000 \times 640 = 30.72\text{ MB/s}$ raw ($\approx 2.65\text{ TB/day}$).
-- Compressed throughput: $30.72 \times 0.28 = 8.60\text{ MB/s}$ ($\approx 743\text{ GB/day}$).
-- With 3x replication and 30-day retention: $743 \times 3 \times 30 \approx 66.9\text{ TB}$ total cluster storage before filesystem overhead and compaction headroom (plan ~85–90 TB usable).
-
-When evaluating cache eviction policies for variable-size objects (like KV blocks or MoE expert slabs), classic LRU suffers from scan pollution whenever a single large prompt touches hundreds of cold experts once. Segmented LRU (SLRU) or TinyLFU resists one-hit wonders by requiring a second access before promoting an entry into the protected hot segment. That simple admission filter prevents a single off-topic request from evicting the core experts needed for the rest of a coding session.
-
-### Final Checklist for Realistic Benchmarking
-- Never rely solely on a short repeated paragraph when tuning hybrid MoE systems.
-- Combine prose, code, structured JSON, logs, SQL, and technical math in the prompt file.
-- Ensure the prompt length in tokens exceeds the largest `--pp` value you test (such as 4096).
-- Record both prefill throughput (prompt processing) and decode throughput (token generation), along with peak VRAM used on the target GPU.
+Assistant:

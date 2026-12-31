@@ -228,6 +228,7 @@ Options for brain serve
   --spec-type <type>   Speculative lookup cascade (suffix, ngram-cache, ...)
   --pin / --no-pin     Pin CPU expert threads to physical cores
   --prefill-cpu        Use CPU for experts missing from VRAM during prefill
+  --fast-cpu           Use faster approximate CPU expert GEMV kernels
   --model <file>       Model name or GGUF path
   --lora <file>        Adapter name or path. Repeat to combine adapters.
   --no-lora            Disable adapters
@@ -267,7 +268,13 @@ Options for brain tune
   --pp <tokens>        Override benchmark prompt length
   --tg <tokens>        Override benchmark generation length
   --reps <n>           Override benchmark repeat count
-  --refine / --no-refine Toggle Stage 6 refinement pass in Extended Tune
+  --bench-prompt <f>   Custom prompt text file for benchmarking
+  --no-realistic-prompt Use synthetic token prompt instead of realistic engineering prompt
+  --no-host-kv         Skip Host-RAM KV candidates in Extended Tune
+  --no-mtp-sweep       Skip MTP / DFlash draft sweep in Extended & Optimize Tune
+  --no-spec-sweep      Skip speculative lookup stage in Extended Tune
+  --no-cpu-sweep       Skip CPU flag stage in Extended Tune
+  --refine / --no-refine Toggle Stage 6 refinement & confirmation pass in Extended Tune
 
 Options for brain power
 
@@ -1249,6 +1256,26 @@ fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     if has_flag(args, "--no-refine") {
         cfg.tune_targets.refine_pass = false;
     }
+    if let Some(prompt_path) = flag(args, "--bench-prompt") {
+        let resolved = launch_file(&prompt_path)
+            .ok_or_else(|| anyhow::anyhow!("Benchmark prompt file not found: '{prompt_path}'"))?;
+        cfg.bench_prompt_file = Some(resolved);
+    }
+    if has_flag(args, "--no-realistic-prompt") {
+        cfg.tune_realistic_prompt = false;
+    }
+    if has_flag(args, "--no-host-kv") {
+        cfg.tune_targets.allow_host_kv = false;
+    }
+    if has_flag(args, "--no-mtp-sweep") {
+        cfg.tune_targets.allow_mtp_sweep = false;
+    }
+    if has_flag(args, "--no-spec-sweep") {
+        cfg.tune_targets.allow_spec_sweep = false;
+    }
+    if has_flag(args, "--no-cpu-sweep") {
+        cfg.tune_targets.allow_cpu_sweep = false;
+    }
     let depth = match flag(args, "--depth") {
         Some(d) => tuner::TuneDepth::parse(&d).ok_or_else(|| {
             anyhow::anyhow!("Unknown depth '{d}' (use quick, standard, thorough)")
@@ -1293,19 +1320,42 @@ fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         }
         tuner::TuneEvent::Trial(t) => {
             if t.ok {
-                let tag = if t.targets_met { "PASS" } else { "MISS" };
+                let tag = if t.confirmed {
+                    if t.targets_met { "CONF" } else { "MISS" }
+                } else if t.targets_met {
+                    "PASS"
+                } else {
+                    "MISS"
+                };
+                let mut extras = Vec::new();
+                if let Some(m) = t.vram_used_mb {
+                    extras.push(format!("VRAM {m} MiB"));
+                }
+                let jitter_pct = if t.expert_hit_pct.is_some() {
+                    t.prefill_spread_pct.or(t.decode_spread_pct)
+                } else {
+                    t.decode_spread_pct.or(t.prefill_spread_pct)
+                };
+                if let Some(sp) = jitter_pct.filter(|v| *v >= 0.1) {
+                    extras.push(format!("±{sp:.1}%"));
+                }
+                if let Some(hit) = t.expert_hit_pct {
+                    extras.push(format!("hit {hit:.1}%"));
+                }
+                if let Some(acc) = t.draft_accept_pct {
+                    extras.push(format!("draft {acc:.0}%"));
+                }
+                if !t.targets_met {
+                    extras.push(t.detail.clone());
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", extras.join(" · "))
+                };
                 println!(
-                    "  {tag}  prefill {:6.1} tok/s · decode {:5.1} tok/s{}{}",
-                    t.prefill_tok_s,
-                    t.decode_tok_s,
-                    t.vram_used_mb
-                        .map(|m| format!(" · VRAM {m} MiB"))
-                        .unwrap_or_default(),
-                    if t.targets_met {
-                        String::new()
-                    } else {
-                        format!(" · {}", t.detail)
-                    }
+                    "  {tag}  prefill {:6.1} tok/s · decode {:5.1} tok/s{suffix}",
+                    t.prefill_tok_s, t.decode_tok_s,
                 );
             } else {
                 println!("  FAIL  {}", t.detail);
@@ -1570,12 +1620,21 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
                 "serve",
                 "--dry-run" | "--save" | "--vision" | "--no-vision" | "--mtp" | "--no-mtp"
                 | "--no-lora" | "--pin" | "--no-pin" | "--prefill-cpu" | "--no-prefill-cpu"
-                | "--no-wait",
+                | "--fast-cpu" | "--no-fast-cpu" | "--no-wait",
             ) => continue,
             ("profiles", "generate" | "--replace") => continue,
             (
                 "tune",
-                "--extended" | "--cap-prefill" | "--cap-decode" | "--refine" | "--no-refine",
+                "--extended"
+                | "--cap-prefill"
+                | "--cap-decode"
+                | "--refine"
+                | "--no-refine"
+                | "--no-realistic-prompt"
+                | "--no-host-kv"
+                | "--no-mtp-sweep"
+                | "--no-spec-sweep"
+                | "--no-cpu-sweep",
             ) => continue,
             ("power", "--reset" | "--turbo" | "--no-turbo") => continue,
             ("config", "--auto" | "--opencode-auto" | "--no-opencode-auto") => continue,
@@ -1592,7 +1651,8 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
                 "tune",
                 "--mode" | "--profile" | "--depth" | "--vram-margin" | "--kv" | "--contexts"
                 | "--min-prefill" | "--prefill-cap" | "--min-decode" | "--decode-weight"
-                | "--prefill-weight" | "--min-quality" | "--max-vram" | "--pp" | "--tg" | "--reps",
+                | "--prefill-weight" | "--min-quality" | "--max-vram" | "--pp" | "--tg" | "--reps"
+                | "--bench-prompt",
             )
             | ("power", "--gpu" | "--cpu-watts" | "--cpu-pl2" | "--cpu-mhz" | "--epp")
             | ("config", "--vram-margin" | "--ram-margin" | "--renderer") => {
@@ -1749,13 +1809,26 @@ mod tests {
             .is_ok()
         );
         assert!(validate_options("serve", &["--no-wait".into()]).is_ok());
+        assert!(validate_options("serve", &["--fast-cpu".into(), "--no-fast-cpu".into()]).is_ok());
         assert!(validate_options("sync", &["--revert".into()]).is_ok());
         assert!(validate_options("config", &["--opencode-auto".into()]).is_ok());
         assert!(validate_options("config", &["--no-opencode-auto".into()]).is_ok());
         assert!(
             validate_options(
                 "tune",
-                &["--profile", "Q4-64K", "--extended"].map(String::from)
+                &[
+                    "--profile",
+                    "Q4-64K",
+                    "--extended",
+                    "--no-host-kv",
+                    "--no-mtp-sweep",
+                    "--no-spec-sweep",
+                    "--no-cpu-sweep",
+                    "--no-realistic-prompt",
+                    "--bench-prompt",
+                    "Cargo.toml"
+                ]
+                .map(String::from)
             )
             .is_ok()
         );

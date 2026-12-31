@@ -1266,6 +1266,12 @@ impl Brain {
         {
             chosen.name = existing;
         }
+        if chosen.mtp
+            && (config.profile_mtp_model(&chosen).is_some()
+                || config.profile_draft_model(&chosen).is_some())
+        {
+            config.mtp = true;
+        }
         let idx = config.upsert_profile(chosen.clone());
         config.serve_profile = chosen.name.clone();
         if let Some(gpu) = chosen.tuned_gpu.clone().filter(|s| !s.is_empty()) {

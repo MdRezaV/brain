@@ -435,6 +435,8 @@ pub fn engine_args(cfg: &Config, profile: &Profile) -> Vec<String> {
             args.push("--mtp-model".to_string());
             args.push(mtp);
         } else if let Some(draft) = cfg.profile_draft_model(profile) {
+            args.push("--mtp".to_string());
+            args.push(cfg.effective_mtp_drafts(profile).to_string());
             args.push("--draft-model".to_string());
             args.push(draft);
         }
@@ -793,6 +795,46 @@ mod tests {
         assert!(args.iter().any(|a| a == "--pin"));
         assert!(args.iter().any(|a| a == "--prefill-cpu"));
         assert!(args.iter().any(|a| a == "--fast-cpu"));
+    }
+
+    #[test]
+    fn engine_args_emit_mtp_draft_count_with_draft_model() {
+        let root = std::env::temp_dir().join(format!(
+            "brain-draft-args-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("Demo-30B-Q4_K_M.gguf");
+        let draft = root.join("dflash-Demo-30B-Q4_K.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&draft, b"d").unwrap();
+
+        let cfg = Config {
+            models_dir: root.to_string_lossy().to_string(),
+            model: model.to_string_lossy().to_string(),
+            mtp: true,
+            mtp_drafts: 1,
+            ..Config::default()
+        };
+        let profile = crate::config::Profile {
+            name: "DraftTest".into(),
+            ctx: 32768,
+            kv: "q4".into(),
+            chunk: 512,
+            mtp: true,
+            mtp_drafts: Some(3),
+            ..crate::config::Profile::default()
+        };
+        let args = engine_args(&cfg, &profile);
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--mtp", "3"));
+        assert!(has_pair("--draft-model", &draft.to_string_lossy()));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
