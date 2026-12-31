@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::config::{Config, Profile};
+use crate::config::{Config, Profile, TuneTargets};
 use crate::sys::SysInfo;
 
 /// Detected hardware snapshot used to size VRAM budgets and generate profiles.
@@ -264,6 +264,10 @@ impl TuneDepth {
     }
 }
 
+fn yes_true() -> bool {
+    true
+}
+
 /// Record of one benchmark trial executed by the auto-tuner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialRecord {
@@ -274,10 +278,34 @@ pub struct TrialRecord {
     pub decode_tok_s: f64,
     pub vram_used_mb: Option<u64>,
     pub ok: bool,
+    #[serde(default = "yes_true")]
+    pub targets_met: bool,
     pub detail: String,
     /// Full measured profile settings for passing trials so users can manually pick any candidate.
     #[serde(default)]
     pub profile: Option<Box<Profile>>,
+}
+
+/// Effective `(pp, tg, reps)` for a benchmark call, honoring `TuneTargets` overrides.
+pub fn effective_bench_params(
+    depth: TuneDepth,
+    targets: &TuneTargets,
+    ctx: u32,
+) -> (u32, u32, u32) {
+    let max_pp = ctx.saturating_sub(256).max(256);
+    let pp = targets.bench_pp.unwrap_or_else(|| depth.pp()).min(max_pp);
+    let tg = targets.bench_tg.unwrap_or_else(|| depth.tg()).max(1);
+    let reps = targets.bench_reps.unwrap_or_else(|| depth.reps()).max(1);
+    (pp, tg, reps)
+}
+
+fn trial_verdict(p: &Profile, targets: &TuneTargets) -> (bool, String) {
+    let missed = targets.missed_constraints(p);
+    if missed.is_empty() {
+        (true, "OK".into())
+    } else {
+        (false, format!("MISS {}", missed.join(", ")))
+    }
 }
 
 /// Persisted snapshot of the most recent tuning run for one model.
@@ -725,7 +753,13 @@ pub fn is_kv_unsupported_error(reason: &str) -> bool {
 /// A candidate `a` is dominated by `b` when `b` matches both decode and prefill
 /// within 1% while beating either by >0.5%, or matching decode within 0.5% with
 /// a strictly larger prefill chunk.
+#[cfg(test)]
 pub fn prune_pareto(candidates: Vec<Profile>) -> Vec<Profile> {
+    prune_pareto_with(candidates, &TuneTargets::default())
+}
+
+/// Target-aware Pareto pruning: an infeasible candidate never dominates a feasible one.
+pub fn prune_pareto_with(candidates: Vec<Profile>, targets: &TuneTargets) -> Vec<Profile> {
     let mut valid: Vec<Profile> = candidates
         .into_iter()
         .filter(|p| p.works && p.is_measured())
@@ -739,8 +773,12 @@ pub fn prune_pareto(candidates: Vec<Profile>) -> Vec<Profile> {
 
     let mut frontier: Vec<Profile> = Vec::new();
     for (i, a) in valid.iter().enumerate() {
+        let a_ok = targets.constraints_met(a);
         let dominated = valid.iter().enumerate().any(|(j, b)| {
             if i == j {
+                return false;
+            }
+            if a_ok && !targets.constraints_met(b) {
                 return false;
             }
             let covers = b.decode_tok_s >= a.decode_tok_s * 0.99
@@ -755,7 +793,7 @@ pub fn prune_pareto(candidates: Vec<Profile>) -> Vec<Profile> {
         }
     }
 
-    // Deduplicate near-identical adjacent frontier points, keeping higher balanced_score.
+    // Deduplicate near-identical adjacent frontier points, keeping higher target-aware score.
     let mut deduped: Vec<Profile> = Vec::new();
     for p in frontier {
         if let Some(last) = deduped.last_mut() {
@@ -764,7 +802,7 @@ pub fn prune_pareto(candidates: Vec<Profile>) -> Vec<Profile> {
             let prefill_close =
                 (last.prefill_tok_s - p.prefill_tok_s).abs() <= last.prefill_tok_s.max(1.0) * 0.05;
             if decode_close && prefill_close {
-                if balanced_score(&p) > balanced_score(last) {
+                if is_better_for_goal_with("balanced", targets, &p, last) {
                     *last = p;
                 }
                 continue;
@@ -776,11 +814,23 @@ pub fn prune_pareto(candidates: Vec<Profile>) -> Vec<Profile> {
 }
 
 /// Assign stable, human-readable names and goals to surviving Pareto-frontier profiles.
+#[cfg(test)]
 pub fn name_pareto_frontier(
+    frontier: Vec<Profile>,
+    kv_up: &str,
+    ctx_k: u32,
+    mtp: bool,
+) -> Vec<Profile> {
+    name_pareto_frontier_with(frontier, kv_up, ctx_k, mtp, &TuneTargets::default())
+}
+
+/// Target-aware Pareto frontier naming (uses `targets` when picking the `balanced` slot).
+pub fn name_pareto_frontier_with(
     mut frontier: Vec<Profile>,
     kv_up: &str,
     ctx_k: u32,
     mtp: bool,
+    targets: &TuneTargets,
 ) -> Vec<Profile> {
     if frontier.is_empty() {
         return frontier;
@@ -806,6 +856,24 @@ pub fn name_pareto_frontier(
         return frontier;
     }
 
+    let pick_balanced = |items: &[Profile], exclude: &[usize]| -> usize {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !exclude.contains(i))
+            .max_by(|(_, a), (_, b)| {
+                if is_better_for_goal_with("balanced", targets, a, b) {
+                    std::cmp::Ordering::Greater
+                } else if is_better_for_goal_with("balanced", targets, b, a) {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+
     let (bal_idx, dec_idx, pre_idx) = if frontier.len() >= 3 {
         let dec = frontier
             .iter()
@@ -820,21 +888,10 @@ pub fn name_pareto_frontier(
             .max_by(|(_, a), (_, b)| a.prefill_tok_s.total_cmp(&b.prefill_tok_s))
             .map(|(i, _)| i)
             .unwrap();
-        let bal = frontier
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != dec && *i != pre)
-            .max_by(|(_, a), (_, b)| balanced_score(a).total_cmp(&balanced_score(b)))
-            .map(|(i, _)| i)
-            .unwrap();
+        let bal = pick_balanced(&frontier, &[dec, pre]);
         (bal, Some(dec), Some(pre))
     } else {
-        let bal = frontier
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| balanced_score(a).total_cmp(&balanced_score(b)))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let bal = pick_balanced(&frontier, &[]);
         let bal_decode = frontier[bal].decode_tok_s;
         let bal_prefill = frontier[bal].prefill_tok_s;
         let dec = frontier
@@ -983,18 +1040,28 @@ fn matrix_candidates_for(
     out
 }
 
-/// Composite score used by `TuneMode::Balanced`.
-pub fn balanced_score(p: &Profile) -> f64 {
+/// Composite score honoring user-defined weights and optional prefill/decode caps.
+pub fn weighted_score(p: &Profile, targets: &TuneTargets) -> f64 {
     if !p.works || p.decode_tok_s <= 0.0 || p.prefill_tok_s <= 0.0 {
         return 0.0;
     }
+    let eff_prefill = match targets.effective_prefill_cap() {
+        Some(cap) => p.prefill_tok_s.min(cap),
+        None => p.prefill_tok_s,
+    };
+    let eff_decode = match targets.effective_decode_cap() {
+        Some(cap) => p.decode_tok_s.min(cap),
+        None => p.decode_tok_s,
+    };
     let quality_factor = if p.quality_pct > 0.0 {
         (p.quality_pct / 100.0).clamp(0.85, 1.0)
     } else {
         1.0
     };
     let ctx_bonus = (p.ctx as f64 / 65536.0).clamp(0.5, 2.0) * 6.0;
-    (p.decode_tok_s * 0.65 + (p.prefill_tok_s / 15.0) * 0.35 + ctx_bonus) * quality_factor
+    let w_d = targets.decode_weight.max(0.0);
+    let w_p = targets.prefill_weight.max(0.0);
+    (eff_decode * w_d + (eff_prefill / 15.0) * w_p + ctx_bonus) * quality_factor
 }
 
 /// Normalized display/logging label for a profile's optimization goal.
@@ -1010,21 +1077,70 @@ fn effective_goal_label(goal: &str) -> &'static str {
 }
 
 /// Compare two candidates according to a profile's optimization goal string.
+#[cfg(test)]
 pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bool {
+    is_better_for_goal_with(goal, &TuneTargets::default(), candidate, best)
+}
+
+/// Compare two candidates honoring user-defined constraints, caps, weights, and profile goal.
+pub fn is_better_for_goal_with(
+    goal: &str,
+    targets: &TuneTargets,
+    candidate: &Profile,
+    best: &Profile,
+) -> bool {
     if !candidate.works {
         return false;
     }
     if !best.works || !best.is_measured() {
         return candidate.is_measured();
     }
+    let cand_ok = targets.constraints_met(candidate);
+    let best_ok = targets.constraints_met(best);
+    if cand_ok != best_ok {
+        return cand_ok;
+    }
+    if !cand_ok {
+        let cand_def = targets.constraint_deficit(candidate);
+        let best_def = targets.constraint_deficit(best);
+        if (cand_def - best_def).abs() > 1e-4 {
+            return cand_def < best_def;
+        }
+    }
+    let eff_p = |p: &Profile| match targets.effective_prefill_cap() {
+        Some(cap) => p.prefill_tok_s.min(cap),
+        None => p.prefill_tok_s,
+    };
+    let eff_d = |p: &Profile| match targets.effective_decode_cap() {
+        Some(cap) => p.decode_tok_s.min(cap),
+        None => p.decode_tok_s,
+    };
     match goal.trim().to_ascii_lowercase().as_str() {
         "max-speed" => {
-            (candidate.decode_tok_s, candidate.prefill_tok_s)
-                > (best.decode_tok_s, best.prefill_tok_s)
+            (
+                eff_d(candidate),
+                eff_p(candidate),
+                candidate.decode_tok_s,
+                candidate.prefill_tok_s,
+            ) > (
+                eff_d(best),
+                eff_p(best),
+                best.decode_tok_s,
+                best.prefill_tok_s,
+            )
         }
         "max-prefill" => {
-            (candidate.prefill_tok_s, candidate.decode_tok_s)
-                > (best.prefill_tok_s, best.decode_tok_s)
+            (
+                eff_p(candidate),
+                eff_d(candidate),
+                candidate.prefill_tok_s,
+                candidate.decode_tok_s,
+            ) > (
+                eff_p(best),
+                eff_d(best),
+                best.prefill_tok_s,
+                best.decode_tok_s,
+            )
         }
         "max-context" => {
             let cand_q = (candidate.quality_pct * 10.0) as i64;
@@ -1036,7 +1152,16 @@ pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bo
             {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => balanced_score(candidate) > balanced_score(best),
+                std::cmp::Ordering::Equal => {
+                    let cs = weighted_score(candidate, targets);
+                    let bs = weighted_score(best, targets);
+                    if (cs - bs).abs() > 1e-6 {
+                        cs > bs
+                    } else {
+                        (candidate.decode_tok_s, candidate.prefill_tok_s)
+                            > (best.decode_tok_s, best.prefill_tok_s)
+                    }
+                }
             }
         }
         "max-quality" => {
@@ -1045,31 +1170,53 @@ pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bo
             match cand_q.cmp(&best_q) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => balanced_score(candidate) > balanced_score(best),
+                std::cmp::Ordering::Equal => {
+                    let cs = weighted_score(candidate, targets);
+                    let bs = weighted_score(best, targets);
+                    if (cs - bs).abs() > 1e-6 {
+                        cs > bs
+                    } else {
+                        (candidate.decode_tok_s, candidate.prefill_tok_s)
+                            > (best.decode_tok_s, best.prefill_tok_s)
+                    }
+                }
             }
         }
-        _ => balanced_score(candidate) > balanced_score(best),
+        _ => {
+            let cs = weighted_score(candidate, targets);
+            let bs = weighted_score(best, targets);
+            if (cs - bs).abs() > 1e-6 {
+                cs > bs
+            } else {
+                (candidate.decode_tok_s, candidate.prefill_tok_s)
+                    > (best.decode_tok_s, best.prefill_tok_s)
+            }
+        }
     }
 }
 
 /// Compare two candidates under a specific optimization mode.
 pub fn is_better(mode: &TuneMode, candidate: &Profile, best: &Profile) -> bool {
-    if !candidate.works {
-        return false;
-    }
-    if !best.works || !best.is_measured() {
-        return candidate.is_measured();
-    }
+    is_better_with(mode, &TuneTargets::default(), candidate, best)
+}
+
+/// Compare two candidates under a specific optimization mode and user targets.
+pub fn is_better_with(
+    mode: &TuneMode,
+    targets: &TuneTargets,
+    candidate: &Profile,
+    best: &Profile,
+) -> bool {
     match mode {
-        TuneMode::MaxSpeed => {
-            (candidate.decode_tok_s, candidate.prefill_tok_s)
-                > (best.decode_tok_s, best.prefill_tok_s)
-        }
-        TuneMode::MaxPrefill => {
-            (candidate.prefill_tok_s, candidate.decode_tok_s)
-                > (best.prefill_tok_s, best.decode_tok_s)
-        }
+        TuneMode::MaxSpeed => is_better_for_goal_with("max-speed", targets, candidate, best),
+        TuneMode::MaxPrefill => is_better_for_goal_with("max-prefill", targets, candidate, best),
         TuneMode::MaxContext => {
+            if !candidate.works {
+                return false;
+            }
+            if !best.works || !best.is_measured() {
+                return candidate.is_measured();
+            }
             (
                 candidate.ctx,
                 (candidate.quality_pct * 10.0) as i64,
@@ -1081,10 +1228,10 @@ pub fn is_better(mode: &TuneMode, candidate: &Profile, best: &Profile) -> bool {
             )
         }
         TuneMode::Balanced | TuneMode::FullSuite => {
-            balanced_score(candidate) > balanced_score(best)
+            is_better_for_goal_with("balanced", targets, candidate, best)
         }
         TuneMode::SingleProfile(_) | TuneMode::ExtendedProfile(_) => {
-            is_better_for_goal(&best.goal, candidate, best)
+            is_better_for_goal_with(&best.goal, targets, candidate, best)
         }
         TuneMode::AllProfiles | TuneMode::BenchProfile(_) | TuneMode::Calibrate => false,
     }
@@ -1216,6 +1363,12 @@ where
         mode: TuneMode::FullSuite.title(),
         total: est_total,
     });
+    if !cfg.tune_targets.is_default() {
+        emit(TuneEvent::Log(format!(
+            "Targets: {}",
+            cfg.tune_targets.summary()
+        )));
+    }
 
     let mut step = 0usize;
     let mut saved = 0usize;
@@ -1292,13 +1445,14 @@ where
                         detail,
                     });
 
-                    let bench_pp = depth.pp().min(candidate.ctx.saturating_sub(256).max(256));
+                    let (bench_pp, bench_tg, bench_reps) =
+                        effective_bench_params(depth, &cfg.tune_targets, candidate.ctx);
                     match bench_candidate(
                         &cfg,
                         &candidate,
                         bench_pp,
-                        depth.tg(),
-                        depth.reps(),
+                        bench_tg,
+                        bench_reps,
                         depth.timeout(),
                         &cancel,
                     ) {
@@ -1321,6 +1475,7 @@ where
                                 decode_tok_s: 0.0,
                                 vram_used_mb: None,
                                 ok: false,
+                                targets_met: false,
                                 detail: reason.clone(),
                                 profile: None,
                             }));
@@ -1346,6 +1501,8 @@ where
                             candidate.decode_tok_s = round1(res.decode_tok_s);
                             candidate.vram_used_mb = res.vram_used_mb;
 
+                            let (targets_met, verdict) =
+                                trial_verdict(&candidate, &cfg.tune_targets);
                             let mut trial_profile = candidate.clone();
                             trial_profile.name = full_suite_trial_name(&candidate);
                             trial_profile.tuned_gpu = Some(hw.gpu_name.clone());
@@ -1357,7 +1514,8 @@ where
                                 decode_tok_s: candidate.decode_tok_s,
                                 vram_used_mb: candidate.vram_used_mb,
                                 ok: true,
-                                detail: "OK".into(),
+                                targets_met,
+                                detail: verdict,
                                 profile: Some(Box::new(trial_profile)),
                             }));
                             passed_group.push(candidate);
@@ -1374,8 +1532,13 @@ where
                 }
 
                 let passed_count = passed_group.len();
-                let survivors =
-                    name_pareto_frontier(prune_pareto(passed_group), &kv_up, ctx_k, mtp);
+                let survivors = name_pareto_frontier_with(
+                    prune_pareto_with(passed_group, &cfg.tune_targets),
+                    &kv_up,
+                    ctx_k,
+                    mtp,
+                    &cfg.tune_targets,
+                );
                 let kept_count = survivors.len();
                 let pruned_count = passed_count.saturating_sub(kept_count);
                 let survivor_names: std::collections::HashSet<String> =
@@ -1390,10 +1553,9 @@ where
                 });
                 for s in survivors {
                     cfg.upsert_profile(s.clone());
-                    if best
-                        .as_ref()
-                        .is_none_or(|b| is_better(&TuneMode::Balanced, &s, b))
-                    {
+                    if best.as_ref().is_none_or(|b| {
+                        is_better_with(&TuneMode::Balanced, &cfg.tune_targets, &s, b)
+                    }) {
                         best = Some(s.clone());
                         emit(TuneEvent::Best(Box::new(s)));
                     }
@@ -1537,6 +1699,12 @@ where
         mode: mode.title(),
         total: est_total,
     });
+    if !cfg.tune_targets.is_default() {
+        emit(TuneEvent::Log(format!(
+            "Targets: {}",
+            cfg.tune_targets.summary()
+        )));
+    }
 
     let mut step = 0usize;
     let mut saved = 0usize;
@@ -1572,13 +1740,14 @@ where
                     detail,
                 });
 
-                let bench_pp = depth.pp().min(candidate.ctx.saturating_sub(256).max(256));
+                let (bench_pp, bench_tg, bench_reps) =
+                    effective_bench_params(depth, &cfg.tune_targets, candidate.ctx);
                 match bench_candidate(
                     &cfg,
                     &candidate,
                     bench_pp,
-                    depth.tg(),
-                    depth.reps(),
+                    bench_tg,
+                    bench_reps,
                     depth.timeout(),
                     &cancel,
                 ) {
@@ -1602,6 +1771,7 @@ where
                             decode_tok_s: 0.0,
                             vram_used_mb: None,
                             ok: false,
+                            targets_met: false,
                             detail: reason.clone(),
                             profile: None,
                         }));
@@ -1634,6 +1804,7 @@ where
                             _ => "balanced",
                         };
                         winner.note = format!("{draft_note} · {goal_note} · c{}", winner.chunk);
+                        let (targets_met, verdict) = trial_verdict(&candidate, &cfg.tune_targets);
 
                         emit(TuneEvent::Trial(TrialRecord {
                             label,
@@ -1643,13 +1814,14 @@ where
                             decode_tok_s: candidate.decode_tok_s,
                             vram_used_mb: candidate.vram_used_mb,
                             ok: true,
-                            detail: "OK".into(),
+                            targets_met,
+                            detail: verdict,
                             profile: Some(Box::new(winner.clone())),
                         }));
 
                         if ctx_best
                             .as_ref()
-                            .is_none_or(|b| is_better(mode, &candidate, b))
+                            .is_none_or(|b| is_better_with(mode, &cfg.tune_targets, &candidate, b))
                         {
                             ctx_best = Some(winner.clone());
                             cfg.upsert_profile(winner.clone());
@@ -1660,7 +1832,7 @@ where
                             emit(TuneEvent::ProfileUpdated(Box::new(winner.clone())));
                             if overall_best
                                 .as_ref()
-                                .is_none_or(|b| is_better(mode, &winner, b))
+                                .is_none_or(|b| is_better_with(mode, &cfg.tune_targets, &winner, b))
                             {
                                 overall_best = Some(winner.clone());
                                 emit(TuneEvent::Best(Box::new(winner)));
@@ -1789,6 +1961,12 @@ where
     if let Some(log) = start_log {
         emit(TuneEvent::Log(log));
     }
+    if target_name.is_some() && !cfg.tune_targets.is_default() {
+        emit(TuneEvent::Log(format!(
+            "Targets: {}",
+            cfg.tune_targets.summary()
+        )));
+    }
 
     let mut best: Option<Profile> = None;
     let mut saved = 0usize;
@@ -1813,13 +1991,14 @@ where
             detail,
         });
 
-        let bench_pp = depth.pp().min(candidate.ctx.saturating_sub(256).max(256));
+        let (bench_pp, bench_tg, bench_reps) =
+            effective_bench_params(depth, &cfg.tune_targets, candidate.ctx);
         match bench_candidate(
             &cfg,
             &candidate,
             bench_pp,
-            depth.tg(),
-            depth.reps(),
+            bench_tg,
+            bench_reps,
             depth.timeout(),
             &cancel,
         ) {
@@ -1840,6 +2019,7 @@ where
                     decode_tok_s: 0.0,
                     vram_used_mb: None,
                     ok: false,
+                    targets_met: false,
                     detail: reason.clone(),
                     profile: None,
                 }));
@@ -1871,6 +2051,7 @@ where
                     trial_profile.name = save_name.clone();
                     trial_profile.goal = target_goal.as_deref().unwrap_or("").to_string();
                 }
+                let (targets_met, verdict) = trial_verdict(&trial_profile, &cfg.tune_targets);
 
                 emit(TuneEvent::Trial(TrialRecord {
                     label,
@@ -1880,15 +2061,16 @@ where
                     decode_tok_s: candidate.decode_tok_s,
                     vram_used_mb: candidate.vram_used_mb,
                     ok: true,
-                    detail: "OK".into(),
+                    targets_met,
+                    detail: verdict,
                     profile: Some(Box::new(trial_profile.clone())),
                 }));
 
                 if target_name.is_some() {
                     let goal = target_goal.as_deref().unwrap_or("");
-                    let better = best
-                        .as_ref()
-                        .is_none_or(|b| is_better_for_goal(goal, &trial_profile, b));
+                    let better = best.as_ref().is_none_or(|b| {
+                        is_better_for_goal_with(goal, &cfg.tune_targets, &trial_profile, b)
+                    });
                     if better {
                         best = Some(trial_profile.clone());
                         cfg.upsert_profile(trial_profile.clone());
@@ -2079,21 +2261,37 @@ where
         .with_context(|| format!("Profile '{name}' not found"))?;
     let goal = base.goal.clone();
     let goal_label = effective_goal_label(&goal);
+    let targets = cfg.tune_targets.clone();
     let parallel_fixed = base.parallel.unwrap_or(1) > 1;
-    let gpu_chunks = extended_gpu_chunks(hw, depth, &goal);
-    let host_chunks = extended_host_chunks(hw, depth, &goal);
-    let mtp_drafts = if hw.has_mtp && !parallel_fixed {
+    let base_is_host_kv = base.kv_host.as_deref().is_some_and(|h| !h.is_empty());
+    let gpu_chunks = if targets.allow_host_kv || !base_is_host_kv {
+        extended_gpu_chunks(hw, depth, &goal)
+    } else {
+        Vec::new()
+    };
+    let host_chunks = if targets.allow_host_kv || base_is_host_kv {
+        extended_host_chunks(hw, depth, &goal)
+    } else {
+        Vec::new()
+    };
+    let mtp_drafts = if targets.allow_mtp_sweep && hw.has_mtp && !parallel_fixed {
         extended_mtp_drafts(depth, hw.is_llama)
     } else {
         Vec::new()
     };
-    let extra_cpu = if hw.is_llama {
+    let extra_cpu = if !targets.allow_cpu_sweep || hw.is_llama {
         0
     } else {
         usize::from(matches!(depth, TuneDepth::Thorough))
     };
     let ple_steps = if hw.is_llama { 0 } else { 3 };
-    let cpu_steps = if hw.is_llama { 0 } else { 6 };
+    let spec_steps = if targets.allow_spec_sweep { 3 } else { 0 };
+    let cpu_steps = if !targets.allow_cpu_sweep || hw.is_llama {
+        0
+    } else {
+        6
+    };
+    let refine_steps = if targets.refine_pass { 4 } else { 0 };
     let mut est_total = 1
         + gpu_chunks.len()
         + host_chunks.len()
@@ -2103,9 +2301,10 @@ where
             1 + mtp_drafts.len()
         }
         + ple_steps
-        + 3
+        + spec_steps
         + cpu_steps
-        + extra_cpu;
+        + extra_cpu
+        + refine_steps;
 
     emit(TuneEvent::Started {
         mode: TuneMode::ExtendedProfile(name.clone()).title(),
@@ -2117,6 +2316,9 @@ where
         kv_badge(&base),
         cfg.effective_vram_margin(&base),
     )));
+    if !targets.is_default() {
+        emit(TuneEvent::Log(format!("Targets: {}", targets.summary())));
+    }
     if hw.is_llama {
         emit(TuneEvent::Log(
             "llama.cpp engine: skipping RustingStrata-only PLE and CPU-pin/prefill-cpu/fast-cpu stages."
@@ -2181,13 +2383,14 @@ where
             detail,
         });
 
-        let bench_pp = depth.pp().min(candidate.ctx.saturating_sub(256).max(256));
+        let (bench_pp, bench_tg, bench_reps) =
+            effective_bench_params(depth, &targets, candidate.ctx);
         match bench_candidate(
             cfg,
             &candidate,
             bench_pp,
-            depth.tg(),
-            depth.reps(),
+            bench_tg,
+            bench_reps,
             depth.timeout(),
             &cancel,
         ) {
@@ -2205,6 +2408,7 @@ where
                     decode_tok_s: 0.0,
                     vram_used_mb: None,
                     ok: false,
+                    targets_met: false,
                     detail: reason,
                     profile: None,
                 }));
@@ -2218,6 +2422,7 @@ where
                 candidate.vram_used_mb = res.vram_used_mb;
                 candidate.tuned_gpu = Some(hw.gpu_name.clone());
 
+                let (targets_met, verdict) = trial_verdict(&candidate, &targets);
                 emit(TuneEvent::Trial(TrialRecord {
                     label,
                     kv: kv_badge(&candidate),
@@ -2226,13 +2431,14 @@ where
                     decode_tok_s: candidate.decode_tok_s,
                     vram_used_mb: candidate.vram_used_mb,
                     ok: true,
-                    detail: "OK".into(),
+                    targets_met,
+                    detail: verdict,
                     profile: Some(Box::new(candidate.clone())),
                 }));
 
                 let better = best
                     .as_ref()
-                    .is_none_or(|b| is_better_for_goal(&goal, &candidate, b));
+                    .is_none_or(|b| is_better_for_goal_with(&goal, &targets, &candidate, b));
                 if better {
                     *best = Some(candidate.clone());
                     cfg.upsert_profile(candidate.clone());
@@ -2249,7 +2455,7 @@ where
     };
 
     // Stage 0: Baseline
-    emit(TuneEvent::Log("Stage 0/5: Baseline profile".into()));
+    emit(TuneEvent::Log("Stage 0/6: Baseline profile".into()));
     let _ = eval_candidate(
         base.clone(),
         &mut cfg,
@@ -2265,7 +2471,7 @@ where
     // Stage 1: Prefill chunk & KV placement
     if !cancelled {
         emit(TuneEvent::Log(format!(
-            "Stage 1/5: Prefill chunk & KV placement (goal: {goal_label})"
+            "Stage 1/6: Prefill chunk & KV placement (goal: {goal_label})"
         )));
         let start = best.clone().unwrap_or_else(|| base.clone());
         let mut gpu_oom_at: Option<u32> = None;
@@ -2319,7 +2525,7 @@ where
 
     // Stage 2: MTP & draft count
     if !cancelled && !mtp_drafts.is_empty() {
-        emit(TuneEvent::Log("Stage 2/5: MTP & draft count".into()));
+        emit(TuneEvent::Log("Stage 2/6: MTP & draft count".into()));
         let start = best.clone().unwrap_or_else(|| base.clone());
         let mut off = start.clone();
         off.mtp = false;
@@ -2358,7 +2564,7 @@ where
 
     // Stage 3: PLE rows (RustingStrata only)
     if !cancelled && !hw.is_llama {
-        emit(TuneEvent::Log("Stage 3/5: PLE n-gram row placement".into()));
+        emit(TuneEvent::Log("Stage 3/6: PLE n-gram row placement".into()));
         let start = best.clone().unwrap_or_else(|| base.clone());
         for ple in ["auto", "ram", "disk"] {
             if cancelled {
@@ -2381,9 +2587,9 @@ where
     }
 
     // Stage 4: Speculative lookup
-    if !cancelled {
+    if !cancelled && targets.allow_spec_sweep {
         emit(TuneEvent::Log(
-            "Stage 4/5: Speculative lookup drafter".into(),
+            "Stage 4/6: Speculative lookup drafter".into(),
         ));
         let start = best.clone().unwrap_or_else(|| base.clone());
         let specs: &[Option<&str>] = if hw.is_llama {
@@ -2412,8 +2618,8 @@ where
     }
 
     // Stage 5: CPU tuning flags (RustingStrata only)
-    if !cancelled && !hw.is_llama {
-        emit(TuneEvent::Log("Stage 5/5: CPU tuning flags".into()));
+    if !cancelled && targets.allow_cpu_sweep && !hw.is_llama {
+        emit(TuneEvent::Log("Stage 5/6: CPU tuning flags".into()));
         for pin in [false, true] {
             if cancelled {
                 break;
@@ -2486,6 +2692,80 @@ where
         }
     }
 
+    // Stage 6: Refinement pass — re-check neighboring chunks & draft counts around the winner
+    // to catch interactions with PLE, speculative lookup, and CPU tuning flags.
+    if !cancelled
+        && targets.refine_pass
+        && let Some(winner) = best.clone()
+    {
+        emit(TuneEvent::Log(
+            "Stage 6/6: Refinement pass around best winner".into(),
+        ));
+        let grid = if winner.kv_host.as_deref().is_some_and(|h| !h.is_empty()) {
+            &host_chunks
+        } else {
+            &gpu_chunks
+        };
+        let mut neighbor_chunks = Vec::new();
+        if let Some(pos) = grid.iter().position(|&c| c == winner.chunk) {
+            if pos > 0 {
+                neighbor_chunks.push(grid[pos - 1]);
+            }
+            if pos + 1 < grid.len() {
+                neighbor_chunks.push(grid[pos + 1]);
+            }
+        }
+        for chunk in neighbor_chunks {
+            if cancelled {
+                break;
+            }
+            let mut c = best.clone().unwrap_or_else(|| winner.clone());
+            c.chunk = chunk;
+            let _ = eval_candidate(
+                c,
+                &mut cfg,
+                &mut emit,
+                &mut step,
+                &mut est_total,
+                &mut visited,
+                &mut best,
+                &mut succeeded,
+                &mut cancelled,
+            );
+        }
+        if !cancelled && winner.mtp && !mtp_drafts.is_empty() {
+            let cur_drafts = winner.mtp_drafts.unwrap_or(if hw.is_llama { 4 } else { 1 });
+            let mut neighbor_drafts = Vec::new();
+            if let Some(pos) = mtp_drafts.iter().position(|&d| d == cur_drafts) {
+                if pos > 0 {
+                    neighbor_drafts.push(mtp_drafts[pos - 1]);
+                }
+                if pos + 1 < mtp_drafts.len() {
+                    neighbor_drafts.push(mtp_drafts[pos + 1]);
+                }
+            }
+            for drafts in neighbor_drafts {
+                if cancelled {
+                    break;
+                }
+                let mut c = best.clone().unwrap_or_else(|| winner.clone());
+                c.mtp = true;
+                c.mtp_drafts = Some(drafts);
+                let _ = eval_candidate(
+                    c,
+                    &mut cfg,
+                    &mut emit,
+                    &mut step,
+                    &mut est_total,
+                    &mut visited,
+                    &mut best,
+                    &mut succeeded,
+                    &mut cancelled,
+                );
+            }
+        }
+    }
+
     let summary = if cancelled {
         match &best {
             Some(w) => format!(
@@ -2540,13 +2820,14 @@ where
         detail,
     });
 
-    let bench_pp = depth.pp().min(candidate.ctx.saturating_sub(256).max(256));
+    let (bench_pp, bench_tg, bench_reps) =
+        effective_bench_params(depth, &cfg.tune_targets, candidate.ctx);
     match bench_candidate(
         &cfg,
         &candidate,
         bench_pp,
-        depth.tg(),
-        depth.reps(),
+        bench_tg,
+        bench_reps,
         depth.timeout(),
         &cancel,
     ) {
@@ -2567,6 +2848,7 @@ where
                 decode_tok_s: 0.0,
                 vram_used_mb: None,
                 ok: false,
+                targets_met: false,
                 detail: reason.clone(),
                 profile: None,
             }));
@@ -2598,6 +2880,7 @@ where
                 cfg.gpu_profile = hw.gpu_name.clone();
             }
             let _ = cfg.save();
+            let (targets_met, verdict) = trial_verdict(&candidate, &cfg.tune_targets);
             emit(TuneEvent::Trial(TrialRecord {
                 label,
                 kv: kv_badge(&candidate),
@@ -2606,7 +2889,8 @@ where
                 decode_tok_s: candidate.decode_tok_s,
                 vram_used_mb: candidate.vram_used_mb,
                 ok: true,
-                detail: "OK".into(),
+                targets_met,
+                detail: verdict,
                 profile: Some(Box::new(candidate.clone())),
             }));
             emit(TuneEvent::Best(Box::new(candidate.clone())));
@@ -2817,6 +3101,7 @@ where
                     candidate.prefill_tok_s = round1(res.prefill_tok_s);
                     candidate.decode_tok_s = round1(res.decode_tok_s);
                     candidate.vram_used_mb = res.vram_used_mb;
+                    let (targets_met, verdict) = trial_verdict(&candidate, &cfg.tune_targets);
                     emit(TuneEvent::Trial(TrialRecord {
                         label,
                         kv: kv_badge(&candidate),
@@ -2825,7 +3110,8 @@ where
                         decode_tok_s: candidate.decode_tok_s,
                         vram_used_mb: candidate.vram_used_mb,
                         ok: true,
-                        detail: "OK".into(),
+                        targets_met,
+                        detail: verdict,
                         profile: Some(Box::new(candidate.clone())),
                     }));
                     return (Some(candidate), false);
@@ -2840,6 +3126,7 @@ where
                         decode_tok_s: 0.0,
                         vram_used_mb: None,
                         ok: false,
+                        targets_met: false,
                         detail: reason.clone(),
                         profile: None,
                     }));
@@ -4301,6 +4588,7 @@ mod tests {
             decode_tok_s: 52.0,
             vram_used_mb: Some(10240),
             ok: true,
+            targets_met: true,
             detail: "OK".into(),
             profile: Some(Box::new(p_same_diff_name)),
         }));
@@ -4312,6 +4600,7 @@ mod tests {
             decode_tok_s: 55.0,
             vram_used_mb: Some(10240),
             ok: true,
+            targets_met: true,
             detail: "OK".into(),
             profile: Some(Box::new(p_alt.clone())),
         }));
@@ -4329,5 +4618,103 @@ mod tests {
         assert!(load_tune_history_from(&path, "/models/b.gguf").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_prefill_target_prefers_faster_decode_above_floor() {
+        let targets = TuneTargets {
+            min_prefill_tok_s: Some(600.0),
+            prefill_optional_above_min: true,
+            ..TuneTargets::default()
+        };
+        let high_prefill = Profile {
+            ctx: 262144,
+            prefill_tok_s: 800.0,
+            decode_tok_s: 54.8,
+            quality_pct: 100.0,
+            works: true,
+            ..Profile::default()
+        };
+        let sweet_spot = Profile {
+            prefill_tok_s: 620.0,
+            decode_tok_s: 56.5,
+            ..high_prefill.clone()
+        };
+        let below_floor = Profile {
+            prefill_tok_s: 450.0,
+            decode_tok_s: 58.0,
+            ..high_prefill.clone()
+        };
+        let same_decode_more_prefill = Profile {
+            prefill_tok_s: 800.0,
+            decode_tok_s: 56.5,
+            ..high_prefill.clone()
+        };
+
+        // Above the 600 floor, faster decode wins across balanced, max-speed, and max-prefill.
+        assert!(is_better_for_goal_with(
+            "balanced",
+            &targets,
+            &sweet_spot,
+            &high_prefill
+        ));
+        assert!(is_better_for_goal_with(
+            "max-speed",
+            &targets,
+            &sweet_spot,
+            &high_prefill
+        ));
+        assert!(is_better_for_goal_with(
+            "max-prefill",
+            &targets,
+            &sweet_spot,
+            &high_prefill
+        ));
+        // Missing the 600 floor loses even with faster decode.
+        assert!(is_better_for_goal_with(
+            "max-speed",
+            &targets,
+            &high_prefill,
+            &below_floor
+        ));
+        assert!(is_better_for_goal_with(
+            "balanced",
+            &targets,
+            &sweet_spot,
+            &below_floor
+        ));
+        // Extra prefill still breaks exact decode ties.
+        assert!(is_better_for_goal_with(
+            "balanced",
+            &targets,
+            &same_decode_more_prefill,
+            &sweet_spot
+        ));
+        // Infeasible Pareto point never dominates a feasible one.
+        let frontier = prune_pareto_with(vec![below_floor.clone(), sweet_spot.clone()], &targets);
+        assert!(frontier.iter().any(|p| p.prefill_tok_s == 620.0));
+        // When no candidate meets the floor, closer shortfall wins.
+        let almost = Profile {
+            prefill_tok_s: 590.0,
+            decode_tok_s: 54.0,
+            ..high_prefill
+        };
+        assert!(is_better_for_goal_with(
+            "balanced",
+            &targets,
+            &almost,
+            &below_floor
+        ));
+        // Bench parameter overrides clamp pp safely to context.
+        let custom = TuneTargets {
+            bench_pp: Some(4096),
+            bench_tg: Some(128),
+            bench_reps: Some(3),
+            ..TuneTargets::default()
+        };
+        assert_eq!(
+            effective_bench_params(TuneDepth::Quick, &custom, 2048),
+            (1792, 128, 3)
+        );
     }
 }

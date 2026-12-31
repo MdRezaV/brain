@@ -397,6 +397,247 @@ impl PowerConfig {
     }
 }
 
+fn default_decode_weight() -> f64 {
+    0.65
+}
+
+fn default_prefill_weight() -> f64 {
+    0.35
+}
+
+/// User-defined performance targets, constraints, and stage controls for tuning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TuneTargets {
+    /// Minimum desired prefill throughput (tok/s); `None` means no floor.
+    #[serde(default)]
+    pub min_prefill_tok_s: Option<f64>,
+    /// When true, prefill above `min_prefill_tok_s` is optional (tie-breaker only).
+    #[serde(default)]
+    pub prefill_optional_above_min: bool,
+    /// Optional explicit cap on rewarded prefill (tok/s), independent of `min_prefill_tok_s`.
+    #[serde(default)]
+    pub prefill_cap_tok_s: Option<f64>,
+    /// Minimum desired decode throughput (tok/s); `None` means no floor.
+    #[serde(default)]
+    pub min_decode_tok_s: Option<f64>,
+    /// When true, decode above `min_decode_tok_s` is optional (tie-breaker only).
+    #[serde(default)]
+    pub decode_optional_above_min: bool,
+    /// Relative decode weight in composite scoring.
+    #[serde(default = "default_decode_weight")]
+    pub decode_weight: f64,
+    /// Relative prefill weight in composite scoring.
+    #[serde(default = "default_prefill_weight")]
+    pub prefill_weight: f64,
+    /// Minimum acceptable KV cache quality percentage; `None` means any.
+    #[serde(default)]
+    pub min_quality_pct: Option<f64>,
+    /// Optional maximum peak VRAM in MiB; `None` means rely only on desktop reserve.
+    #[serde(default)]
+    pub max_vram_mb: Option<u64>,
+    /// Override benchmark prompt length (`--pp`); `None` follows `TuneDepth`.
+    #[serde(default)]
+    pub bench_pp: Option<u32>,
+    /// Override benchmark generation length (`--tg`); `None` follows `TuneDepth`.
+    #[serde(default)]
+    pub bench_tg: Option<u32>,
+    /// Override benchmark repeat count (`--reps`); `None` follows `TuneDepth`.
+    #[serde(default)]
+    pub bench_reps: Option<u32>,
+    /// Allow Extended Tune to switch between GPU VRAM and Host RAM KV placement.
+    #[serde(default = "yes")]
+    pub allow_host_kv: bool,
+    /// Allow Extended Tune to toggle MTP/DFlash and sweep draft counts.
+    #[serde(default = "yes")]
+    pub allow_mtp_sweep: bool,
+    /// Allow Extended Tune to sweep speculative lookup drafters.
+    #[serde(default = "yes")]
+    pub allow_spec_sweep: bool,
+    /// Allow Extended Tune to sweep CPU tuning flags (`pin`, `prefill-cpu`, `fast-cpu`).
+    #[serde(default = "yes")]
+    pub allow_cpu_sweep: bool,
+    /// Run a Stage 6 refinement pass around the Stage 5 winner in Extended Tune.
+    #[serde(default = "yes")]
+    pub refine_pass: bool,
+}
+
+impl Default for TuneTargets {
+    fn default() -> Self {
+        Self {
+            min_prefill_tok_s: None,
+            prefill_optional_above_min: false,
+            prefill_cap_tok_s: None,
+            min_decode_tok_s: None,
+            decode_optional_above_min: false,
+            decode_weight: default_decode_weight(),
+            prefill_weight: default_prefill_weight(),
+            min_quality_pct: None,
+            max_vram_mb: None,
+            bench_pp: None,
+            bench_tg: None,
+            bench_reps: None,
+            allow_host_kv: true,
+            allow_mtp_sweep: true,
+            allow_spec_sweep: true,
+            allow_cpu_sweep: true,
+            refine_pass: true,
+        }
+    }
+}
+
+impl TuneTargets {
+    /// Effective ceiling above which extra prefill speed only breaks ties.
+    pub fn effective_prefill_cap(&self) -> Option<f64> {
+        let from_min = self
+            .prefill_optional_above_min
+            .then_some(self.min_prefill_tok_s)
+            .flatten();
+        match (from_min, self.prefill_cap_tok_s) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Effective ceiling above which extra decode speed only breaks ties.
+    pub fn effective_decode_cap(&self) -> Option<f64> {
+        self.decode_optional_above_min
+            .then_some(self.min_decode_tok_s)
+            .flatten()
+    }
+
+    /// List human-readable tags for any active constraint missed by `p`.
+    pub fn missed_constraints(&self, p: &Profile) -> Vec<String> {
+        let mut missed = Vec::new();
+        if let Some(min_p) = self.min_prefill_tok_s
+            && p.prefill_tok_s < min_p
+        {
+            missed.push(format!("prefill<{min_p:.0}"));
+        }
+        if let Some(min_d) = self.min_decode_tok_s
+            && p.decode_tok_s < min_d
+        {
+            missed.push(format!("decode<{min_d:.0}"));
+        }
+        if let Some(min_q) = self.min_quality_pct
+            && p.quality_pct + 1e-6 < min_q
+        {
+            missed.push(format!("q<{}", SamplingConfig::format_f64(min_q)));
+        }
+        if let Some(max_v) = self.max_vram_mb
+            && let Some(v) = p.vram_used_mb
+            && v > max_v
+        {
+            missed.push(format!("vram>{max_v}"));
+        }
+        missed
+    }
+
+    pub fn constraints_met(&self, p: &Profile) -> bool {
+        self.missed_constraints(p).is_empty()
+    }
+
+    /// Normalized total constraint violation (0.0 when all constraints are satisfied).
+    pub fn constraint_deficit(&self, p: &Profile) -> f64 {
+        let mut deficit = 0.0;
+        if let Some(min_p) = self.min_prefill_tok_s
+            && p.prefill_tok_s < min_p
+        {
+            deficit += (min_p - p.prefill_tok_s) / min_p.max(1.0);
+        }
+        if let Some(min_d) = self.min_decode_tok_s
+            && p.decode_tok_s < min_d
+        {
+            deficit += (min_d - p.decode_tok_s) / min_d.max(1.0);
+        }
+        if let Some(min_q) = self.min_quality_pct
+            && p.quality_pct + 1e-6 < min_q
+        {
+            deficit += (min_q - p.quality_pct) / 5.0;
+        }
+        if let Some(max_v) = self.max_vram_mb
+            && let Some(v) = p.vram_used_mb
+            && v > max_v
+        {
+            deficit += (v - max_v) as f64 / max_v.max(1) as f64;
+        }
+        deficit
+    }
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = self.min_prefill_tok_s {
+            if self.prefill_optional_above_min {
+                parts.push(format!("prefill≥{p:.0} (cap)"));
+            } else {
+                parts.push(format!("prefill≥{p:.0}"));
+            }
+        }
+        if let Some(cap) = self.prefill_cap_tok_s
+            && self.effective_prefill_cap() == Some(cap)
+            && !(self.prefill_optional_above_min && self.min_prefill_tok_s == Some(cap))
+        {
+            parts.push(format!("prefill cap {cap:.0}"));
+        }
+        if let Some(d) = self.min_decode_tok_s {
+            if self.decode_optional_above_min {
+                parts.push(format!("decode≥{d:.0} (cap)"));
+            } else {
+                parts.push(format!("decode≥{d:.0}"));
+            }
+        }
+        let wd = (self.decode_weight * 100.0).round() as i32;
+        let wp = (self.prefill_weight * 100.0).round() as i32;
+        if (self.decode_weight - default_decode_weight()).abs() > 1e-4
+            || (self.prefill_weight - default_prefill_weight()).abs() > 1e-4
+        {
+            parts.push(format!("w {wd}/{wp}"));
+        }
+        if let Some(q) = self.min_quality_pct {
+            parts.push(format!("q≥{}%", SamplingConfig::format_f64(q)));
+        }
+        if let Some(v) = self.max_vram_mb {
+            parts.push(format!("vram≤{v}M"));
+        }
+        if let Some(pp) = self.bench_pp {
+            parts.push(format!("pp {pp}"));
+        }
+        if let Some(tg) = self.bench_tg {
+            parts.push(format!("tg {tg}"));
+        }
+        if let Some(r) = self.bench_reps {
+            parts.push(format!("{r}x"));
+        }
+        let mut skipped = Vec::new();
+        if !self.allow_host_kv {
+            skipped.push("no-HostKV");
+        }
+        if !self.allow_mtp_sweep {
+            skipped.push("no-MTP-sweep");
+        }
+        if !self.allow_spec_sweep {
+            skipped.push("no-Spec");
+        }
+        if !self.allow_cpu_sweep {
+            skipped.push("no-CPU");
+        }
+        if !self.refine_pass {
+            skipped.push("no-refine");
+        }
+        parts.extend(skipped.into_iter().map(String::from));
+        if parts.is_empty() {
+            "Default (no caps · 65/35 · refine on)".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 /// One model's own profile table, tuning settings, and sampling parameters.
 ///
 /// The top-level `profiles`, `serve_profile`, `tune_*`, and `sampling` fields
@@ -425,6 +666,8 @@ pub struct ModelTable {
     pub tune_realistic_prompt: Option<bool>,
     #[serde(default)]
     pub bench_prompt_file: Option<String>,
+    #[serde(default)]
+    pub tune_targets: Option<TuneTargets>,
     #[serde(default)]
     pub sampling: Option<SamplingConfig>,
 }
@@ -455,6 +698,7 @@ fn default_model_table_for(path: &str) -> ModelTable {
             tune_find_max_ctx: Some(true),
             tune_realistic_prompt: Some(true),
             bench_prompt_file: None,
+            tune_targets: Some(TuneTargets::default()),
             sampling: Some(SamplingConfig::default()),
         };
     }
@@ -483,6 +727,7 @@ fn default_model_table() -> ModelTable {
         tune_find_max_ctx: Some(true),
         tune_realistic_prompt: Some(true),
         bench_prompt_file: None,
+        tune_targets: Some(TuneTargets::default()),
         sampling: Some(SamplingConfig::default()),
     }
 }
@@ -566,6 +811,9 @@ pub struct Config {
     /// Optional path to a custom prompt file passed to `rustingstrata bench --prompt-file`
     #[serde(default)]
     pub bench_prompt_file: Option<String>,
+    /// User-defined performance targets, constraints, and stage controls for tuning
+    #[serde(default)]
+    pub tune_targets: TuneTargets,
     /// Default sampling parameters passed to `rustingstrata serve`
     #[serde(default)]
     pub sampling: SamplingConfig,
@@ -803,6 +1051,7 @@ impl Default for Config {
             tune_find_max_ctx: true,
             tune_realistic_prompt: true,
             bench_prompt_file: None,
+            tune_targets: TuneTargets::default(),
             sampling: SamplingConfig::default(),
             power: PowerConfig::default(),
             model_tables: BTreeMap::new(),
@@ -1028,6 +1277,7 @@ impl Config {
             tune_find_max_ctx: Some(self.tune_find_max_ctx),
             tune_realistic_prompt: Some(self.tune_realistic_prompt),
             bench_prompt_file: self.bench_prompt_file.clone(),
+            tune_targets: Some(self.tune_targets.clone()),
             sampling: Some(self.sampling.clone()),
         };
         self.model_tables.insert(self.model.clone(), table);
@@ -1067,6 +1317,9 @@ impl Config {
             self.tune_realistic_prompt = v;
         }
         self.bench_prompt_file = table.bench_prompt_file.clone();
+        if let Some(t) = &table.tune_targets {
+            self.tune_targets = t.clone();
+        }
         if let Some(s) = &table.sampling {
             self.sampling = s.clone();
         }
@@ -1433,6 +1686,11 @@ impl Config {
         let val = self.tune_realistic_prompt;
         self.save()?;
         Ok(val)
+    }
+
+    pub fn set_tune_targets(&mut self, targets: TuneTargets) -> Result<()> {
+        self.tune_targets = targets;
+        self.save()
     }
 
     /// Return a collision-free auto-generated name for `profile`, ignoring `ignore_name`.
@@ -2073,5 +2331,43 @@ mod tests {
             .replace("[power]\n", "");
         let decoded_legacy: Config = toml::from_str(&legacy).unwrap();
         assert!(decoded_legacy.power.is_empty());
+    }
+
+    #[test]
+    fn tune_targets_cap_constraints_and_summary() {
+        let mut t = TuneTargets::default();
+        assert!(t.is_default());
+        assert_eq!(t.effective_prefill_cap(), None);
+
+        t.min_prefill_tok_s = Some(600.0);
+        t.prefill_optional_above_min = true;
+        t.min_decode_tok_s = Some(55.0);
+        t.decode_weight = 0.85;
+        t.prefill_weight = 0.15;
+        assert_eq!(t.effective_prefill_cap(), Some(600.0));
+        assert!(t.summary().contains("prefill≥600 (cap)"));
+        assert!(t.summary().contains("decode≥55"));
+
+        let ok = Profile {
+            prefill_tok_s: 620.0,
+            decode_tok_s: 56.0,
+            quality_pct: 100.0,
+            works: true,
+            ..Profile::default()
+        };
+        assert!(t.constraints_met(&ok));
+        assert_eq!(t.constraint_deficit(&ok), 0.0);
+
+        let low_p = Profile {
+            prefill_tok_s: 450.0,
+            ..ok
+        };
+        assert!(!t.constraints_met(&low_p));
+        assert_eq!(t.missed_constraints(&low_p), vec!["prefill<600"]);
+        assert!(t.constraint_deficit(&low_p) > 0.2);
+
+        let serialized = toml::to_string(&t).unwrap();
+        let back: TuneTargets = toml::from_str(&serialized).unwrap();
+        assert_eq!(back, t);
     }
 }

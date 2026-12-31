@@ -1147,6 +1147,25 @@ impl Brain {
         }
     }
 
+    pub fn update_tune_targets(&mut self, f: impl FnOnce(&mut crate::config::TuneTargets)) {
+        let mut targets = self.config.tune_targets.clone();
+        f(&mut targets);
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_tune_targets(targets) {
+            self.say(format!("Could not save tune targets. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            format!("Targets: {}", self.config.tune_targets.summary()),
+            true,
+        );
+    }
+
+    pub fn reset_tune_targets(&mut self) {
+        self.update_tune_targets(|t| *t = crate::config::TuneTargets::default());
+    }
+
     pub fn generate_profiles(&mut self, replace: bool) {
         let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
         let opts = crate::tuner::TuneOptions::from_config(&self.config);

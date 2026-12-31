@@ -250,11 +250,24 @@ Options for brain tune
 
   --mode <m>           full, max-speed, max-prefill, max-context, balanced, extended, all or calibrate
   --profile <name>     Optimize one specific profile
-  --extended           Keep KV, ctx & VRAM reserve fixed; test chunk, HostKV, MTP, PLE, Spec & CPU
+  --extended           Keep KV, ctx & VRAM reserve fixed; test chunk, HostKV, MTP, PLE, Spec, CPU & refine
   --depth <d>          quick, standard or thorough
   --kv <list>          Comma-separated KV formats for this run (e.g. q2,q4)
   --contexts <list>    Comma-separated context sizes in K (e.g. 32,64,128)
   --vram-margin <mb>   Override desktop VRAM reserve for this run
+  --min-prefill <tps>  Minimum required prefill tok/s (floor constraint)
+  --prefill-cap <tps>  Ignore prefill gains above this tok/s (tie-breaker only)
+  --cap-prefill        Treat prefill above --min-prefill as optional
+  --min-decode <tps>   Minimum required decode tok/s (floor constraint)
+  --cap-decode         Treat decode above --min-decode as optional
+  --decode-weight <w>  Relative decode weight in scoring (default 0.65)
+  --prefill-weight <w> Relative prefill weight in scoring (default 0.35)
+  --min-quality <pct>  Minimum acceptable KV quality percent
+  --max-vram <mb>      Optional peak VRAM cap in MiB
+  --pp <tokens>        Override benchmark prompt length
+  --tg <tokens>        Override benchmark generation length
+  --reps <n>           Override benchmark repeat count
+  --refine / --no-refine Toggle Stage 6 refinement pass in Extended Tune
 
 Options for brain power
 
@@ -1137,6 +1150,105 @@ fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     if let Some(ctxs) = flag(args, "--contexts") {
         cfg.tune_contexts_k = parse_ctx_k_list(&ctxs)?;
     }
+    if let Some(v) = flag(args, "--min-prefill") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --min-prefill '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && val >= 0.0,
+            "--min-prefill must be non-negative"
+        );
+        cfg.tune_targets.min_prefill_tok_s = (val > 0.0).then_some(val);
+    }
+    if let Some(v) = flag(args, "--prefill-cap") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --prefill-cap '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && val >= 0.0,
+            "--prefill-cap must be non-negative"
+        );
+        cfg.tune_targets.prefill_cap_tok_s = (val > 0.0).then_some(val);
+    }
+    if has_flag(args, "--cap-prefill") {
+        cfg.tune_targets.prefill_optional_above_min = true;
+    }
+    if let Some(v) = flag(args, "--min-decode") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --min-decode '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && val >= 0.0,
+            "--min-decode must be non-negative"
+        );
+        cfg.tune_targets.min_decode_tok_s = (val > 0.0).then_some(val);
+    }
+    if has_flag(args, "--cap-decode") {
+        cfg.tune_targets.decode_optional_above_min = true;
+    }
+    if let Some(v) = flag(args, "--decode-weight") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --decode-weight '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && val >= 0.0,
+            "--decode-weight must be non-negative"
+        );
+        cfg.tune_targets.decode_weight = val;
+    }
+    if let Some(v) = flag(args, "--prefill-weight") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --prefill-weight '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && val >= 0.0,
+            "--prefill-weight must be non-negative"
+        );
+        cfg.tune_targets.prefill_weight = val;
+    }
+    if let Some(v) = flag(args, "--min-quality") {
+        let val: f64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --min-quality '{v}'"))?;
+        anyhow::ensure!(
+            val.is_finite() && (0.0..=100.0).contains(&val),
+            "--min-quality must be between 0 and 100"
+        );
+        cfg.tune_targets.min_quality_pct = (val > 0.0).then_some(val);
+    }
+    if let Some(v) = flag(args, "--max-vram") {
+        let val: u64 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --max-vram '{v}'"))?;
+        cfg.tune_targets.max_vram_mb = (val > 0).then_some(val);
+    }
+    if let Some(v) = flag(args, "--pp") {
+        let val: u32 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --pp '{v}'"))?;
+        anyhow::ensure!(val >= 64, "--pp must be at least 64");
+        cfg.tune_targets.bench_pp = Some(val);
+    }
+    if let Some(v) = flag(args, "--tg") {
+        let val: u32 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --tg '{v}'"))?;
+        anyhow::ensure!(val >= 1, "--tg must be at least 1");
+        cfg.tune_targets.bench_tg = Some(val);
+    }
+    if let Some(v) = flag(args, "--reps") {
+        let val: u32 = v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid --reps '{v}'"))?;
+        anyhow::ensure!(val >= 1, "--reps must be at least 1");
+        cfg.tune_targets.bench_reps = Some(val);
+    }
+    if has_flag(args, "--refine") {
+        cfg.tune_targets.refine_pass = true;
+    }
+    if has_flag(args, "--no-refine") {
+        cfg.tune_targets.refine_pass = false;
+    }
     let depth = match flag(args, "--depth") {
         Some(d) => tuner::TuneDepth::parse(&d).ok_or_else(|| {
             anyhow::anyhow!("Unknown depth '{d}' (use quick, standard, thorough)")
@@ -1181,13 +1293,19 @@ fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         }
         tuner::TuneEvent::Trial(t) => {
             if t.ok {
+                let tag = if t.targets_met { "PASS" } else { "MISS" };
                 println!(
-                    "  PASS  prefill {:6.1} tok/s · decode {:5.1} tok/s{}",
+                    "  {tag}  prefill {:6.1} tok/s · decode {:5.1} tok/s{}{}",
                     t.prefill_tok_s,
                     t.decode_tok_s,
                     t.vram_used_mb
                         .map(|m| format!(" · VRAM {m} MiB"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    if t.targets_met {
+                        String::new()
+                    } else {
+                        format!(" · {}", t.detail)
+                    }
                 );
             } else {
                 println!("  FAIL  {}", t.detail);
@@ -1455,7 +1573,10 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
                 | "--no-wait",
             ) => continue,
             ("profiles", "generate" | "--replace") => continue,
-            ("tune", "--extended") => continue,
+            (
+                "tune",
+                "--extended" | "--cap-prefill" | "--cap-decode" | "--refine" | "--no-refine",
+            ) => continue,
             ("power", "--reset" | "--turbo" | "--no-turbo") => continue,
             ("config", "--auto" | "--opencode-auto" | "--no-opencode-auto") => continue,
             ("sync", "--revert") => continue,
@@ -1469,7 +1590,9 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
             | ("profiles", "--kv")
             | (
                 "tune",
-                "--mode" | "--profile" | "--depth" | "--vram-margin" | "--kv" | "--contexts",
+                "--mode" | "--profile" | "--depth" | "--vram-margin" | "--kv" | "--contexts"
+                | "--min-prefill" | "--prefill-cap" | "--min-decode" | "--decode-weight"
+                | "--prefill-weight" | "--min-quality" | "--max-vram" | "--pp" | "--tg" | "--reps",
             )
             | ("power", "--gpu" | "--cpu-watts" | "--cpu-pl2" | "--cpu-mhz" | "--epp")
             | ("config", "--vram-margin" | "--ram-margin" | "--renderer") => {

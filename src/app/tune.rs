@@ -21,6 +21,7 @@ pub struct TuneState {
     pub running: bool,
     pub cancel: Option<Arc<AtomicBool>>,
     pub depth: TuneDepth,
+    pub targets_open: bool,
     pub mode_label: String,
     pub step_index: usize,
     pub step_total: usize,
@@ -39,6 +40,7 @@ impl Default for TuneState {
             running: false,
             cancel: None,
             depth: TuneDepth::Standard,
+            targets_open: true,
             mode_label: String::new(),
             step_index: 0,
             step_total: 0,
@@ -86,8 +88,10 @@ impl TuneState {
 
     pub fn clear_history(&mut self) {
         let depth = self.depth;
+        let targets_open = self.targets_open;
         *self = Self {
             depth,
+            targets_open,
             ..Self::default()
         };
     }
@@ -588,6 +592,575 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 ),
         );
 
+    let targets = app.config.tune_targets.clone();
+    let targets_open = app.tune.targets_open;
+    let targets_summary = targets.summary();
+    let min_prefill = targets.min_prefill_tok_s;
+    let min_decode = targets.min_decode_tok_s;
+    let prefill_cap_on = targets.prefill_optional_above_min;
+    let decode_cap_on = targets.decode_optional_above_min;
+    let bias_presets: &[(&str, f64, f64)] = &[
+        ("Decode", 1.0, 0.0),
+        ("85/15", 0.85, 0.15),
+        ("65/35", 0.65, 0.35),
+        ("35/65", 0.35, 0.65),
+        ("Prefill", 0.0, 1.0),
+    ];
+    let prefill_presets: &[(&str, Option<f64>)] = &[
+        ("Off", None),
+        ("300", Some(300.0)),
+        ("450", Some(450.0)),
+        ("600", Some(600.0)),
+        ("800", Some(800.0)),
+        ("1K", Some(1000.0)),
+    ];
+    let decode_presets: &[(&str, Option<f64>)] = &[
+        ("Off", None),
+        ("30", Some(30.0)),
+        ("40", Some(40.0)),
+        ("50", Some(50.0)),
+        ("60", Some(60.0)),
+        ("75", Some(75.0)),
+    ];
+    let quality_presets: &[(&str, Option<f64>)] = &[
+        ("Any", None),
+        ("97%", Some(97.0)),
+        ("98.5%", Some(98.5)),
+        ("99.4%", Some(99.4)),
+        ("100%", Some(100.0)),
+    ];
+    let max_vram_presets: &[(&str, Option<u64>)] = &[
+        ("Off", None),
+        ("6G", Some(6144)),
+        ("8G", Some(8192)),
+        ("10G", Some(10240)),
+        ("12G", Some(12288)),
+    ];
+    let pp_presets: &[(&str, Option<u32>)] = &[
+        ("Auto", None),
+        ("512", Some(512)),
+        ("1K", Some(1024)),
+        ("2K", Some(2048)),
+        ("4K", Some(4096)),
+        ("8K", Some(8192)),
+    ];
+    let tg_presets: &[(&str, Option<u32>)] = &[
+        ("Auto", None),
+        ("32", Some(32)),
+        ("64", Some(64)),
+        ("128", Some(128)),
+        ("256", Some(256)),
+    ];
+    let reps_presets: &[(&str, Option<u32>)] = &[
+        ("Auto", None),
+        ("1×", Some(1)),
+        ("2×", Some(2)),
+        ("3×", Some(3)),
+    ];
+
+    let targets_section = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(widgets::chip(
+                            "toggle-targets-panel",
+                            if targets_open {
+                                "Targets & scoring ▾"
+                            } else {
+                                "Targets & scoring ▸"
+                            },
+                            !targets.is_default(),
+                            cx.listener(|this, _, _, cx| {
+                                this.tune.targets_open = !this.tune.targets_open;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(widgets::tag(targets_summary.clone())),
+                )
+                .when(!targets.is_default(), |d| {
+                    d.child(
+                        Button::new("reset-tune-targets")
+                            .ghost()
+                            .compact()
+                            .disabled(busy)
+                            .label("Reset targets")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_tune_targets();
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
+        .when(targets_open, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Min prefill"),
+                            )
+                            .child(
+                                Button::new("min-pp-down")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(busy || min_prefill.is_none())
+                                    .icon(Icon::new(IconName::Minus))
+                                    .accessibility_label("Decrease minimum prefill")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_tune_targets(|t| {
+                                            let next = t.min_prefill_tok_s.unwrap_or(0.0) - 50.0;
+                                            t.min_prefill_tok_s = (next >= 50.0).then_some(next);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .text_center()
+                                    .text_size(px(12.))
+                                    .font_family(theme::MONO)
+                                    .text_color(if min_prefill.is_some() {
+                                        theme::prefill()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(
+                                        min_prefill
+                                            .map(|v| format!("{v:.0}"))
+                                            .unwrap_or_else(|| "Off".into()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("min-pp-up")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(busy)
+                                    .icon(Icon::new(IconName::Plus))
+                                    .accessibility_label("Increase minimum prefill")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_tune_targets(|t| {
+                                            let next = t.min_prefill_tok_s.unwrap_or(0.0) + 50.0;
+                                            t.min_prefill_tok_s = Some(next.min(10_000.0));
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(prefill_presets.iter().map(|&(label, val)| {
+                                let active = match (min_prefill, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+                                    _ => false,
+                                };
+                                widgets::chip(
+                                    format!("min-pp-{label}"),
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.min_prefill_tok_s = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }))
+                            .child(widgets::chip(
+                                "cap-pp-at-min",
+                                "Cap @ min",
+                                prefill_cap_on,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.prefill_optional_above_min =
+                                                !t.prefill_optional_above_min;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Min decode"),
+                            )
+                            .child(
+                                Button::new("min-tg-down")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(busy || min_decode.is_none())
+                                    .icon(Icon::new(IconName::Minus))
+                                    .accessibility_label("Decrease minimum decode")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_tune_targets(|t| {
+                                            let next = t.min_decode_tok_s.unwrap_or(0.0) - 2.0;
+                                            t.min_decode_tok_s = (next >= 2.0).then_some(next);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .text_center()
+                                    .text_size(px(12.))
+                                    .font_family(theme::MONO)
+                                    .text_color(if min_decode.is_some() {
+                                        theme::decode()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(
+                                        min_decode
+                                            .map(|v| format!("{v:.0}"))
+                                            .unwrap_or_else(|| "Off".into()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("min-tg-up")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(busy)
+                                    .icon(Icon::new(IconName::Plus))
+                                    .accessibility_label("Increase minimum decode")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_tune_targets(|t| {
+                                            let next = t.min_decode_tok_s.unwrap_or(0.0) + 2.0;
+                                            t.min_decode_tok_s = Some(next.min(1000.0));
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(decode_presets.iter().map(|&(label, val)| {
+                                let active = match (min_decode, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+                                    _ => false,
+                                };
+                                widgets::chip(
+                                    format!("min-tg-{label}"),
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.min_decode_tok_s = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }))
+                            .child(widgets::chip(
+                                "cap-tg-at-min",
+                                "Cap @ min",
+                                decode_cap_on,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.decode_optional_above_min =
+                                                !t.decode_optional_above_min;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Bias"),
+                            )
+                            .children(bias_presets.iter().map(|&(label, wd, wp)| {
+                                let active = (targets.decode_weight - wd).abs() < 1e-3
+                                    && (targets.prefill_weight - wp).abs() < 1e-3;
+                                widgets::chip(
+                                    format!("bias-{label}"),
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| {
+                                                t.decode_weight = wd;
+                                                t.prefill_weight = wp;
+                                            });
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Quality"),
+                            )
+                            .children(quality_presets.iter().map(|&(label, val)| {
+                                let active = match (targets.min_quality_pct, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+                                    _ => false,
+                                };
+                                widgets::chip(
+                                    format!("min-q-{label}"),
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.min_quality_pct = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Max VRAM"),
+                            )
+                            .children(max_vram_presets.iter().map(|&(label, val)| {
+                                widgets::chip(
+                                    format!("max-vram-{label}"),
+                                    label,
+                                    targets.max_vram_mb == val,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.max_vram_mb = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("PP"),
+                            )
+                            .children(pp_presets.iter().map(|&(label, val)| {
+                                widgets::chip(
+                                    format!("bench-pp-{label}"),
+                                    label,
+                                    targets.bench_pp == val,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.bench_pp = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .ml_2()
+                                    .mr_1()
+                                    .child("TG"),
+                            )
+                            .children(tg_presets.iter().map(|&(label, val)| {
+                                widgets::chip(
+                                    format!("bench-tg-{label}"),
+                                    label,
+                                    targets.bench_tg == val,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.bench_tg = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .ml_2()
+                                    .mr_1()
+                                    .child("Reps"),
+                            )
+                            .children(reps_presets.iter().map(|&(label, val)| {
+                                widgets::chip(
+                                    format!("bench-reps-{label}"),
+                                    label,
+                                    targets.bench_reps == val,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| t.bench_reps = val);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .mr_1()
+                                    .child("Stages"),
+                            )
+                            .child(widgets::chip(
+                                "stage-host-kv",
+                                "HostKV",
+                                targets.allow_host_kv,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.allow_host_kv = !t.allow_host_kv;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(widgets::chip(
+                                "stage-mtp",
+                                if hw.is_llama { "DFlash" } else { "MTP" },
+                                targets.allow_mtp_sweep,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.allow_mtp_sweep = !t.allow_mtp_sweep;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(widgets::chip(
+                                "stage-spec",
+                                "Spec",
+                                targets.allow_spec_sweep,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.allow_spec_sweep = !t.allow_spec_sweep;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .when(!hw.is_llama, |s| {
+                                s.child(widgets::chip(
+                                    "stage-cpu",
+                                    "CPU",
+                                    targets.allow_cpu_sweep,
+                                    cx.listener(|this, _, _, cx| {
+                                        if !this.tune.running {
+                                            this.update_tune_targets(|t| {
+                                                t.allow_cpu_sweep = !t.allow_cpu_sweep;
+                                            });
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            })
+                            .child(widgets::chip(
+                                "stage-refine",
+                                "Refine",
+                                targets.refine_pass,
+                                cx.listener(|this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.update_tune_targets(|t| {
+                                            t.refine_pass = !t.refine_pass;
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            )
+        });
+
+    let hw_card = hw_card
+        .child(div().h(px(1.)).w_full().bg(theme::border_soft()))
+        .child(targets_section);
+
     // ---- Left panel: Auto-Tune modes & bench depth ------------------------
     let depth_bar = div()
         .flex()
@@ -783,18 +1356,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             cx,
         ));
 
+    let (eff_pp, eff_tg, eff_reps) =
+        crate::tuner::effective_bench_params(app.tune.depth, &targets, 1024 * 1024);
     let left_panel = div()
         .w(px(364.))
         .flex_shrink_0()
         .h_full()
         .child(widgets::panel(
             "Auto-Tune",
-            Some(format!(
-                "pp {} · tg {} · {}x",
-                app.tune.depth.pp(),
-                app.tune.depth.tg(),
-                app.tune.depth.reps()
-            )),
+            Some(format!("pp {eff_pp} · tg {eff_tg} · {eff_reps}x")),
             modes_body,
         ));
 
@@ -999,9 +1569,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
             let rows = app.tune.trials.iter().enumerate().rev().map(|(idx, t)| {
                 let status_text = if t.ok {
-                    t.vram_used_mb
-                        .map(|m| format!("{m} MiB"))
-                        .unwrap_or_else(|| "OK".into())
+                    let vram = t.vram_used_mb.map(|m| format!("{m} MiB"));
+                    if t.targets_met {
+                        vram.unwrap_or_else(|| "OK".into())
+                    } else {
+                        match vram {
+                            Some(v) => format!("{} · {v}", t.detail),
+                            None => t.detail.clone(),
+                        }
+                    }
                 } else {
                     t.detail.clone()
                 };
@@ -1112,7 +1688,13 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .child(widgets::td(
                         widgets::Col::RestRight,
                         status_text,
-                        if t.ok { theme::ok() } else { theme::danger() },
+                        if !t.ok {
+                            theme::danger()
+                        } else if t.targets_met {
+                            theme::ok()
+                        } else {
+                            theme::warn()
+                        },
                     ))
                     .child(action_cell)
             });
@@ -1230,6 +1812,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .collect::<Vec<_>>()
                             .join(", "),
                     ))
+                    .child(widgets::kv("Targets", targets_summary))
                     .child(widgets::kv(
                         "Saved profiles",
                         format!("{total_profiles} total · {measured_profiles} benchmarked"),
@@ -1274,7 +1857,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .p_4()
         .size_full()
         // short windows scroll the page instead of squeezing the panels flat
-        .min_h(px(620.))
+        .min_h(px(740.))
         .child(hw_card)
         .child(
             div()
