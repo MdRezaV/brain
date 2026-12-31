@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::config::{Config, Profile};
 use crate::sys::SysInfo;
@@ -263,7 +265,7 @@ impl TuneDepth {
 }
 
 /// Record of one benchmark trial executed by the auto-tuner.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialRecord {
     pub label: String,
     pub kv: String,
@@ -273,6 +275,142 @@ pub struct TrialRecord {
     pub vram_used_mb: Option<u64>,
     pub ok: bool,
     pub detail: String,
+    /// Full measured profile settings for passing trials so users can manually pick any candidate.
+    #[serde(default)]
+    pub profile: Option<Box<Profile>>,
+}
+
+/// Persisted snapshot of the most recent tuning run for one model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TuneHistoryEntry {
+    #[serde(default)]
+    pub mode_label: String,
+    #[serde(default)]
+    pub best: Option<Profile>,
+    #[serde(default)]
+    pub trials: Vec<TrialRecord>,
+    #[serde(default)]
+    pub summary: Option<(String, bool)>,
+    #[serde(default)]
+    pub picked_trial: Option<usize>,
+}
+
+impl TuneHistoryEntry {
+    pub fn apply(&mut self, event: &TuneEvent) {
+        match event {
+            TuneEvent::Started { mode, .. } => {
+                self.mode_label = mode.clone();
+                self.best = None;
+                self.trials.clear();
+                self.summary = None;
+                self.picked_trial = None;
+            }
+            TuneEvent::Trial(record) => {
+                self.trials.push(record.clone());
+            }
+            TuneEvent::Best(profile) => {
+                self.best = Some((**profile).clone());
+            }
+            TuneEvent::Finished {
+                summary,
+                ok,
+                cancelled,
+            } => {
+                self.summary = Some((summary.clone(), *ok && !*cancelled));
+            }
+            TuneEvent::Step { .. }
+            | TuneEvent::ProfileUpdated(_)
+            | TuneEvent::ProfilesSynced(_)
+            | TuneEvent::Log(_) => {}
+        }
+    }
+}
+
+fn tune_history_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ed".to_string());
+    PathBuf::from(format!("{home}/.local/state/brain/tune-history.json"))
+}
+
+fn load_tune_history_from(path: &Path, model_key: &str) -> Option<TuneHistoryEntry> {
+    if model_key.is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let map: BTreeMap<String, TuneHistoryEntry> = serde_json::from_str(&text).ok()?;
+    map.get(model_key)
+        .filter(|e| !e.trials.is_empty() || e.best.is_some())
+        .cloned()
+}
+
+fn save_tune_history_to(path: &Path, model_key: &str, entry: &TuneHistoryEntry) -> Result<()> {
+    if model_key.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut map: BTreeMap<String, TuneHistoryEntry> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if entry.trials.is_empty() && entry.best.is_none() && entry.summary.is_none() {
+        map.remove(model_key);
+    } else {
+        map.insert(model_key.to_string(), entry.clone());
+    }
+    let text = serde_json::to_string_pretty(&map)?;
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_tune_history(model_path: &str) -> Option<TuneHistoryEntry> {
+    let key = crate::models::first_shard(Path::new(model_path));
+    load_tune_history_from(&tune_history_path(), &key)
+}
+
+pub fn save_tune_history(model_path: &str, entry: &TuneHistoryEntry) -> Result<()> {
+    let key = crate::models::first_shard(Path::new(model_path));
+    save_tune_history_to(&tune_history_path(), &key, entry)
+}
+
+/// True when two profiles share the same runtime configuration knobs (ignoring name/metrics).
+pub fn is_same_candidate(a: &Profile, b: &Profile) -> bool {
+    a.ctx == b.ctx
+        && a.kv.eq_ignore_ascii_case(&b.kv)
+        && a.k == b.k
+        && a.v == b.v
+        && a.chunk == b.chunk
+        && a.kv_host.as_deref().filter(|s| !s.is_empty())
+            == b.kv_host.as_deref().filter(|s| !s.is_empty())
+        && a.mtp == b.mtp
+        && (if a.mtp { a.mtp_drafts } else { None }) == (if b.mtp { b.mtp_drafts } else { None })
+        && a.ple_rows.as_deref().filter(|s| !s.is_empty())
+            == b.ple_rows.as_deref().filter(|s| !s.is_empty())
+        && a.spec_type
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none")
+            == b.spec_type
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "none")
+        && a.pin == b.pin
+        && a.prefill_cpu == b.prefill_cpu
+        && a.fast_cpu == b.fast_cpu
+        && a.parallel == b.parallel
+}
+
+fn full_suite_trial_name(p: &Profile) -> String {
+    let mut name = format!("{}-{}", p.kv.to_uppercase(), ctx_k_label(p.ctx));
+    if !p.mtp {
+        name.push_str("-0");
+    }
+    if p.kv_host.as_deref().is_some_and(|h| !h.is_empty()) {
+        name.push_str("-HostKV");
+    }
+    name.push_str(&format!("-c{}", p.chunk));
+    if p.mtp {
+        name.push_str(&format!("-m{}", p.mtp_drafts.unwrap_or(1)));
+    }
+    name
 }
 
 /// Live progress notifications from the background tuner thread.
@@ -995,21 +1133,41 @@ where
         }
     }
 
+    let should_save_history = !matches!(mode, TuneMode::Calibrate);
+    let history_model = cfg.model_path();
+    let history = std::cell::RefCell::new(TuneHistoryEntry::default());
+    let emit_tracked = move |ev: TuneEvent| {
+        if should_save_history {
+            let save_now = {
+                let mut h = history.borrow_mut();
+                h.apply(&ev);
+                matches!(ev, TuneEvent::Finished { .. })
+            };
+            if save_now {
+                let snapshot = history.borrow().clone();
+                let _ = save_tune_history(&history_model, &snapshot);
+            }
+        }
+        emit(ev);
+    };
+
     match mode {
-        TuneMode::Calibrate => run_calibrate(cfg, &hw, &opts, cancel, emit),
-        TuneMode::MaxContext => run_max_context(cfg, &hw, &opts, depth, cancel, emit),
-        TuneMode::FullSuite => run_full_suite(cfg, &hw, &opts, depth, cancel, emit),
+        TuneMode::Calibrate => run_calibrate(cfg, &hw, &opts, cancel, emit_tracked),
+        TuneMode::MaxContext => run_max_context(cfg, &hw, &opts, depth, cancel, emit_tracked),
+        TuneMode::FullSuite => run_full_suite(cfg, &hw, &opts, depth, cancel, emit_tracked),
         TuneMode::MaxSpeed | TuneMode::MaxPrefill | TuneMode::Balanced => {
-            run_per_context_sweep(cfg, &hw, &opts, &mode, depth, cancel, emit)
+            run_per_context_sweep(cfg, &hw, &opts, &mode, depth, cancel, emit_tracked)
         }
         TuneMode::SingleProfile(name) => {
-            run_profile_list(cfg, &hw, Some(name), depth, cancel, emit)
+            run_profile_list(cfg, &hw, Some(name), depth, cancel, emit_tracked)
         }
         TuneMode::ExtendedProfile(name) => {
-            run_extended_profile(cfg, &hw, name, depth, cancel, emit)
+            run_extended_profile(cfg, &hw, name, depth, cancel, emit_tracked)
         }
-        TuneMode::BenchProfile(name) => run_bench_profile(cfg, &hw, name, depth, cancel, emit),
-        TuneMode::AllProfiles => run_profile_list(cfg, &hw, None, depth, cancel, emit),
+        TuneMode::BenchProfile(name) => {
+            run_bench_profile(cfg, &hw, name, depth, cancel, emit_tracked)
+        }
+        TuneMode::AllProfiles => run_profile_list(cfg, &hw, None, depth, cancel, emit_tracked),
     }
 }
 
@@ -1164,6 +1322,7 @@ where
                                 vram_used_mb: None,
                                 ok: false,
                                 detail: reason.clone(),
+                                profile: None,
                             }));
                             if kv_unsupported {
                                 unsupported_kvs.insert(kv_lo.clone());
@@ -1187,6 +1346,9 @@ where
                             candidate.decode_tok_s = round1(res.decode_tok_s);
                             candidate.vram_used_mb = res.vram_used_mb;
 
+                            let mut trial_profile = candidate.clone();
+                            trial_profile.name = full_suite_trial_name(&candidate);
+                            trial_profile.tuned_gpu = Some(hw.gpu_name.clone());
                             emit(TuneEvent::Trial(TrialRecord {
                                 label,
                                 kv: kv_badge(&candidate),
@@ -1196,6 +1358,7 @@ where
                                 vram_used_mb: candidate.vram_used_mb,
                                 ok: true,
                                 detail: "OK".into(),
+                                profile: Some(Box::new(trial_profile)),
                             }));
                             passed_group.push(candidate);
                         }
@@ -1440,6 +1603,7 @@ where
                             vram_used_mb: None,
                             ok: false,
                             detail: reason.clone(),
+                            profile: None,
                         }));
                         if unsupported {
                             emit(TuneEvent::Log(format!("Skipping {kv_up}: {reason}")));
@@ -1455,6 +1619,22 @@ where
                         candidate.vram_used_mb = res.vram_used_mb;
                         candidate.tuned_gpu = Some(hw.gpu_name.clone());
 
+                        let mut winner = candidate.clone();
+                        winner.name = winner_profile_name(mode, &kv_up, ctx_k, winner.mtp);
+                        let draft_note = if hw.is_llama {
+                            if winner.mtp { "DFlash" } else { "No draft" }
+                        } else if winner.mtp {
+                            "MTP"
+                        } else {
+                            "No MTP"
+                        };
+                        let goal_note = match mode {
+                            TuneMode::MaxSpeed => "fast decode",
+                            TuneMode::MaxPrefill => "fast prefill",
+                            _ => "balanced",
+                        };
+                        winner.note = format!("{draft_note} · {goal_note} · c{}", winner.chunk);
+
                         emit(TuneEvent::Trial(TrialRecord {
                             label,
                             kv: kv_badge(&candidate),
@@ -1464,27 +1644,13 @@ where
                             vram_used_mb: candidate.vram_used_mb,
                             ok: true,
                             detail: "OK".into(),
+                            profile: Some(Box::new(winner.clone())),
                         }));
 
                         if ctx_best
                             .as_ref()
                             .is_none_or(|b| is_better(mode, &candidate, b))
                         {
-                            let mut winner = candidate.clone();
-                            winner.name = winner_profile_name(mode, &kv_up, ctx_k, winner.mtp);
-                            let draft_note = if hw.is_llama {
-                                if winner.mtp { "DFlash" } else { "No draft" }
-                            } else if winner.mtp {
-                                "MTP"
-                            } else {
-                                "No MTP"
-                            };
-                            let goal_note = match mode {
-                                TuneMode::MaxSpeed => "fast decode",
-                                TuneMode::MaxPrefill => "fast prefill",
-                                _ => "balanced",
-                            };
-                            winner.note = format!("{draft_note} · {goal_note} · c{}", winner.chunk);
                             ctx_best = Some(winner.clone());
                             cfg.upsert_profile(winner.clone());
                             if !hw.gpu_name.is_empty() {
@@ -1675,6 +1841,7 @@ where
                     vram_used_mb: None,
                     ok: false,
                     detail: reason.clone(),
+                    profile: None,
                 }));
                 if target_name.is_none() {
                     candidate.works = false;
@@ -1699,6 +1866,12 @@ where
                 candidate.vram_used_mb = res.vram_used_mb;
                 candidate.tuned_gpu = Some(hw.gpu_name.clone());
 
+                let mut trial_profile = candidate.clone();
+                if let Some(ref save_name) = target_name {
+                    trial_profile.name = save_name.clone();
+                    trial_profile.goal = target_goal.as_deref().unwrap_or("").to_string();
+                }
+
                 emit(TuneEvent::Trial(TrialRecord {
                     label,
                     kv: kv_badge(&candidate),
@@ -1708,26 +1881,24 @@ where
                     vram_used_mb: candidate.vram_used_mb,
                     ok: true,
                     detail: "OK".into(),
+                    profile: Some(Box::new(trial_profile.clone())),
                 }));
 
-                if let Some(ref save_name) = target_name {
+                if target_name.is_some() {
                     let goal = target_goal.as_deref().unwrap_or("");
-                    candidate.goal = goal.to_string();
                     let better = best
                         .as_ref()
-                        .is_none_or(|b| is_better_for_goal(goal, &candidate, b));
+                        .is_none_or(|b| is_better_for_goal(goal, &trial_profile, b));
                     if better {
-                        let mut winner = candidate.clone();
-                        winner.name = save_name.clone();
-                        best = Some(winner.clone());
-                        cfg.upsert_profile(winner.clone());
+                        best = Some(trial_profile.clone());
+                        cfg.upsert_profile(trial_profile.clone());
                         if !hw.gpu_name.is_empty() {
                             cfg.gpu_profile = hw.gpu_name.clone();
                         }
                         let _ = cfg.save();
                         saved = 1;
-                        emit(TuneEvent::Best(Box::new(winner.clone())));
-                        emit(TuneEvent::ProfileUpdated(Box::new(winner)));
+                        emit(TuneEvent::Best(Box::new(trial_profile.clone())));
+                        emit(TuneEvent::ProfileUpdated(Box::new(trial_profile)));
                     }
                 } else {
                     cfg.upsert_profile(candidate.clone());
@@ -2035,6 +2206,7 @@ where
                     vram_used_mb: None,
                     ok: false,
                     detail: reason,
+                    profile: None,
                 }));
                 Some(is_oom)
             }
@@ -2055,6 +2227,7 @@ where
                     vram_used_mb: candidate.vram_used_mb,
                     ok: true,
                     detail: "OK".into(),
+                    profile: Some(Box::new(candidate.clone())),
                 }));
 
                 let better = best
@@ -2395,6 +2568,7 @@ where
                 vram_used_mb: None,
                 ok: false,
                 detail: reason.clone(),
+                profile: None,
             }));
             candidate.works = false;
             candidate.prefill_tok_s = 0.0;
@@ -2433,6 +2607,7 @@ where
                 vram_used_mb: candidate.vram_used_mb,
                 ok: true,
                 detail: "OK".into(),
+                profile: Some(Box::new(candidate.clone())),
             }));
             emit(TuneEvent::Best(Box::new(candidate.clone())));
             emit(TuneEvent::ProfileUpdated(Box::new(candidate.clone())));
@@ -2651,6 +2826,7 @@ where
                         vram_used_mb: candidate.vram_used_mb,
                         ok: true,
                         detail: "OK".into(),
+                        profile: Some(Box::new(candidate.clone())),
                     }));
                     return (Some(candidate), false);
                 }
@@ -2665,6 +2841,7 @@ where
                         vram_used_mb: None,
                         ok: false,
                         detail: reason.clone(),
+                        profile: None,
                     }));
                     if unsupported {
                         emit(TuneEvent::Log(format!(
@@ -4073,5 +4250,84 @@ mod tests {
 
         p2.fast_cpu = true;
         assert_ne!(extended_key(&p1), extended_key(&p2));
+    }
+
+    #[test]
+    fn tune_history_persists_per_model_and_matches_candidates() {
+        let dir =
+            std::env::temp_dir().join(format!("brain-tune-history-test-{}", std::process::id()));
+        let path = dir.join("tune-history.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let p_best = Profile {
+            name: "Q4-64K".into(),
+            ctx: 65536,
+            kv: "q4".into(),
+            chunk: 1024,
+            mtp: true,
+            mtp_drafts: Some(1),
+            prefill_tok_s: 900.0,
+            decode_tok_s: 52.0,
+            works: true,
+            goal: "balanced".into(),
+            ..Profile::default()
+        };
+        let p_alt = Profile {
+            name: "Q4-64K-c256-m2".into(),
+            chunk: 256,
+            mtp_drafts: Some(2),
+            prefill_tok_s: 420.0,
+            decode_tok_s: 55.0,
+            ..p_best.clone()
+        };
+        let p_same_diff_name = Profile {
+            name: "Q4-64K-c1024-m1".into(),
+            ..p_best.clone()
+        };
+        assert!(is_same_candidate(&p_best, &p_same_diff_name));
+        assert!(!is_same_candidate(&p_best, &p_alt));
+        assert_eq!(full_suite_trial_name(&p_alt), "Q4-64K-c256-m2");
+
+        let mut entry = TuneHistoryEntry::default();
+        entry.apply(&TuneEvent::Started {
+            mode: "Full Matrix + Max Ctx".into(),
+            total: 2,
+        });
+        entry.apply(&TuneEvent::Trial(TrialRecord {
+            label: "Q4 64K c1024 m1".into(),
+            kv: "Q4".into(),
+            mtp_desc: "×1".into(),
+            prefill_tok_s: 900.0,
+            decode_tok_s: 52.0,
+            vram_used_mb: Some(10240),
+            ok: true,
+            detail: "OK".into(),
+            profile: Some(Box::new(p_same_diff_name)),
+        }));
+        entry.apply(&TuneEvent::Trial(TrialRecord {
+            label: "Q4 64K c256 m2".into(),
+            kv: "Q4".into(),
+            mtp_desc: "×2".into(),
+            prefill_tok_s: 420.0,
+            decode_tok_s: 55.0,
+            vram_used_mb: Some(10240),
+            ok: true,
+            detail: "OK".into(),
+            profile: Some(Box::new(p_alt.clone())),
+        }));
+        entry.apply(&TuneEvent::Best(Box::new(p_best)));
+        entry.apply(&TuneEvent::Finished {
+            summary: "Done".into(),
+            ok: true,
+            cancelled: false,
+        });
+
+        save_tune_history_to(&path, "/models/a.gguf", &entry).unwrap();
+        let loaded = load_tune_history_from(&path, "/models/a.gguf").unwrap();
+        assert_eq!(loaded.trials.len(), 2);
+        assert_eq!(loaded.trials[1].profile.as_ref().unwrap().chunk, 256);
+        assert!(load_tune_history_from(&path, "/models/b.gguf").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

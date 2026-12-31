@@ -171,6 +171,11 @@ impl Brain {
         })
         .detach();
 
+        let mut tune = tune::TuneState::default();
+        if let Some(entry) = crate::tuner::load_tune_history(&config.model_path()) {
+            tune.load_history(entry);
+        }
+
         Ok(Self {
             config,
             tab,
@@ -190,7 +195,7 @@ impl Brain {
             editing_auto_name: false,
             profile_name_input,
             _profile_name_subscription: profile_name_subscription,
-            tune: tune::TuneState::default(),
+            tune,
             status: None,
             power_applying: false,
             stopping: false,
@@ -771,6 +776,13 @@ impl Brain {
         self.editing_original_name = None;
         self.editing_auto_name = false;
         self.config = config;
+        if !self.tune.running {
+            if let Some(entry) = crate::tuner::load_tune_history(&self.config.model_path()) {
+                self.tune.load_history(entry);
+            } else {
+                self.tune.clear_history();
+            }
+        }
         let name = self.config.model_id();
         self.say(format!("Selected {name}"), true);
     }
@@ -1206,6 +1218,86 @@ impl Brain {
             cancel.store(true, Ordering::Relaxed);
             self.say("Cancelling auto-tune…", true);
         }
+    }
+
+    pub fn pick_tune_trial(&mut self, index: usize) {
+        if self.tune.running || self.stopping {
+            return;
+        }
+        let Some(record) = self.tune.trials.get(index).cloned() else {
+            return;
+        };
+        if !record.ok {
+            return;
+        }
+        let Some(chosen) = record.profile else {
+            self.say("This trial has no saved settings to apply", false);
+            return;
+        };
+        let mut chosen = *chosen;
+        let mut config = self.config.clone();
+        if chosen.name.trim().is_empty() {
+            chosen.name = config.unique_auto_name(&chosen, None);
+        } else if self.tune.mode_label == crate::tuner::TuneMode::FullSuite.title()
+            && let Some(existing) = config
+                .profiles
+                .iter()
+                .find(|p| crate::tuner::is_same_candidate(p, &chosen))
+                .map(|p| p.name.clone())
+        {
+            chosen.name = existing;
+        }
+        let idx = config.upsert_profile(chosen.clone());
+        config.serve_profile = chosen.name.clone();
+        if let Some(gpu) = chosen.tuned_gpu.clone().filter(|s| !s.is_empty()) {
+            config.gpu_profile = gpu;
+        }
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save selected trial. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.selected = idx;
+        self.reveal_profile = true;
+        self.editing_profile = None;
+        self.editing_original_name = None;
+        self.editing_auto_name = false;
+        self.tune.best = Some(chosen.clone());
+        self.tune.picked_trial = Some(index);
+        self.tune.summary = Some((
+            format!(
+                "Selected {} ({}): {} ctx · {} · chunk {} · {:.1} prefill / {:.1} decode tok/s",
+                chosen.name,
+                record.label,
+                ctx_text(chosen.ctx as u64),
+                chosen.kv.to_uppercase(),
+                chosen.chunk,
+                chosen.prefill_tok_s,
+                chosen.decode_tok_s
+            ),
+            true,
+        ));
+        let _ = crate::tuner::save_tune_history(&self.config.model_path(), &self.tune.to_history());
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!(
+                "Selected {} from trial {}",
+                display_name(&chosen.name),
+                record.label
+            ),
+            true,
+        );
+    }
+
+    pub fn clear_tune_history(&mut self) {
+        if self.tune.running {
+            return;
+        }
+        self.tune.clear_history();
+        let _ = crate::tuner::save_tune_history(&self.config.model_path(), &self.tune.to_history());
+        self.say("Cleared tuning monitor history", true);
     }
 
     pub fn sync_profile_name_input(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {

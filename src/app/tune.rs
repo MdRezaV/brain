@@ -12,7 +12,9 @@ use gpui_kit_assets::IconName;
 use crate::app::{Brain, ctx_text, widgets};
 use crate::config::Profile;
 use crate::theme;
-use crate::tuner::{HardwareProfile, TrialRecord, TuneDepth, TuneEvent, TuneMode};
+use crate::tuner::{
+    HardwareProfile, TrialRecord, TuneDepth, TuneEvent, TuneHistoryEntry, TuneMode,
+};
 
 /// Live state for the background auto-tuner.
 pub struct TuneState {
@@ -25,6 +27,7 @@ pub struct TuneState {
     pub current_label: String,
     pub current_detail: String,
     pub best: Option<Profile>,
+    pub picked_trial: Option<usize>,
     pub trials: Vec<TrialRecord>,
     pub logs: Vec<String>,
     pub summary: Option<(String, bool)>,
@@ -42,6 +45,7 @@ impl Default for TuneState {
             current_label: String::new(),
             current_detail: String::new(),
             best: None,
+            picked_trial: None,
             trials: Vec::new(),
             logs: Vec::new(),
             summary: None,
@@ -59,9 +63,43 @@ impl TuneState {
         self.current_label = "Preparing…".into();
         self.current_detail.clear();
         self.best = None;
+        self.picked_trial = None;
         self.trials.clear();
         self.logs.clear();
         self.summary = None;
+    }
+
+    pub fn load_history(&mut self, entry: TuneHistoryEntry) {
+        self.running = false;
+        self.cancel = None;
+        self.mode_label = entry.mode_label;
+        self.step_index = entry.trials.len();
+        self.step_total = entry.trials.len();
+        self.current_label.clear();
+        self.current_detail.clear();
+        self.best = entry.best;
+        self.picked_trial = entry.picked_trial;
+        self.trials = entry.trials;
+        self.logs.clear();
+        self.summary = entry.summary;
+    }
+
+    pub fn clear_history(&mut self) {
+        let depth = self.depth;
+        *self = Self {
+            depth,
+            ..Self::default()
+        };
+    }
+
+    pub fn to_history(&self) -> TuneHistoryEntry {
+        TuneHistoryEntry {
+            mode_label: self.mode_label.clone(),
+            best: self.best.clone(),
+            trials: self.trials.clone(),
+            summary: self.summary.clone(),
+            picked_trial: self.picked_trial,
+        }
     }
 
     pub fn apply(&mut self, event: TuneEvent) -> Option<Profile> {
@@ -70,6 +108,7 @@ impl TuneState {
                 self.mode_label = mode;
                 self.step_total = total;
                 self.step_index = 0;
+                self.picked_trial = None;
                 None
             }
             TuneEvent::Step {
@@ -760,18 +799,39 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ));
 
     // ---- Right panel: Live tuning progress, best-so-far, trial table ------
-    let cancel_btn = app.tune.running.then(|| {
-        Button::new("cancel-tune")
-            .danger()
-            .compact()
-            .icon(Icon::new(IconName::Square))
-            .label("Cancel")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cancel_tune();
-                cx.notify();
-            }))
-            .into_any_element()
-    });
+    let has_monitor = app.tune.running
+        || !app.tune.trials.is_empty()
+        || !app.tune.logs.is_empty()
+        || app.tune.summary.is_some();
+    let header_action = if app.tune.running {
+        Some(
+            Button::new("cancel-tune")
+                .danger()
+                .compact()
+                .icon(Icon::new(IconName::Square))
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cancel_tune();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    } else if has_monitor {
+        Some(
+            Button::new("clear-tune-history")
+                .ghost()
+                .compact()
+                .label("Clear")
+                .tooltip("Clear the displayed tuning results (saved profiles are kept)")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_tune_history();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
     let progress_pct = if app.tune.step_total > 0 {
         (app.tune.step_index as f32 / app.tune.step_total as f32).clamp(0.0, 1.0)
@@ -779,11 +839,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         0.0
     };
 
-    let monitor_body: AnyElement = if app.tune.running
-        || !app.tune.trials.is_empty()
-        || !app.tune.logs.is_empty()
-        || app.tune.summary.is_some()
-    {
+    let monitor_body: AnyElement = if has_monitor {
         let mut col = div().flex().flex_col().gap_3();
 
         if app.tune.running {
@@ -873,6 +929,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         }
 
         if let Some(ref best) = app.tune.best {
+            let best_heading = if app.tune.picked_trial.is_some() {
+                "Selected profile"
+            } else {
+                "Best profile"
+            };
             col = col.child(
                 div()
                     .flex()
@@ -885,7 +946,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .border_1()
                     .border_color(theme::accent())
                     .child(widgets::figure(
-                        "Best profile",
+                        best_heading,
                         best.name.clone(),
                         theme::accent(),
                     ))
@@ -915,6 +976,12 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         }
 
         if !app.tune.trials.is_empty() {
+            let has_pickable = app.tune.trials.iter().any(|t| t.ok && t.profile.is_some());
+            if has_pickable && !app.tune.running {
+                col = col.child(widgets::tag(
+                    "Click Use on any passing trial to apply it instead of the auto-picked best.",
+                ));
+            }
             let header = div()
                 .flex()
                 .items_center()
@@ -924,12 +991,13 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .border_b_1()
                 .border_color(theme::border())
                 .child(widgets::th(widgets::Col::Fixed(130.), "Trial"))
-                .child(widgets::th(widgets::Col::Fixed(52.), "KV"))
-                .child(widgets::th(widgets::Col::Right(60.), "Prefill"))
-                .child(widgets::th(widgets::Col::Right(56.), "Decode"))
-                .child(widgets::th(widgets::Col::RestRight, "Status"));
+                .child(widgets::th(widgets::Col::Fixed(62.), "KV"))
+                .child(widgets::th(widgets::Col::Right(56.), "Prefill"))
+                .child(widgets::th(widgets::Col::Right(52.), "Decode"))
+                .child(widgets::th(widgets::Col::RestRight, "Status"))
+                .child(widgets::th(widgets::Col::Right(58.), "Pick"));
 
-            let rows = app.tune.trials.iter().rev().map(|t| {
+            let rows = app.tune.trials.iter().enumerate().rev().map(|(idx, t)| {
                 let status_text = if t.ok {
                     t.vram_used_mb
                         .map(|m| format!("{m} MiB"))
@@ -937,6 +1005,58 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 } else {
                     t.detail.clone()
                 };
+                let is_active = if let Some(picked) = app.tune.picked_trial {
+                    picked == idx
+                } else {
+                    t.ok && t.profile.as_ref().is_some_and(|p| {
+                        app.tune
+                            .best
+                            .as_ref()
+                            .is_some_and(|b| crate::tuner::is_same_candidate(p, b))
+                    })
+                };
+                let action_cell: AnyElement = if is_active {
+                    div()
+                        .w(px(58.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(2.))
+                                .text_size(px(10.))
+                                .font_family(theme::MONO)
+                                .bg(theme::accent().alpha(0.16))
+                                .text_color(theme::accent())
+                                .child("Active"),
+                        )
+                        .into_any_element()
+                } else if t.ok && t.profile.is_some() {
+                    div()
+                        .w(px(58.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            Button::new(("pick-trial", idx))
+                                .secondary()
+                                .compact()
+                                .disabled(busy)
+                                .label("Use")
+                                .tooltip(
+                                    "Save this tested configuration to the profile and select it",
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_tune_trial(idx);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div().w(px(58.)).flex_shrink_0().into_any_element()
+                };
+
                 div()
                     .flex()
                     .items_center()
@@ -944,19 +1064,27 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .px_2()
                     .py(px(5.))
                     .border_b_1()
+                    .border_l(px(3.))
                     .border_color(theme::border_soft())
+                    .when(is_active, |d| {
+                        d.border_color(theme::accent()).bg(theme::surface_raised())
+                    })
                     .child(widgets::td(
                         widgets::Col::Fixed(130.),
                         t.label.clone(),
-                        theme::text(),
+                        if is_active {
+                            theme::accent()
+                        } else {
+                            theme::text()
+                        },
                     ))
                     .child(widgets::td(
-                        widgets::Col::Fixed(52.),
+                        widgets::Col::Fixed(62.),
                         format!("{} {}", t.kv, t.mtp_desc),
                         theme::text_dim(),
                     ))
                     .child(widgets::td(
-                        widgets::Col::Right(60.),
+                        widgets::Col::Right(56.),
                         if t.ok {
                             format!("{:.1}", t.prefill_tok_s)
                         } else {
@@ -969,7 +1097,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         },
                     ))
                     .child(widgets::td(
-                        widgets::Col::Right(56.),
+                        widgets::Col::Right(52.),
                         if t.ok {
                             format!("{:.1}", t.decode_tok_s)
                         } else {
@@ -986,6 +1114,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         status_text,
                         if t.ok { theme::ok() } else { theme::danger() },
                     ))
+                    .child(action_cell)
             });
 
             col = col.child(div().flex().flex_col().child(header).children(rows));
@@ -1124,10 +1253,17 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         "Tuning monitor",
         Some(if app.tune.running {
             app.tune.mode_label.clone()
+        } else if !app.tune.mode_label.is_empty() && !app.tune.trials.is_empty() {
+            format!(
+                "{} · {}/{} passed",
+                app.tune.mode_label,
+                app.tune.trials.iter().filter(|t| t.ok).count(),
+                app.tune.trials.len()
+            )
         } else {
             format!("{measured_profiles}/{total_profiles} measured")
         }),
-        cancel_btn,
+        header_action,
         monitor_body,
     ));
 
