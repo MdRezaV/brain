@@ -529,8 +529,9 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             {
                 println!("  speculative lookup: {spec}");
             }
-            if !config.sampling.is_auto() {
-                println!("  sampling: {}", config.sampling.summary());
+            let sampling = config.profile_sampling(&profile);
+            if !sampling.is_auto() {
+                println!("  sampling: {}", sampling.summary());
             }
             println!("  model: {}", config.profile_model_id(&profile));
             let draft = config.profile_draft_model(&profile);
@@ -601,8 +602,9 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             }
             println!("  cpu options: {}", opts.join(" "));
         }
-        if !config.sampling.is_auto() {
-            println!("  sampling: {}", config.sampling.summary());
+        let sampling = config.profile_sampling(&profile);
+        if !sampling.is_auto() {
+            println!("  sampling: {}", sampling.summary());
         }
         println!("  model: {}", config.profile_model_id(&profile));
         let loras = config.profile_lora(&profile);

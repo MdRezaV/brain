@@ -3066,7 +3066,7 @@ fn bench_candidate(
     for arg in crate::server::engine_args(cfg, profile) {
         cmd.arg(arg);
     }
-    for arg in crate::server::sampling_args(&cfg.sampling) {
+    for arg in crate::server::sampling_args(&cfg.profile_sampling(profile)) {
         cmd.arg(arg);
     }
     cmd.stdout(Stdio::piped())

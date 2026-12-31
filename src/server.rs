@@ -325,7 +325,7 @@ pub fn llama_server_args(
         args.push(flag.into());
         args.push(val.into());
     }
-    let s = &cfg.sampling;
+    let s = cfg.profile_sampling(profile);
     if let Some(v) = s.temp {
         args.push("--temp".into());
         args.push(SamplingConfig::format_f64(v));
@@ -556,7 +556,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     for arg in engine_args(cfg, profile) {
         cmd.arg(arg);
     }
-    for arg in sampling_args(&cfg.sampling) {
+    for arg in sampling_args(&cfg.profile_sampling(profile)) {
         cmd.arg(arg);
     }
     if let Some(parallel) = profile.parallel.filter(|&n| n > 1) {

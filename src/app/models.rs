@@ -1011,7 +1011,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let sampling_panel = widgets::panel_with(
         "Sampling parameters",
-        Some("Apply on serve & bench · Auto = GGUF default".into()),
+        Some(format!(
+            "{} · Per-model · Auto = GGUF default",
+            app.config.model_id()
+        )),
         Some(sampling_actions.into_any_element()),
         div()
             .flex()

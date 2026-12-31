@@ -814,7 +814,7 @@ impl Brain {
         );
     }
 
-    /// Update and persist default sampling parameters for `rustingstrata serve`.
+    /// Update and persist the active model's default sampling parameters.
     pub fn update_sampling(
         &mut self,
         msg: impl Into<String>,

@@ -77,7 +77,7 @@ impl ServerInfo {
                 think_temp: None,
                 answer_temp: None,
                 force_sampling: false,
-                ..cfg.sampling.clone()
+                ..cfg.profile_sampling(p)
             };
             let want_draft = if cfg.mtp_enabled(p) {
                 cfg.profile_draft_model(p)
@@ -143,7 +143,7 @@ impl ServerInfo {
             && self.pin == p.pin
             && self.prefill_cpu == p.prefill_cpu
             && self.fast_cpu == p.fast_cpu
-            && self.sampling.approx_eq(&cfg.sampling)
+            && self.sampling.approx_eq(&cfg.profile_sampling(p))
             && self.lora == cfg.profile_lora(p)
             && self.lora_scales.iter().all(|s| s == &scale)
     }

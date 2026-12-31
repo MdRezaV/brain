@@ -397,11 +397,12 @@ impl PowerConfig {
     }
 }
 
-/// One model's own profile table and tuning settings.
+/// One model's own profile table, tuning settings, and sampling parameters.
 ///
-/// The top-level `profiles`, `serve_profile` and `tune_*` fields of `Config`
-/// hold the active model's copy; `Config::save` writes it back here under the
-/// active model's path and `Config::set_model` swaps it when the model changes.
+/// The top-level `profiles`, `serve_profile`, `tune_*`, and `sampling` fields
+/// of `Config` hold the active model's copy; `Config::save` writes them back
+/// here under the active model's path and `Config::set_model` swaps them when
+/// the model changes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelTable {
     #[serde(default)]
@@ -424,6 +425,8 @@ pub struct ModelTable {
     pub tune_realistic_prompt: Option<bool>,
     #[serde(default)]
     pub bench_prompt_file: Option<String>,
+    #[serde(default)]
+    pub sampling: Option<SamplingConfig>,
 }
 
 /// A fresh table for a model that has no profiles yet.
@@ -452,6 +455,7 @@ fn default_model_table_for(path: &str) -> ModelTable {
             tune_find_max_ctx: Some(true),
             tune_realistic_prompt: Some(true),
             bench_prompt_file: None,
+            sampling: Some(SamplingConfig::default()),
         };
     }
     default_model_table()
@@ -479,6 +483,7 @@ fn default_model_table() -> ModelTable {
         tune_find_max_ctx: Some(true),
         tune_realistic_prompt: Some(true),
         bench_prompt_file: None,
+        sampling: Some(SamplingConfig::default()),
     }
 }
 
@@ -968,6 +973,14 @@ impl Config {
             if !found.is_empty() && found != self.model {
                 self.stash_active_table();
                 self.model = found;
+                if self
+                    .model_tables
+                    .get(&self.model)
+                    .and_then(|t| t.sampling.as_ref())
+                    .is_none()
+                {
+                    self.sampling = SamplingConfig::default();
+                }
                 self.restore_active_table();
                 changed = true;
             }
@@ -1001,8 +1014,8 @@ impl Config {
         Ok(())
     }
 
-    /// Copy the active model's profile table and tuning settings into
-    /// `model_tables` under the active model's path.
+    /// Copy the active model's profile table, tuning settings, and sampling
+    /// parameters into `model_tables` under the active model's path.
     fn stash_active_table(&mut self) {
         if self.model.is_empty() {
             return;
@@ -1018,6 +1031,7 @@ impl Config {
             tune_find_max_ctx: Some(self.tune_find_max_ctx),
             tune_realistic_prompt: Some(self.tune_realistic_prompt),
             bench_prompt_file: self.bench_prompt_file.clone(),
+            sampling: Some(self.sampling.clone()),
         };
         self.model_tables.insert(self.model.clone(), table);
     }
@@ -1056,6 +1070,9 @@ impl Config {
             self.tune_realistic_prompt = v;
         }
         self.bench_prompt_file = table.bench_prompt_file.clone();
+        if let Some(s) = &table.sampling {
+            self.sampling = s.clone();
+        }
     }
 
     /// Restore the active model's table from `model_tables`, when it has one.
@@ -1167,11 +1184,11 @@ impl Config {
 
     /// Remember another model as the one the server runs.
     ///
-    /// Each model keeps its own profiles and tuning settings: the active
-    /// table is put away under the old model and the new model's table is
-    /// restored. A model seen for the first time starts with one default
-    /// profile; the caller may generate a full matrix for it. Returns true
-    /// when that default table was created.
+    /// Each model keeps its own profiles, tuning settings, and sampling
+    /// parameters: the active table is put away under the old model and the
+    /// new model's table is restored. A model seen for the first time starts
+    /// with one default profile and Auto sampling; the caller may generate a
+    /// full matrix for it. Returns true when that default table was created.
     pub fn set_model(&mut self, model: &str) -> Result<bool> {
         if self.model == model {
             return Ok(false);
@@ -1182,6 +1199,15 @@ impl Config {
         if created {
             self.model_tables
                 .insert(model.to_string(), default_model_table_for(model));
+        } else if self
+            .model_tables
+            .get(model)
+            .and_then(|t| t.sampling.as_ref())
+            .is_none()
+        {
+            // Legacy model tables saved before per-model sampling start at Auto
+            // instead of inheriting the previous model's settings.
+            self.sampling = SamplingConfig::default();
         }
         self.restore_active_table();
         self.save()?;
@@ -1206,10 +1232,26 @@ impl Config {
         self.save()
     }
 
-    /// Remember the default sampling parameters passed to `rustingstrata serve`.
+    /// Remember the active model's default sampling parameters.
     pub fn set_sampling(&mut self, sampling: SamplingConfig) -> Result<()> {
         self.sampling = sampling;
         self.save()
+    }
+
+    /// Sampling parameters for a profile's target model.
+    ///
+    /// Uses `self.sampling` for the active model, or the target model's saved
+    /// `ModelTable.sampling` when a profile overrides `model` (defaulting to
+    /// Auto when that model has no saved sampling yet).
+    pub fn profile_sampling(&self, profile: &Profile) -> SamplingConfig {
+        let model = self.profile_model(profile);
+        if model.is_empty() || model == self.model {
+            return self.sampling.clone();
+        }
+        self.model_tables
+            .get(&model)
+            .and_then(|t| t.sampling.clone())
+            .unwrap_or_default()
     }
 
     /// Remember the desired GPU and CPU power limit targets.
@@ -1678,6 +1720,11 @@ mod tests {
             tune_kvs: vec!["q8".into()],
             tune_contexts_k: vec![32],
             tune_mtp_on: false,
+            sampling: SamplingConfig {
+                temp: Some(0.6),
+                top_k: Some(20),
+                ..SamplingConfig::default()
+            },
             ..Config::default()
         };
         cfg.stash_active_table();
@@ -1692,8 +1739,16 @@ mod tests {
         assert_eq!(cfg.tune_kvs, vec!["q2".to_string(), "q4".to_string()]);
         assert_eq!(cfg.tune_contexts_k, vec![16, 32, 64, 128, 256, 512]);
         assert!(cfg.tune_mtp_on);
+        assert!(cfg.sampling.is_auto());
 
-        // switching back brings A's table back
+        // customize B's sampling independently of A
+        cfg.sampling = SamplingConfig {
+            temp: Some(1.0),
+            min_p: Some(0.05),
+            ..SamplingConfig::default()
+        };
+
+        // switching back brings A's table and sampling back
         cfg.stash_active_table();
         cfg.model = "/models/A.gguf".into();
         cfg.restore_active_table();
@@ -1702,6 +1757,21 @@ mod tests {
         assert_eq!(cfg.tune_kvs, vec!["q8".to_string()]);
         assert_eq!(cfg.tune_contexts_k, vec![32]);
         assert!(!cfg.tune_mtp_on);
+        assert_eq!(cfg.sampling.temp, Some(0.6));
+        assert_eq!(cfg.sampling.top_k, Some(20));
+
+        // profile targeting B resolves B's sampling even while A is active
+        let b_profile = Profile {
+            model: Some("/models/B.gguf".into()),
+            ..Profile::default()
+        };
+        assert_eq!(cfg.profile_sampling(&b_profile).temp, Some(1.0));
+        assert_eq!(cfg.profile_sampling(&b_profile).min_p, Some(0.05));
+        let legacy_c = Profile {
+            model: Some("/models/C.gguf".into()),
+            ..Profile::default()
+        };
+        assert!(cfg.profile_sampling(&legacy_c).is_auto());
 
         // both tables survive a save/load round trip
         let text = toml::to_string_pretty(&cfg).unwrap();
@@ -1711,6 +1781,20 @@ mod tests {
         assert_eq!(
             back.model_tables["/models/A.gguf"].tune_kvs.as_deref(),
             Some(&["q8".to_string()][..])
+        );
+        assert_eq!(
+            back.model_tables["/models/A.gguf"]
+                .sampling
+                .as_ref()
+                .and_then(|s| s.temp),
+            Some(0.6)
+        );
+        assert_eq!(
+            back.model_tables["/models/B.gguf"]
+                .sampling
+                .as_ref()
+                .and_then(|s| s.temp),
+            Some(1.0)
         );
     }
 
