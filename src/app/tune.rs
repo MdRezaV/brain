@@ -130,6 +130,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         && std::path::Path::new(&app.config.model_path()).is_file();
     let busy = app.tune.running || app.stopping;
     let selected_name = app.profile().name.clone();
+    let selected_goal = app.profile().goal_label().unwrap_or("BALANCED");
     let total_profiles = app.config.profiles.len();
     let measured_profiles = app
         .config
@@ -705,7 +706,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-selected",
             format!("Optimize {}", super::display_name(&selected_name)),
-            "Sweep chunks & MTP drafts for the active selected profile".into(),
+            format!("Sweep chunks & MTP drafts for {selected_goal} goal"),
             "ONE",
             theme::text_dim(),
             TuneMode::SingleProfile(selected_name.clone()),
@@ -715,11 +716,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             "tune-extended-selected",
             format!("Extended {}", super::display_name(&selected_name)),
             if hw.is_llama {
-                "Keep KV, ctx & reserve fixed; test batch, HostKV, DFlash n_max & lookup"
+                format!("Keep KV, ctx & reserve; test batch, HostKV, DFlash & spec ({selected_goal})")
             } else {
-                "Keep KV, ctx & reserve fixed; test chunk, HostKV, MTP, PLE, Spec & CPU for goal"
-            }
-            .into(),
+                format!("Keep KV, ctx & reserve; test chunk, HostKV, MTP, PLE, Spec & CPU ({selected_goal})")
+            },
             "EXT",
             theme::info(),
             TuneMode::ExtendedProfile(selected_name.clone()),

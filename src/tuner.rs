@@ -859,6 +859,18 @@ pub fn balanced_score(p: &Profile) -> f64 {
     (p.decode_tok_s * 0.65 + (p.prefill_tok_s / 15.0) * 0.35 + ctx_bonus) * quality_factor
 }
 
+/// Normalized display/logging label for a profile's optimization goal.
+fn effective_goal_label(goal: &str) -> &'static str {
+    match goal.trim().to_ascii_lowercase().as_str() {
+        "max-speed" => "max-speed",
+        "max-prefill" => "max-prefill",
+        "max-context" => "max-context",
+        "max-quality" => "max-quality",
+        "custom" => "custom",
+        _ => "balanced",
+    }
+}
+
 /// Compare two candidates according to a profile's optimization goal string.
 pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bool {
     if !candidate.works {
@@ -867,7 +879,7 @@ pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bo
     if !best.works || !best.is_measured() {
         return candidate.is_measured();
     }
-    match goal {
+    match goal.trim().to_ascii_lowercase().as_str() {
         "max-speed" => {
             (candidate.decode_tok_s, candidate.prefill_tok_s)
                 > (best.decode_tok_s, best.prefill_tok_s)
@@ -875,6 +887,28 @@ pub fn is_better_for_goal(goal: &str, candidate: &Profile, best: &Profile) -> bo
         "max-prefill" => {
             (candidate.prefill_tok_s, candidate.decode_tok_s)
                 > (best.prefill_tok_s, best.decode_tok_s)
+        }
+        "max-context" => {
+            let cand_q = (candidate.quality_pct * 10.0) as i64;
+            let best_q = (best.quality_pct * 10.0) as i64;
+            match candidate
+                .ctx
+                .cmp(&best.ctx)
+                .then_with(|| cand_q.cmp(&best_q))
+            {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => balanced_score(candidate) > balanced_score(best),
+            }
+        }
+        "max-quality" => {
+            let cand_q = (candidate.quality_pct * 10.0) as i64;
+            let best_q = (best.quality_pct * 10.0) as i64;
+            match cand_q.cmp(&best_q) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => balanced_score(candidate) > balanced_score(best),
+            }
         }
         _ => balanced_score(candidate) > balanced_score(best),
     }
@@ -908,10 +942,12 @@ pub fn is_better(mode: &TuneMode, candidate: &Profile, best: &Profile) -> bool {
                 (best.decode_tok_s * 10.0) as i64,
             )
         }
-        TuneMode::Balanced | TuneMode::SingleProfile(_) | TuneMode::FullSuite => {
+        TuneMode::Balanced | TuneMode::FullSuite => {
             balanced_score(candidate) > balanced_score(best)
         }
-        TuneMode::ExtendedProfile(_) => is_better_for_goal(&best.goal, candidate, best),
+        TuneMode::SingleProfile(_) | TuneMode::ExtendedProfile(_) => {
+            is_better_for_goal(&best.goal, candidate, best)
+        }
         TuneMode::AllProfiles | TuneMode::BenchProfile(_) | TuneMode::Calibrate => false,
     }
 }
@@ -1556,18 +1592,27 @@ fn run_profile_list<F>(
 where
     F: FnMut(TuneEvent),
 {
-    let (mode, candidates) = match &target_name {
+    let (mode, target_goal, start_log, candidates) = match &target_name {
         Some(name) => {
             let base = cfg
                 .profile(name)
                 .cloned()
                 .with_context(|| format!("Profile '{name}' not found"))?;
+            let goal_label = effective_goal_label(&base.goal);
+            let log = format!(
+                "Optimize {name}: fixed ctx {} · kv {} · reserve {} MiB · goal {goal_label}",
+                ctx_k_label(base.ctx),
+                kv_badge(&base),
+                cfg.effective_vram_margin(&base),
+            );
             (
                 TuneMode::SingleProfile(name.clone()),
+                Some(base.goal.clone()),
+                Some(log),
                 optimize_single_candidates(&base, hw),
             )
         }
-        None => (TuneMode::AllProfiles, cfg.profiles.clone()),
+        None => (TuneMode::AllProfiles, None, None, cfg.profiles.clone()),
     };
 
     let total = candidates.len();
@@ -1575,6 +1620,9 @@ where
         mode: mode.title(),
         total,
     });
+    if let Some(log) = start_log {
+        emit(TuneEvent::Log(log));
+    }
 
     let mut best: Option<Profile> = None;
     let mut saved = 0usize;
@@ -1663,9 +1711,11 @@ where
                 }));
 
                 if let Some(ref save_name) = target_name {
+                    let goal = target_goal.as_deref().unwrap_or("");
+                    candidate.goal = goal.to_string();
                     let better = best
                         .as_ref()
-                        .is_none_or(|b| is_better(&mode, &candidate, b));
+                        .is_none_or(|b| is_better_for_goal(goal, &candidate, b));
                     if better {
                         let mut winner = candidate.clone();
                         winner.name = save_name.clone();
@@ -1694,7 +1744,8 @@ where
 
     let summary = match (&target_name, &best) {
         (Some(name), Some(winner)) => format!(
-            "Saved {name}: {} ctx · {} · chunk {} · {:.1} prefill / {:.1} decode tok/s",
+            "Saved {name} ({}): {} ctx · {} · chunk {} · {:.1} prefill / {:.1} decode tok/s",
+            effective_goal_label(&winner.goal),
             ctx_k_label(winner.ctx),
             kv_badge(winner),
             winner.chunk,
@@ -1771,9 +1822,13 @@ fn extended_trial_label(p: &Profile) -> String {
     parts.join(" ")
 }
 
-fn extended_gpu_chunks(hw: &HardwareProfile, depth: TuneDepth) -> Vec<u32> {
+fn extended_gpu_chunks(hw: &HardwareProfile, depth: TuneDepth, goal: &str) -> Vec<u32> {
     let mut chunks = if matches!(depth, TuneDepth::Quick) {
-        vec![256, 512, 1024, 2048]
+        if !hw.is_llama && effective_goal_label(goal) == "max-speed" {
+            vec![128, 256, 512, 1024, 2048]
+        } else {
+            vec![256, 512, 1024, 2048]
+        }
     } else {
         vec![128, 256, 512, 1024, 2048]
     };
@@ -1783,12 +1838,27 @@ fn extended_gpu_chunks(hw: &HardwareProfile, depth: TuneDepth) -> Vec<u32> {
     chunks
 }
 
-fn extended_host_chunks(hw: &HardwareProfile, depth: TuneDepth) -> Vec<u32> {
-    if hw.ai_budget_mb >= 7_000 || !matches!(depth, TuneDepth::Quick) {
+fn extended_host_chunks(hw: &HardwareProfile, depth: TuneDepth, goal: &str) -> Vec<u32> {
+    let mut chunks = if hw.ai_budget_mb >= 7_000 || !matches!(depth, TuneDepth::Quick) {
         vec![512, 1024, 2048]
     } else {
         vec![512, 1024]
+    };
+    match effective_goal_label(goal) {
+        "max-speed" if !hw.is_llama => {
+            if !matches!(depth, TuneDepth::Quick) {
+                chunks.insert(0, 128);
+                chunks.insert(1, 256);
+            } else {
+                chunks.insert(0, 256);
+            }
+        }
+        "max-prefill" if hw.ai_budget_mb >= 7_000 => {
+            chunks.push(4096);
+        }
+        _ => {}
     }
+    chunks
 }
 
 fn extended_mtp_drafts(depth: TuneDepth, is_llama: bool) -> Vec<u32> {
@@ -1837,14 +1907,10 @@ where
         .cloned()
         .with_context(|| format!("Profile '{name}' not found"))?;
     let goal = base.goal.clone();
-    let goal_label = if goal.is_empty() {
-        "balanced"
-    } else {
-        goal.as_str()
-    };
+    let goal_label = effective_goal_label(&goal);
     let parallel_fixed = base.parallel.unwrap_or(1) > 1;
-    let gpu_chunks = extended_gpu_chunks(hw, depth);
-    let host_chunks = extended_host_chunks(hw, depth);
+    let gpu_chunks = extended_gpu_chunks(hw, depth, &goal);
+    let host_chunks = extended_host_chunks(hw, depth, &goal);
     let mtp_drafts = if hw.has_mtp && !parallel_fixed {
         extended_mtp_drafts(depth, hw.is_llama)
     } else {
@@ -2972,8 +3038,14 @@ fn balanced_candidates_for(
 }
 
 fn optimize_single_candidates(base: &Profile, hw: &HardwareProfile) -> Vec<Profile> {
+    let goal = effective_goal_label(&base.goal);
     let mut chunks = vec![base.chunk];
-    for c in [256u32, 512, 1024, 2048] {
+    let presets: &[u32] = match (goal, hw.is_llama) {
+        ("max-speed", false) => &[128, 256, 512, 1024, 2048],
+        ("max-prefill", _) => &[512, 1024, 2048, 4096],
+        _ => &[256, 512, 1024, 2048],
+    };
+    for &c in presets {
         if !chunks.contains(&c) && (hw.ai_budget_mb >= 7_000 || c <= 1024) {
             chunks.push(c);
         }
@@ -2982,20 +3054,20 @@ fn optimize_single_candidates(base: &Profile, hw: &HardwareProfile) -> Vec<Profi
     for chunk in chunks {
         let mut p = base.clone();
         p.chunk = chunk;
-        if !hw.is_llama {
-            p.pin = hw.cores >= 6;
-        }
         out.push(p);
     }
     if base.mtp && hw.has_mtp {
-        let draft_list: &[u32] = if hw.is_llama { &[2, 4, 8, 15] } else { &[1, 2] };
+        let draft_list: &[u32] = if hw.is_llama {
+            &[2, 4, 8, 15]
+        } else if goal == "max-speed" && hw.ai_budget_mb >= 7_000 {
+            &[1, 2, 3]
+        } else {
+            &[1, 2]
+        };
         for &drafts in draft_list {
             if base.mtp_drafts != Some(drafts) {
                 let mut p = base.clone();
                 p.mtp_drafts = Some(drafts);
-                if !hw.is_llama {
-                    p.pin = hw.cores >= 6;
-                }
                 out.push(p);
             }
         }
@@ -3876,6 +3948,100 @@ mod tests {
         ));
         assert!(is_better_for_goal("balanced", &fast_prefill, &fast_decode));
         assert!(is_better_for_goal("custom", &fast_prefill, &fast_decode));
+        assert!(is_better_for_goal(
+            "  MAX-SPEED ",
+            &fast_decode,
+            &fast_prefill
+        ));
+
+        let high_ctx = Profile {
+            ctx: 131072,
+            prefill_tok_s: 300.0,
+            decode_tok_s: 40.0,
+            quality_pct: 97.4,
+            works: true,
+            ..Profile::default()
+        };
+        let high_qual = Profile {
+            ctx: 65536,
+            prefill_tok_s: 300.0,
+            decode_tok_s: 40.0,
+            quality_pct: 100.0,
+            works: true,
+            ..Profile::default()
+        };
+        assert!(is_better_for_goal("max-context", &high_ctx, &high_qual));
+        assert!(!is_better_for_goal("max-context", &high_qual, &high_ctx));
+        assert!(is_better_for_goal("max-quality", &high_qual, &high_ctx));
+        assert!(!is_better_for_goal("max-quality", &high_ctx, &high_qual));
+    }
+
+    #[test]
+    fn single_profile_is_better_respects_profile_goal() {
+        let mode = TuneMode::SingleProfile("256K".into());
+        let speed_base = Profile {
+            ctx: 262144,
+            goal: "max-speed".into(),
+            prefill_tok_s: 900.0,
+            decode_tok_s: 54.0,
+            quality_pct: 100.0,
+            works: true,
+            ..Profile::default()
+        };
+        let faster_decode = Profile {
+            prefill_tok_s: 300.0,
+            decode_tok_s: 57.0,
+            ..speed_base.clone()
+        };
+        assert!(is_better(&mode, &faster_decode, &speed_base));
+        assert!(!is_better(&mode, &speed_base, &faster_decode));
+
+        let prefill_base = Profile {
+            goal: "max-prefill".into(),
+            prefill_tok_s: 500.0,
+            decode_tok_s: 60.0,
+            ..speed_base
+        };
+        let faster_prefill = Profile {
+            prefill_tok_s: 1400.0,
+            decode_tok_s: 52.0,
+            ..prefill_base.clone()
+        };
+        assert!(is_better(&mode, &faster_prefill, &prefill_base));
+        assert!(!is_better(&mode, &prefill_base, &faster_prefill));
+    }
+
+    #[test]
+    fn single_and_extended_candidates_respect_goal_and_preserve_pin() {
+        let hw = hw_rtx3060_desktop();
+        let speed_profile = Profile {
+            ctx: 262144,
+            kv: "q4".into(),
+            chunk: 2048,
+            mtp: true,
+            mtp_drafts: Some(1),
+            pin: false,
+            goal: "max-speed".into(),
+            ..Profile::default()
+        };
+        let single_speed = optimize_single_candidates(&speed_profile, &hw);
+        assert!(single_speed.iter().any(|p| p.chunk == 128));
+        assert!(single_speed.iter().any(|p| p.mtp_drafts == Some(3)));
+        assert!(single_speed.iter().all(|p| !p.pin));
+
+        let prefill_profile = Profile {
+            goal: "max-prefill".into(),
+            ..speed_profile
+        };
+        let single_prefill = optimize_single_candidates(&prefill_profile, &hw);
+        assert!(single_prefill.iter().any(|p| p.chunk == 4096));
+        assert!(single_prefill.iter().all(|p| !p.pin));
+
+        assert!(extended_gpu_chunks(&hw, TuneDepth::Quick, "max-speed").contains(&128));
+        assert!(!extended_gpu_chunks(&hw, TuneDepth::Quick, "balanced").contains(&128));
+        assert!(extended_host_chunks(&hw, TuneDepth::Standard, "max-speed").contains(&128));
+        assert!(extended_host_chunks(&hw, TuneDepth::Standard, "max-speed").contains(&256));
+        assert!(extended_host_chunks(&hw, TuneDepth::Standard, "max-prefill").contains(&4096));
     }
 
     #[test]

@@ -319,7 +319,7 @@ fn render_detail(
                 .compact()
                 .disabled(app.tune.running || app.stopping || !model_ready)
                 .label("Tune")
-                .tooltip("Auto-tune chunks and MTP drafts for this profile")
+                .tooltip("Auto-tune chunks and MTP drafts for this profile's goal")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.start_tune(TuneMode::SingleProfile(profile_name.clone()));
                     cx.notify();
