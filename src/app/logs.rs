@@ -30,17 +30,31 @@ impl Level {
 }
 
 /// What a line says about itself.
+fn is_llama_level(line: &str, level: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    first.bytes().any(|b| b.is_ascii_digit()) && parts.next() == Some(level)
+}
+
 fn tone_of(line: &str) -> Hsla {
     let lower = line.to_lowercase();
-    if lower.contains("error") || lower.contains("fatal") || lower.contains("panic") {
+    if lower.contains("error")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || is_llama_level(line, "E")
+    {
         theme::danger()
-    } else if lower.contains("warn") {
+    } else if lower.contains("warn") || is_llama_level(line, "W") {
         theme::warn()
-    } else if lower.contains("prefill: ") {
+    } else if lower.contains("prefill: ") || lower.contains("prompt processing,") {
         theme::prefill()
-    } else if lower.contains("decode: ") {
+    } else if lower.contains("decode: ") || lower.contains("n_gen =") {
         theme::decode()
-    } else if lower.contains("debug") || lower.contains("trace") {
+    } else if lower.contains("draft acceptance") {
+        theme::ok()
+    } else if lower.contains("debug") || lower.contains("trace") || is_llama_level(line, "D") {
         theme::text_muted()
     } else {
         theme::text_dim()
@@ -64,9 +78,14 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         || lower.contains("error")
                         || lower.contains("fatal")
                         || lower.contains("panic")
+                        || is_llama_level(line, "W")
+                        || is_llama_level(line, "E")
                 }
                 Level::Errors => {
-                    lower.contains("error") || lower.contains("fatal") || lower.contains("panic")
+                    lower.contains("error")
+                        || lower.contains("fatal")
+                        || lower.contains("panic")
+                        || is_llama_level(line, "E")
                 }
             };
             text_ok && level_ok

@@ -80,9 +80,12 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
                 {
                     break;
                 }
-                let stats = client
+                let mut stats = client
                     .as_ref()
                     .and_then(|client| crate::stats::fetch_with(client, &config.addr));
+                if let Some(st) = stats.as_mut() {
+                    log.apply_llama_stats(st);
+                }
                 if stats
                     .as_ref()
                     .is_some_and(|s| !s.busy || s.loading || s.unloaded)

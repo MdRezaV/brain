@@ -38,26 +38,51 @@ impl Live {
         }
 
         if stats.busy && !stats.loading && !stats.unloaded {
-            // live_tokens counts generated tokens. Prompt totals only change on
-            // completion, so the server's chunk reports supply the prefill rate.
-            if let Progress::Prefill(rate) = progress
-                && stats.live_tokens == 0
-            {
-                rates.prefill = Some(rate);
-            } else if let Some(prev) = previous
-                && let Some((then, _)) = self.samples.back()
-                && prev.busy
-                && prev.requests == stats.requests
+            let same_request = previous.is_some_and(|prev| {
+                prev.busy
+                    && prev.requests == stats.requests
+                    && match (prev.live_task_id, stats.live_task_id) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            let elapsed = self
+                .samples
+                .back()
+                .map(|(then, _)| at.duration_since(*then))
+                .filter(|d| *d >= Duration::from_millis(50));
+
+            // live_tokens counts generated tokens. Prefer live /slots deltas when
+            // they advance, falling back to log progress (e.g. llama.cpp `tg_3s`).
+            if stats.live_tokens == 0 {
+                if let Progress::Prefill(rate) = progress {
+                    rates.prefill = Some(rate);
+                } else if let (Some(prev), Some(dt)) = (previous, elapsed)
+                    && same_request
+                    && stats.live_prefill_tokens > prev.live_prefill_tokens
+                {
+                    rates.prefill = Some(
+                        (stats.live_prefill_tokens - prev.live_prefill_tokens) as f64
+                            / dt.as_secs_f64(),
+                    );
+                }
+            } else if let (Some(prev), Some(dt)) = (previous, elapsed)
+                && same_request
                 && prev.live_tokens > 0
-                && stats.live_tokens >= prev.live_tokens
-                && at.duration_since(*then) >= Duration::from_millis(50)
+                && stats.live_tokens > prev.live_tokens
             {
-                rates.decode = Some(
-                    (stats.live_tokens - prev.live_tokens) as f64
-                        / at.duration_since(*then).as_secs_f64(),
-                );
+                rates.decode =
+                    Some((stats.live_tokens - prev.live_tokens) as f64 / dt.as_secs_f64());
             } else if let Progress::Decode(rate) = progress {
                 rates.decode = Some(rate);
+            } else if let Some(prev) = previous
+                && elapsed.is_some()
+                && same_request
+                && prev.live_tokens > 0
+                && stats.live_tokens == prev.live_tokens
+            {
+                rates.decode = Some(0.0);
             }
         }
 
@@ -151,5 +176,40 @@ mod tests {
             Progress::None,
         );
         assert_eq!(live.history(|r| r.decode), [0.; SECONDS]);
+    }
+
+    #[test]
+    fn tracks_llama_slot_prefill_and_decode_deltas_without_waiting_for_logs() {
+        let now = Instant::now();
+        let sec = Duration::from_secs(1);
+        let mut live = Live::default();
+        let p0 = Stats {
+            backend: "llama.cpp".into(),
+            busy: true,
+            live_task_id: Some(7),
+            live_prefill_tokens: 512,
+            ..Stats::default()
+        };
+        let p1 = Stats {
+            live_prefill_tokens: 912,
+            ..p0.clone()
+        };
+        live.update(now, None, &p0, Progress::None);
+        live.update(now + sec, Some(&p0), &p1, Progress::None);
+        assert_eq!(live.rates.prefill, Some(400.));
+        assert_eq!(live.rates.decode, None);
+
+        // Stall during decode falls back to llama.cpp log tg_3s instead of 0.0.
+        let d0 = Stats {
+            live_tokens: 40,
+            ..p1.clone()
+        };
+        let d1 = Stats {
+            live_tokens: 40,
+            ..d0.clone()
+        };
+        live.update(now + sec * 2, Some(&p1), &d0, Progress::None);
+        live.update(now + sec * 3, Some(&d0), &d1, Progress::Decode(31.2));
+        assert_eq!(live.rates.decode, Some(31.2));
     }
 }

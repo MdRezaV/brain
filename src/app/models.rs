@@ -207,7 +207,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 )
                 .when(
                     crate::server::Engine::for_model(&m.path) == crate::server::Engine::LlamaServer,
-                    |d| d.child(widgets::tag("llama.cpp")),
+                    |d| d.child(widgets::tag(crate::server::llama_bin_for_model(&m.path))),
                 )
                 .when(!m.quant().is_empty(), |d| d.child(widgets::tag(m.quant())))
                 .when(picked || live, |d| {
@@ -368,22 +368,25 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     // ---- the draft head and the projector ----------------------------------
 
-    let family = app.config.profile_family(app.profile());
+    let profile = app.profile();
+    let model_path = app.config.profile_model(profile);
+    let family = app.config.profile_family(profile);
     let mtp_file = crate::models::mtp_for(&app.models, &family);
-    let draft_file = crate::models::draft_for(&app.models, &family);
+    let draft_file = crate::models::draft_for_model(&app.models, std::path::Path::new(&model_path));
     let mmproj_file = crate::models::mmproj_for(&app.models, &family);
+    let effective_drafts = app.config.effective_mtp_drafts(profile);
     let mtp_note = match (mtp_file, draft_file) {
-        (Some(_), _) if !app.profile().mtp => {
-            format!("Disabled for {}", super::display_name(&app.profile().name))
+        (Some(_), _) if !app.config.mtp_enabled(profile) => {
+            format!("Disabled for {}", super::display_name(&profile.name))
         }
-        (Some(m), _) => match app.config.mtp_drafts {
+        (Some(m), _) => match effective_drafts {
             1 => format!("1 draft · {}", m.name),
             n => format!("{n} drafts · {}", m.name),
         },
-        (None, Some(_)) if !app.profile().mtp => {
-            format!("Disabled for {}", super::display_name(&app.profile().name))
+        (None, Some(_)) if !app.config.mtp_enabled(profile) => {
+            format!("Disabled for {}", super::display_name(&profile.name))
         }
-        (None, Some(d)) => format!("DFlash draft · {}", d.name),
+        (None, Some(d)) => format!("DFlash ×{effective_drafts} · {}", d.name),
         (None, None) => "No MTP or DFlash draft file found".into(),
     };
     let vision_note = match mmproj_file {

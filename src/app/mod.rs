@@ -508,12 +508,7 @@ impl Brain {
             return;
         }
         if let Some(srv) = &self.info.server {
-            if srv.matches(
-                &self.config,
-                &profile,
-                self.vision_enabled(),
-                self.info.vram_free() + self.info.server_vram(),
-            ) {
+            if srv.matches(&self.config, &profile, self.vision_enabled()) {
                 self.say(
                     format!("{} is already running", display_name(&profile.name)),
                     true,
@@ -637,9 +632,6 @@ impl Brain {
 
     fn start_the_server(&mut self, profile: Profile) {
         let vision = self.config.vision && self.config.profile_mmproj_model(&profile).is_some();
-        let draft_skipped = self.config.mtp_enabled(&profile)
-            && self.config.profile_draft_model(&profile).is_some()
-            && !crate::server::draft_fits(&self.config, &profile, self.info.vram_free());
         match crate::server::start(&self.config, &profile, vision) {
             Ok(pid) => {
                 let target = crate::opencode::Target {
@@ -656,14 +648,7 @@ impl Brain {
                 });
                 self.saw_not_ready = true;
                 self.say(
-                    if draft_skipped {
-                        format!(
-                            "Loading {} · PID {pid} · DFlash draft off (low free VRAM)",
-                            display_name(&profile.name)
-                        )
-                    } else {
-                        format!("Loading {} · PID {pid}", display_name(&profile.name))
-                    },
+                    format!("Loading {} · PID {pid}", display_name(&profile.name)),
                     true,
                 );
                 self.refresh();
@@ -768,15 +753,7 @@ impl Brain {
         if created {
             // a model seen for the first time gets its own profile matrix
             let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &config);
-            let mut opts = crate::tuner::TuneOptions::from_config(&config);
-            if crate::server::Engine::for_model(std::path::Path::new(&path))
-                == crate::server::Engine::LlamaServer
-            {
-                opts.contexts_k.retain(|k| *k <= 64);
-                if opts.contexts_k.is_empty() {
-                    opts.contexts_k = vec![16, 32, 64];
-                }
-            }
+            let opts = crate::tuner::TuneOptions::from_config(&config);
             let generated = crate::tuner::generate_profiles(&hw, &opts);
             config.apply_generated_profiles(generated, hw.gpu_name.clone(), true);
             if let Err(e) = config.save() {
@@ -1087,22 +1064,31 @@ impl Brain {
             return;
         }
         self.config = config;
-        let label = match (self.config.tune_mtp_on, self.config.tune_mtp_off) {
-            (true, true) => "MTP ON & OFF",
-            (true, false) => "MTP ON only",
-            _ => "MTP OFF only",
+        let is_llama = self.config.active_engine() == crate::server::Engine::LlamaServer;
+        let label = match (self.config.tune_mtp_on, self.config.tune_mtp_off, is_llama) {
+            (true, true, true) => "DFlash ON & OFF",
+            (true, false, true) => "DFlash ON only",
+            (false, _, true) => "DFlash OFF only",
+            (true, true, false) => "MTP ON & OFF",
+            (true, false, false) => "MTP ON only",
+            (false, _, false) => "MTP OFF only",
         };
         self.say(format!("Tune variants: {label}"), true);
     }
 
     pub fn toggle_tune_host_kv(&mut self) {
         let mut config = self.config.clone();
+        let is_llama = config.active_engine() == crate::server::Engine::LlamaServer;
         match config.toggle_tune_host_kv() {
             Ok(on) => {
                 self.config = config;
                 self.say(
                     if on {
-                        "HostKV (--kv-host all) enabled"
+                        if is_llama {
+                            "HostKV (--no-kv-offload) enabled"
+                        } else {
+                            "HostKV (--kv-host all) enabled"
+                        }
                     } else {
                         "HostKV disabled"
                     },
@@ -1151,17 +1137,7 @@ impl Brain {
 
     pub fn generate_profiles(&mut self, replace: bool) {
         let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
-        let mut opts = crate::tuner::TuneOptions::from_config(&self.config);
-        let model_path = self.config.model_path();
-        if crate::server::Engine::for_model(std::path::Path::new(&model_path))
-            == crate::server::Engine::LlamaServer
-        {
-            // the llama engine caps context on this card at 64K
-            opts.contexts_k.retain(|k| *k <= 64);
-            if opts.contexts_k.is_empty() {
-                opts.contexts_k = vec![16, 32, 64];
-            }
-        }
+        let opts = crate::tuner::TuneOptions::from_config(&self.config);
         let generated = crate::tuner::generate_profiles(&hw, &opts);
         let count = generated.len();
         let mut config = self.config.clone();
@@ -1278,17 +1254,23 @@ impl Brain {
             } else {
                 32768
             },
-            kv: "q4".into(),
+            kv: if hw.is_llama {
+                "q4_0".into()
+            } else {
+                "q4".into()
+            },
             chunk: if hw.ai_budget_mb >= 7_000 { 1024 } else { 512 },
             effort: "high".into(),
             mtp: hw.has_mtp,
-            mtp_drafts: hw.has_mtp.then_some(1),
-            ple_rows: Some(if hw.ram_total_mb >= 24_000 {
-                "auto".into()
-            } else {
-                "disk".into()
+            mtp_drafts: hw.has_mtp.then_some(if hw.is_llama { 4 } else { 1 }),
+            ple_rows: (!hw.is_llama).then(|| {
+                if hw.ram_total_mb >= 24_000 {
+                    "auto".into()
+                } else {
+                    "disk".into()
+                }
             }),
-            pin: hw.cores >= 6,
+            pin: !hw.is_llama && hw.cores >= 6,
             quality_pct: 100.0,
             goal: "custom".into(),
             tuned_gpu: Some(hw.gpu_name),
@@ -1354,10 +1336,15 @@ impl Brain {
         {
             let perf_changed = old.ctx != draft.ctx
                 || old.kv != draft.kv
+                || old.k != draft.k
+                || old.v != draft.v
                 || old.chunk != draft.chunk
                 || old.mtp != draft.mtp
                 || old.mtp_drafts != draft.mtp_drafts
                 || old.kv_host != draft.kv_host
+                || old.ple_rows != draft.ple_rows
+                || old.spec_type != draft.spec_type
+                || old.parallel != draft.parallel
                 || old.vram_margin_mb != draft.vram_margin_mb
                 || old.pin != draft.pin
                 || old.prefill_cpu != draft.prefill_cpu
@@ -1703,7 +1690,13 @@ impl Render for Brain {
                 div()
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
-                    .child(format!("RustingStrata  /  {}", self.config.addr)),
+                    .child(format!(
+                        "{}  /  {}",
+                        crate::server::Engine::label_for_model(std::path::Path::new(
+                            &self.config.model_path()
+                        )),
+                        self.config.addr
+                    )),
             );
 
         div()

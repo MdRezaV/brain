@@ -97,6 +97,12 @@ pub struct Stats {
     /// the tokens of the reply being generated right now
     #[serde(default)]
     pub live_tokens: u64,
+    /// uncached prompt tokens processed so far during live prefill (llama.cpp `/slots`)
+    #[serde(default)]
+    pub live_prefill_tokens: u64,
+    /// active request/task id for single-slot delta tracking (llama.cpp `/slots`)
+    #[serde(default)]
+    pub live_task_id: Option<u64>,
     #[serde(default)]
     pub prompt_tokens: u64,
     #[serde(default)]
@@ -245,16 +251,40 @@ fn fetch_llama_server(client: &reqwest::blocking::Client, addr: &str) -> Option<
 
     let mut busy = false;
     let mut slots = 0u64;
+    let mut live_tokens = 0u64;
+    let mut live_prefill_tokens = 0u64;
+    let mut live_task_id: Option<u64> = None;
     if let Ok(resp) = client.get(format!("http://{addr}/slots")).send()
         && resp.status().is_success()
         && let Ok(arr) = resp.json::<Vec<serde_json::Value>>()
     {
         slots = arr.len() as u64;
-        busy = arr.iter().any(|s| {
-            s.get("is_processing")
+        let mut active_tasks = 0usize;
+        for s in &arr {
+            let processing = s
+                .get("is_processing")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        });
+                .unwrap_or(false);
+            if processing {
+                busy = true;
+                active_tasks += 1;
+                live_task_id = s.get("id_task").and_then(|v| v.as_u64());
+                live_prefill_tokens += s
+                    .get("n_prompt_tokens_processed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                live_tokens += s
+                    .get("next_token")
+                    .and_then(|v| v.as_array())
+                    .and_then(|nt| nt.first())
+                    .and_then(|item| item.get("n_decoded"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+            }
+        }
+        if active_tasks != 1 {
+            live_task_id = None;
+        }
         if ctx == 0 {
             ctx = arr
                 .first()
@@ -262,6 +292,19 @@ fn fetch_llama_server(client: &reqwest::blocking::Client, addr: &str) -> Option<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
         }
+    }
+
+    let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    if let Ok(resp) = client.get(format!("http://{addr}/metrics")).send()
+        && resp.status().is_success()
+        && let Ok(text) = resp.text()
+    {
+        let parsed = parse_llama_metrics(&text);
+        prompt_tokens = parsed.prompt_tokens;
+        cached_tokens = parsed.cached_tokens;
+        completion_tokens = parsed.completion_tokens;
     }
 
     Some(Stats {
@@ -272,8 +315,49 @@ fn fetch_llama_server(client: &reqwest::blocking::Client, addr: &str) -> Option<
         model,
         ctx,
         slots,
+        live_tokens,
+        live_prefill_tokens,
+        live_task_id,
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
         ..Stats::default()
     })
+}
+
+#[derive(Default)]
+struct LlamaMetrics {
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    completion_tokens: u64,
+}
+
+fn parse_llama_metrics(text: &str) -> LlamaMetrics {
+    let mut out = LlamaMetrics::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(raw)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(val) = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        else {
+            continue;
+        };
+        match name {
+            "llamacpp:prompt_tokens_total" => out.prompt_tokens = val.round() as u64,
+            "llamacpp:prompt_tokens_cached_total" => out.cached_tokens = val.round() as u64,
+            "llamacpp:tokens_predicted_total" => out.completion_tokens = val.round() as u64,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Turn a number of seconds into "2d 4h" or "12m 30s".
@@ -402,5 +486,20 @@ mod tests {
         };
         assert_eq!(stats.prefill_rate(), 400.);
         assert_eq!(stats.decode_rate(), 30.);
+    }
+
+    #[test]
+    fn parses_llama_prometheus_metrics() {
+        let text = "\
+# HELP llamacpp:prompt_tokens_total Prompt tokens
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 14231
+llamacpp:prompt_tokens_cached_total 13269
+llamacpp:tokens_predicted_total 882
+";
+        let m = parse_llama_metrics(text);
+        assert_eq!(m.prompt_tokens, 14231);
+        assert_eq!(m.cached_tokens, 13269);
+        assert_eq!(m.completion_tokens, 882);
     }
 }

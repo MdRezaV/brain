@@ -351,12 +351,7 @@ fn render_detail(
         );
 
     if let Some(srv) = app.info.server.as_ref()
-        && !srv.matches(
-            &app.config,
-            p,
-            app.vision_enabled(),
-            app.info.vram_free() + app.info.server_vram(),
-        )
+        && !srv.matches(&app.config, p, app.vision_enabled())
     {
         actions = actions.child(
             Button::new("run-profile")
@@ -408,13 +403,19 @@ fn render_detail(
             },
         ));
 
+    let is_llama = app.config.profile_engine(p) == crate::server::Engine::LlamaServer;
     let kv = match (&p.k, &p.v) {
         (Some(k), Some(v)) => format!("K {k} · V {v}"),
         _ => p.kv.to_uppercase(),
     };
-    let kv_label = match p.kv_host.as_deref().filter(|s| !s.is_empty()) {
-        Some(host) => format!("{kv} · Host RAM ({host})"),
-        None => format!("{kv} · GPU VRAM"),
+    let kv_label = if is_llama && crate::server::map_llama_kv(&p.kv).is_none() {
+        format!("{kv} (unsupported by llama-server)")
+    } else {
+        match p.kv_host.as_deref().filter(|s| !s.is_empty()) {
+            Some(_) if is_llama => format!("{kv} · Host RAM (no-kv-offload)"),
+            Some(host) => format!("{kv} · Host RAM ({host})"),
+            None => format!("{kv} · GPU VRAM"),
+        }
     };
     let effective_margin = app.config.effective_vram_margin(p);
     let margin_label = match p.vram_margin_mb {
@@ -426,7 +427,11 @@ fn render_detail(
         None => "Engine default (512 MiB)".into(),
     };
     let mtp_label = if app.config.mtp_enabled(p) {
-        format!("On (×{} drafts)", app.config.effective_mtp_drafts(p))
+        if is_llama {
+            format!("On (DFlash ×{})", app.config.effective_mtp_drafts(p))
+        } else {
+            format!("On (×{} drafts)", app.config.effective_mtp_drafts(p))
+        }
     } else {
         "Off".into()
     };
@@ -439,16 +444,33 @@ fn render_detail(
     }
     subtitle_parts.push("Default");
 
+    let chunk_label = if is_llama {
+        let (batch, ubatch) = crate::server::llama_batch_sizes(p);
+        format!("batch {batch} / ubatch {ubatch}")
+    } else {
+        format!("{} tokens", widgets::count(p.chunk as u64))
+    };
     let mut rows = div()
         .flex()
         .flex_col()
         .child(widgets::kv("KV cache", kv_label))
         .child(widgets::kv(
-            "Prefill chunk",
-            format!("{} tokens", widgets::count(p.chunk as u64)),
+            if is_llama {
+                "Batch / ubatch"
+            } else {
+                "Prefill chunk"
+            },
+            chunk_label,
         ))
         .child(widgets::kv("VRAM reserve", margin_label))
-        .child(widgets::kv("MTP draft head", mtp_label))
+        .child(widgets::kv(
+            if is_llama {
+                "DFlash drafter"
+            } else {
+                "MTP draft head"
+            },
+            mtp_label,
+        ))
         .child(widgets::kv(
             "Reasoning",
             if p.effort.is_empty() || p.effort == "none" {
@@ -477,7 +499,7 @@ fn render_detail(
             },
         ));
 
-    if let Some(ple) = p.ple_rows.as_deref().filter(|s| !s.is_empty()) {
+    if !is_llama && let Some(ple) = p.ple_rows.as_deref().filter(|s| !s.is_empty()) {
         rows = rows.child(widgets::kv("PLE n-gram rows", ple.to_string()));
     }
     if let Some(par) = p.parallel.filter(|&n| n > 1) {
@@ -487,10 +509,11 @@ fn render_detail(
         .spec_type
         .as_deref()
         .filter(|s| !s.is_empty() && *s != "none")
+        .filter(|s| !is_llama || crate::server::is_llama_spec_type(s))
     {
         rows = rows.child(widgets::kv("Speculative lookup", spec.to_string()));
     }
-    if p.pin || p.prefill_cpu || p.fast_cpu {
+    if !is_llama && (p.pin || p.prefill_cpu || p.fast_cpu) {
         let mut flags = Vec::new();
         if p.pin {
             flags.push("CPU pin");
@@ -573,6 +596,7 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
             .child(controls)
     };
 
+    let is_llama = app.config.profile_engine(draft) == crate::server::Engine::LlamaServer;
     let goals: &[(&str, &str)] = &[
         ("balanced", "Balanced"),
         ("max-speed", "Speed"),
@@ -584,9 +608,18 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
     let contexts_k: &[u32] = &[
         16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 384, 512, 768, 1024,
     ];
-    let kvs: &[&str] = &["f16", "q8", "q4", "q2", "turbo4", "turbo3"];
+    let kvs: &[&str] = if is_llama {
+        crate::config::ALL_LLAMA_KV_FORMATS
+    } else {
+        &["f16", "q8", "q4", "q2", "turbo4", "turbo3"]
+    };
     let chunks: &[u32] = &[128, 256, 512, 1024, 2048, 4096];
     let efforts: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+    let draft_counts: &[u32] = if is_llama {
+        &[1, 2, 4, 8, 12, 15]
+    } else {
+        &[1, 2, 3, 4]
+    };
     let margins: &[(&str, Option<u64>)] = &[
         ("Global", None),
         ("Off", Some(0)),
@@ -601,11 +634,19 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
         ("RAM", Some("ram")),
         ("Disk", Some("disk")),
     ];
-    let spec_opts: &[(&str, Option<&str>)] = &[
-        ("Off", None),
-        ("Suffix", Some("suffix")),
-        ("Ngram", Some("ngram-cache")),
-    ];
+    let spec_opts: &[(&str, Option<&str>)] = if is_llama {
+        &[
+            ("Off", None),
+            ("Ngram-mod", Some("ngram-mod")),
+            ("Ngram-cache", Some("ngram-cache")),
+        ]
+    } else {
+        &[
+            ("Off", None),
+            ("Suffix", Some("suffix")),
+            ("Ngram", Some("ngram-cache")),
+        ]
+    };
 
     let can_delete = app.editing_original_name.is_some() && app.config.profiles.len() > 1;
     let is_new = app.editing_original_name.is_none();
@@ -820,7 +861,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "MTP & drafts",
+            if is_llama {
+                "DFlash & n_max"
+            } else {
+                "MTP & drafts"
+            },
             div()
                 .flex()
                 .items_center()
@@ -829,19 +874,20 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .child(widgets::pixel_switch(
                     "ed-mtp-toggle",
                     draft.mtp,
-                    cx.listener(|this, _, window, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         if let Some(ref mut d) = this.editing_profile {
                             d.mtp = !d.mtp;
                             if d.mtp && d.mtp_drafts.is_none() {
-                                d.mtp_drafts = Some(1);
+                                d.mtp_drafts = Some(if is_llama { 4 } else { 1 });
                             }
                             this.apply_auto_profile_name(window, cx);
                             cx.notify();
                         }
                     }),
                 ))
-                .children([1u32, 2, 3, 4].into_iter().map(|n| {
-                    let active = draft.mtp && draft.mtp_drafts.unwrap_or(1) == n;
+                .children(draft_counts.iter().map(|&n| {
+                    let active =
+                        draft.mtp && draft.mtp_drafts.unwrap_or(if is_llama { 4 } else { 1 }) == n;
                     widgets::chip(
                         format!("ed-drafts-{n}"),
                         format!("×{n}"),
@@ -904,28 +950,34 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "PLE / Spec / Parallel",
+            if is_llama {
+                "Spec / Parallel"
+            } else {
+                "PLE / Spec / Parallel"
+            },
             div()
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap_2()
                 .flex_wrap()
-                .children(ple_opts.iter().map(|&(label, val)| {
-                    let active = draft.ple_rows.as_deref() == val
-                        || (val == Some("auto") && draft.ple_rows.is_none());
-                    widgets::chip(
-                        format!("ed-ple-{label}"),
-                        format!("PLE:{label}"),
-                        active,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(ref mut d) = this.editing_profile {
-                                d.ple_rows = val.map(String::from);
-                                cx.notify();
-                            }
-                        }),
-                    )
-                }))
+                .when(!is_llama, |d| {
+                    d.children(ple_opts.iter().map(|&(label, val)| {
+                        let active = draft.ple_rows.as_deref() == val
+                            || (val == Some("auto") && draft.ple_rows.is_none());
+                        widgets::chip(
+                            format!("ed-ple-{label}"),
+                            format!("PLE:{label}"),
+                            active,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(ref mut d) = this.editing_profile {
+                                    d.ple_rows = val.map(String::from);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    }))
+                })
                 .children(spec_opts.iter().map(|&(label, val)| {
                     widgets::chip(
                         format!("ed-spec-{label}"),
@@ -954,82 +1006,84 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 }))
                 .into_any_element(),
         ))
-        .child(row(
-            "CPU tuning",
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(theme::text_dim())
-                                .child("Pin cores"),
-                        )
-                        .child(widgets::pixel_switch(
-                            "ed-pin-toggle",
-                            draft.pin,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut d) = this.editing_profile {
-                                    d.pin = !d.pin;
-                                    cx.notify();
-                                }
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("Prefill CPU"),
-                        )
-                        .child(widgets::pixel_switch(
-                            "ed-pcpu-toggle",
-                            draft.prefill_cpu,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut d) = this.editing_profile {
-                                    d.prefill_cpu = !d.prefill_cpu;
-                                    cx.notify();
-                                }
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("Fast CPU"),
-                        )
-                        .child(widgets::pixel_switch(
-                            "ed-fcpu-toggle",
-                            draft.fast_cpu,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(ref mut d) = this.editing_profile {
-                                    d.fast_cpu = !d.fast_cpu;
-                                    cx.notify();
-                                }
-                            }),
-                        )),
-                )
-                .into_any_element(),
-        ));
+        .when(!is_llama, |d| {
+            d.child(row(
+                "CPU tuning",
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme::text_dim())
+                                    .child("Pin cores"),
+                            )
+                            .child(widgets::pixel_switch(
+                                "ed-pin-toggle",
+                                draft.pin,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut d) = this.editing_profile {
+                                        d.pin = !d.pin;
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .child("Prefill CPU"),
+                            )
+                            .child(widgets::pixel_switch(
+                                "ed-pcpu-toggle",
+                                draft.prefill_cpu,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut d) = this.editing_profile {
+                                        d.prefill_cpu = !d.prefill_cpu;
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_dim())
+                                    .child("Fast CPU"),
+                            )
+                            .child(widgets::pixel_switch(
+                                "ed-fcpu-toggle",
+                                draft.fast_cpu,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ref mut d) = this.editing_profile {
+                                        d.fast_cpu = !d.fast_cpu;
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            ))
+        });
 
     let shown_name = {
         let trimmed = draft.name.trim();

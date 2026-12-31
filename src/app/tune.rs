@@ -422,22 +422,30 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .mr_1()
                                         .child("KV quant"),
                                 )
-                                .children(crate::config::ALL_KV_FORMATS.iter().map(|&kv| {
-                                    let active = enabled_kvs
-                                        .iter()
-                                        .any(|k| k.eq_ignore_ascii_case(kv));
-                                    widgets::chip(
-                                        format!("tune-kv-{kv}"),
-                                        kv.to_uppercase(),
-                                        active,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if !this.tune.running {
-                                                this.toggle_tune_kv(kv);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                })),
+                                .children(
+                                    (if hw.is_llama {
+                                        crate::config::ALL_LLAMA_KV_FORMATS
+                                    } else {
+                                        crate::config::ALL_KV_FORMATS
+                                    })
+                                    .iter()
+                                    .map(|&kv| {
+                                        let active = enabled_kvs
+                                            .iter()
+                                            .any(|k| k.eq_ignore_ascii_case(kv));
+                                        widgets::chip(
+                                            format!("tune-kv-{kv}"),
+                                            kv.to_uppercase(),
+                                            active,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.tune.running {
+                                                    this.toggle_tune_kv(kv);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                    }),
+                                ),
                         )
                         .child(
                             div()
@@ -454,7 +462,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 )
                                 .child(widgets::chip(
                                     "tune-mtp-on",
-                                    "MTP ON",
+                                    if hw.is_llama { "DFlash ON" } else { "MTP ON" },
                                     mtp_on_enabled,
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
@@ -465,7 +473,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 ))
                                 .child(widgets::chip(
                                     "tune-mtp-off",
-                                    "MTP OFF",
+                                    if hw.is_llama { "DFlash OFF" } else { "MTP OFF" },
                                     mtp_off_enabled,
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
@@ -705,8 +713,12 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-extended-selected",
             format!("Extended {}", super::display_name(&selected_name)),
-            "Keep KV, ctx & reserve fixed; test chunk, HostKV, MTP, PLE, Spec & CPU for goal"
-                .into(),
+            if hw.is_llama {
+                "Keep KV, ctx & reserve fixed; test batch, HostKV, DFlash n_max & lookup"
+            } else {
+                "Keep KV, ctx & reserve fixed; test chunk, HostKV, MTP, PLE, Spec & CPU for goal"
+            }
+            .into(),
             "EXT",
             theme::info(),
             TuneMode::ExtendedProfile(selected_name.clone()),
@@ -1045,7 +1057,17 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .child(widgets::kv(
                         "Desktop VRAM reserve",
                         if reserve > 0 {
-                            format!("{} MiB (passed as --vram-margin)", widgets::count(reserve))
+                            if hw.is_llama {
+                                format!(
+                                    "{} MiB (enforced during tuning)",
+                                    widgets::count(reserve)
+                                )
+                            } else {
+                                format!(
+                                    "{} MiB (passed as --vram-margin)",
+                                    widgets::count(reserve)
+                                )
+                            }
                         } else {
                             "Engine default (512 MiB)".into()
                         },

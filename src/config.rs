@@ -157,7 +157,8 @@ impl Profile {
     /// Relative quality estimate for a KV cache format when not explicitly set.
     pub fn quality_for_kv(kv: &str) -> f64 {
         match kv.to_ascii_lowercase().as_str() {
-            "f16" | "bf16" | "q8" | "q5" | "q4" => 100.0,
+            "f32" | "f16" | "bf16" | "f8_e4m3" | "fp8" | "q8" | "q8_0" | "q5" | "q5_0" | "q5_1"
+            | "q4" | "q4_0" | "q4_1" | "iq4_nl" => 100.0,
             "turbo4" | "turbo4-3" => 99.4,
             "turbo4-2" | "turbo3" | "turbo3-2" => 98.5,
             "q2" | "turbo2" => 97.4,
@@ -426,6 +427,36 @@ pub struct ModelTable {
 }
 
 /// A fresh table for a model that has no profiles yet.
+fn default_model_table_for(path: &str) -> ModelTable {
+    let is_llama = crate::server::Engine::for_model(std::path::Path::new(path))
+        == crate::server::Engine::LlamaServer;
+    if is_llama {
+        let profile = Profile {
+            name: "Q4_0-32K".into(),
+            ctx: 32768,
+            kv: "q4_0".into(),
+            chunk: 1024,
+            mtp: true,
+            quality_pct: 100.0,
+            goal: "balanced".into(),
+            ..Profile::default()
+        };
+        return ModelTable {
+            serve_profile: profile.name.clone(),
+            profiles: vec![profile],
+            tune_kvs: Some(default_llama_tune_kvs()),
+            tune_contexts_k: Some(vec![16, 32, 64, 128, 256]),
+            tune_mtp_on: Some(true),
+            tune_mtp_off: Some(true),
+            tune_host_kv: Some(false),
+            tune_find_max_ctx: Some(true),
+            tune_realistic_prompt: Some(true),
+            bench_prompt_file: None,
+        };
+    }
+    default_model_table()
+}
+
 fn default_model_table() -> ModelTable {
     let profile = Profile {
         name: "Q4-16K".into(),
@@ -542,8 +573,12 @@ pub struct Config {
     pub profiles: Vec<Profile>,
 }
 
-/// All supported KV cache quantization formats in display order.
+/// All supported KV cache quantization formats in display order (RustingStrata).
 pub const ALL_KV_FORMATS: &[&str] = &["q2", "q4", "q8", "f16", "turbo2", "turbo3", "turbo4"];
+
+/// Supported KV cache quantization formats for `llama-server` / `llama.cpp`.
+pub const ALL_LLAMA_KV_FORMATS: &[&str] =
+    &["q4_0", "q8_0", "f16", "q5_0", "q4_1", "iq4_nl", "bf16"];
 
 /// All supported context length presets (in Ki tokens) in ascending order.
 pub const ALL_CONTEXTS_K: &[u32] = &[
@@ -552,6 +587,10 @@ pub const ALL_CONTEXTS_K: &[u32] = &[
 
 fn default_tune_kvs() -> Vec<String> {
     vec!["q2".into(), "q4".into()]
+}
+
+fn default_llama_tune_kvs() -> Vec<String> {
+    vec!["q4_0".into(), "q8_0".into()]
 }
 
 fn default_tune_contexts() -> Vec<u32> {
@@ -1142,7 +1181,7 @@ impl Config {
         let created = !self.model_tables.contains_key(model);
         if created {
             self.model_tables
-                .insert(model.to_string(), default_model_table());
+                .insert(model.to_string(), default_model_table_for(model));
         }
         self.restore_active_table();
         self.save()?;
@@ -1197,17 +1236,54 @@ impl Config {
         self.save()
     }
 
-    /// Enabled KV cache quantizations in canonical `ALL_KV_FORMATS` order.
-    pub fn enabled_tune_kvs(&self) -> Vec<String> {
-        let mut out: Vec<String> = ALL_KV_FORMATS
-            .iter()
-            .filter(|&&k| self.tune_kvs.iter().any(|x| x.eq_ignore_ascii_case(k)))
-            .map(|&k| k.to_string())
-            .collect();
+    /// Engine used by the active model.
+    pub fn active_engine(&self) -> crate::server::Engine {
+        let model = self.model_path();
+        crate::server::Engine::for_model(std::path::Path::new(&model))
+    }
+
+    /// Engine used by a specific profile's model.
+    pub fn profile_engine(&self, profile: &Profile) -> crate::server::Engine {
+        let model = self.profile_model(profile);
+        let first = crate::models::first_shard(std::path::Path::new(&model));
+        crate::server::Engine::for_model(std::path::Path::new(&first))
+    }
+
+    /// Enabled KV cache quantizations in canonical order for `engine`.
+    pub fn enabled_tune_kvs_for(&self, engine: crate::server::Engine) -> Vec<String> {
+        let is_llama = engine == crate::server::Engine::LlamaServer;
+        let allowed = if is_llama {
+            ALL_LLAMA_KV_FORMATS
+        } else {
+            ALL_KV_FORMATS
+        };
+        let mut out = Vec::new();
+        for raw in &self.tune_kvs {
+            let candidate = if is_llama {
+                crate::server::map_llama_kv(raw).unwrap_or("")
+            } else {
+                raw.as_str()
+            };
+            if let Some(&canonical) = allowed.iter().find(|&&k| k.eq_ignore_ascii_case(candidate))
+                && !out.iter().any(|existing: &String| existing == canonical)
+            {
+                out.push(canonical.to_string());
+            }
+        }
+        out.sort_by_key(|k| allowed.iter().position(|&a| a == k).unwrap_or(usize::MAX));
         if out.is_empty() {
-            out = default_tune_kvs();
+            out = if is_llama {
+                default_llama_tune_kvs()
+            } else {
+                default_tune_kvs()
+            };
         }
         out
+    }
+
+    /// Enabled KV cache quantizations in canonical order for the active engine.
+    pub fn enabled_tune_kvs(&self) -> Vec<String> {
+        self.enabled_tune_kvs_for(self.active_engine())
     }
 
     /// Enabled context sizes (in Ki tokens) sorted ascending and deduplicated.
@@ -1228,8 +1304,17 @@ impl Config {
 
     /// Toggle a KV format for profile generation and auto-tuning (keeps at least one enabled).
     pub fn toggle_tune_kv(&mut self, kv: &str) -> Result<bool> {
+        self.toggle_tune_kv_for(self.active_engine(), kv)
+    }
+
+    pub fn toggle_tune_kv_for(&mut self, engine: crate::server::Engine, kv: &str) -> Result<bool> {
+        let allowed = if engine == crate::server::Engine::LlamaServer {
+            ALL_LLAMA_KV_FORMATS
+        } else {
+            ALL_KV_FORMATS
+        };
         let key = kv.trim().to_ascii_lowercase();
-        let mut list = self.enabled_tune_kvs();
+        let mut list = self.enabled_tune_kvs_for(engine);
         let enabled = if let Some(pos) = list.iter().position(|x| x == &key) {
             if list.len() <= 1 {
                 return Ok(true);
@@ -1240,7 +1325,7 @@ impl Config {
             list.push(key.clone());
             true
         };
-        self.tune_kvs = ALL_KV_FORMATS
+        self.tune_kvs = allowed
             .iter()
             .filter(|&&k| list.iter().any(|x| x == k))
             .map(|&k| k.to_string())
@@ -1545,7 +1630,8 @@ impl Config {
     /// The separate DFlash/DFlash2 drafter that belongs to a profile's model.
     pub fn profile_draft_model(&self, profile: &Profile) -> Option<String> {
         let found = self.found();
-        crate::models::draft_for(&found, &self.profile_family(profile))
+        let model = self.profile_model(profile);
+        crate::models::draft_for_model(&found, std::path::Path::new(&model))
             .map(|m| m.path.to_string_lossy().to_string())
     }
 

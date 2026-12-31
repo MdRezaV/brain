@@ -1,4 +1,4 @@
-//! Starting and stopping the RustingStrata server.
+//! Starting and stopping the local LLM server (`rustingstrata`, `llama-server`, or `llama-puli` for `TQ1_G`).
 
 pub mod log;
 
@@ -8,7 +8,13 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub const LLAMA_SERVER_BIN: &str = "llama-puli";
+/// Normal upstream `llama.cpp` server binary used for standard llama.cpp models
+/// (including `Muse-Glimmer` and its DFlash2 drafter).
+pub const LLAMA_SERVER_BIN: &str = "llama-server";
+
+/// Custom `TQ1_G`-patched `llama.cpp` binary used only as a fallback for
+/// Loyal Puli `TQ1_G` models, which upstream `llama-server` cannot load.
+pub const LLAMA_PULI_BIN: &str = "llama-puli";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Engine {
@@ -26,30 +32,118 @@ impl Engine {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::RustingStrata => "rustingstrata",
-            Self::LlamaServer => "llama-puli",
+    pub fn label_for_model(path: &Path) -> &'static str {
+        if crate::models::is_tq1_g(path) {
+            LLAMA_PULI_BIN
+        } else if crate::models::is_muse_glimmer(path) {
+            LLAMA_SERVER_BIN
+        } else {
+            "rustingstrata"
         }
     }
 }
 
-pub fn llama_server_cmd() -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let local = Path::new(&home).join(".local/bin").join(LLAMA_SERVER_BIN);
-        if local.is_file() {
-            return local.to_string_lossy().to_string();
+/// Binary name to invoke for a llama.cpp-backed model path.
+pub fn llama_bin_for_model(path: &Path) -> &'static str {
+    if crate::models::is_tq1_g(path) {
+        LLAMA_PULI_BIN
+    } else {
+        LLAMA_SERVER_BIN
+    }
+}
+
+fn find_in_path(bin: &str) -> Option<String> {
+    let path = std::env::var("PATH").ok()?;
+    for dir in path.split(':') {
+        if dir.is_empty() {
+            continue;
         }
+        let candidate = Path::new(dir).join(bin);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the llama.cpp server binary path for `model_path`.
+///
+/// Standard models always use normal `llama-server` (`PATH`, then `/usr/bin/llama-server`).
+/// Only `TQ1_G` models fall back to `llama-puli` (`~/.local/bin/llama-puli`, then `PATH`).
+pub fn llama_server_cmd_for(model_path: &Path) -> String {
+    if crate::models::is_tq1_g(model_path) {
+        if let Ok(home) = std::env::var("HOME") {
+            let local = Path::new(&home).join(".local/bin").join(LLAMA_PULI_BIN);
+            if local.is_file() {
+                return local.to_string_lossy().to_string();
+            }
+        }
+        return find_in_path(LLAMA_PULI_BIN).unwrap_or_else(|| LLAMA_PULI_BIN.to_string());
+    }
+    if let Some(found) = find_in_path(LLAMA_SERVER_BIN) {
+        return found;
+    }
+    let system = Path::new("/usr/bin").join(LLAMA_SERVER_BIN);
+    if system.is_file() {
+        return system.to_string_lossy().to_string();
     }
     LLAMA_SERVER_BIN.to_string()
 }
 
-pub fn map_llama_kv(kv: &str) -> &'static str {
-    match kv.to_ascii_lowercase().as_str() {
-        "f16" | "bf16" => "f16",
-        "q8" | "q8_0" => "q8_0",
-        _ => "q4_0",
+/// Query `bin --list-devices` and return discovered GPU backend device lines.
+pub fn llama_gpu_devices(bin: &str) -> Vec<String> {
+    let Ok(out) = Command::new(bin).arg("--list-devices").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
     }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines()
+        .skip_while(|l| !l.trim().starts_with("Available devices:"))
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "(none)" && !l.starts_with("warning:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Map a profile KV cache format name to a valid `llama-server` cache type.
+/// Returns `None` for formats `llama.cpp` does not support (such as `q2` or `turbo*`).
+pub fn map_llama_kv(kv: &str) -> Option<&'static str> {
+    match kv.trim().to_ascii_lowercase().as_str() {
+        "f32" => Some("f32"),
+        "f16" => Some("f16"),
+        "bf16" => Some("bf16"),
+        "f8_e4m3" | "fp8" => Some("f8_e4m3"),
+        "q8" | "q8_0" => Some("q8_0"),
+        "q5" | "q5_0" => Some("q5_0"),
+        "q5_1" => Some("q5_1"),
+        "q4" | "q4_0" => Some("q4_0"),
+        "q4_1" => Some("q4_1"),
+        "iq4_nl" => Some("iq4_nl"),
+        _ => None,
+    }
+}
+
+/// True when `kv_host` requests keeping KV cache in host RAM (`--no-kv-offload`).
+pub fn is_llama_kv_host(kv_host: Option<&str>) -> bool {
+    kv_host.is_some_and(|s| {
+        let t = s.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("gpu")
+    })
+}
+
+/// Valid speculative lookup types accepted by `llama-server --spec-type` without a draft model.
+pub fn is_llama_spec_type(spec: &str) -> bool {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "ngram-simple" | "ngram-map-k" | "ngram-map-k4v" | "ngram-mod" | "ngram-cache"
+    )
 }
 
 pub fn split_addr(addr: &str) -> (&str, &str) {
@@ -59,128 +153,177 @@ pub fn split_addr(addr: &str) -> (&str, &str) {
     }
 }
 
-/// Cap `llama-puli` context on 12 GB GPUs so full-size SWA KV cache (`--swa-full`)
-/// stays resident in VRAM alongside the repacked TQ2_G weights and desktop apps.
-pub fn llama_effective_ctx(ctx: u32) -> u32 {
-    ctx.min(65536)
-}
-
-/// Rough VRAM (MiB) the model, the DFlash drafter and the K/V cache need on
-/// the llama engine: the weights, the drafter, a fixed sliding-window cache
-/// plus a per-token part for the global attention layers, and the runtime
-/// buffers. Measured on a 12 GiB RTX 3060 with the 2.5bpw model and the
-/// INT4 Q4_K drafter at 64K q4_0 KV: ~10.3 GiB on the card, ~10.4 GiB by
-/// this estimate (free VRAM was ~10.6 GiB before launch).
-fn muse_draft_vram_mb(cfg: &Config, profile: &Profile, draft: &Path) -> u64 {
-    let model = cfg.profile_model(profile);
-    let model_mb = crate::models::model_size(Path::new(&model)) / (1024 * 1024);
-    let draft_mb = std::fs::metadata(draft).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
-    let ctx = llama_effective_ctx(profile.ctx) as u64;
-    let kv_mb = 128
-        + match profile.kv.to_ascii_lowercase().as_str() {
-            "q8" | "q8_0" => ctx * 7 / 1024,
-            "q4" | "q4_0" | "q2" => ctx * 4 / 1024,
-            _ => ctx * 13 / 1024,
-        };
-    // keep 128 MiB spare so the first decode does not OOM on the CUDA graph
-    model_mb + draft_mb + kv_mb + 128
-}
-
-/// True when the free VRAM can hold the model, the DFlash drafter and the
-/// K/V cache together. On a 12 GiB card this fits with q4_0 KV at 64K; f16 KV
-/// needs more room than the desktop session leaves free.
-pub fn draft_fits(cfg: &Config, profile: &Profile, free_vram_mb: u64) -> bool {
-    let Some(draft) = cfg.profile_draft_model(profile) else {
-        return false;
-    };
-    muse_draft_vram_mb(cfg, profile, Path::new(&draft)) <= free_vram_mb
-}
-
-/// Build the CLI arguments for `llama-puli` (CUDA llama.cpp backend).
+/// Effective `(batch_size, ubatch_size)` passed to `llama-server` for `profile.chunk`.
 ///
-/// Loyal Puli's `TQ1_G` needs `--swa-full` and keeps the full SWA cache in
-/// VRAM. Muse-Glimmer runs with the standard sliding-window cache and, when
-/// the draft toggle is on, its `dflash-*` drafter is on disk and the free
-/// VRAM holds it, speculative decoding through the DFlash2 drafter.
+/// Honors the requested `--batch-size` without silently capping it, and sizes
+/// `--ubatch-size` to `batch / 4` clamped to `128..=256` (never exceeding `batch`),
+/// matching measured RTX 3060 12 GiB scratch-pool sweet spots (`512/128` at 128K,
+/// `1024/256` at 64K with DFlash2).
+pub fn llama_batch_sizes(profile: &Profile) -> (u32, u32) {
+    let batch = profile.chunk.clamp(64, 8192);
+    let ubatch = (batch / 4).clamp(128, 256).min(batch);
+    (batch, ubatch)
+}
+
+/// Effective `--spec-draft-n-ubatch` for a DFlash/DSpark drafter on `llama-server`.
+pub fn llama_draft_ubatch(ctx: u32) -> u32 {
+    if ctx > 65536 { 32 } else { 64 }
+}
+
+/// Effective reasoning CLI flag pair for `llama-server`.
+pub fn llama_effective_effort(effort: &str) -> Option<(&'static str, &'static str)> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(("--reasoning", "off")),
+        "minimal" => Some(("--reasoning-effort", "minimal")),
+        "low" => Some(("--reasoning-effort", "low")),
+        "medium" => Some(("--reasoning-effort", "medium")),
+        "high" => Some(("--reasoning-effort", "high")),
+        "xhigh" => Some(("--reasoning-effort", "xhigh")),
+        "max" => Some(("--reasoning-effort", "max")),
+        _ => None,
+    }
+}
+
+/// Build the CLI arguments for `llama-server` (or `llama-puli` for `TQ1_G`).
+///
+/// Every configured parameter (`ctx`, `kv`/`k`/`v`, `chunk`, `kv_host`, `cache_ram_mb`,
+/// `mtp`/`mtp_drafts`, `spec_type`, `vision`, `parallel`, `effort`, sampling) is
+/// passed truthfully without silent caps or silent fallback.
 pub fn llama_server_args(
     cfg: &Config,
     profile: &Profile,
-    free_vram_mb: Option<u64>,
-) -> Vec<String> {
+    vision: bool,
+    addr_override: Option<(&str, u16)>,
+) -> Result<Vec<String>> {
     use crate::config::SamplingConfig;
-    let (host, port) = split_addr(&cfg.addr);
+    let (default_host, default_port) = split_addr(&cfg.addr);
+    let (host, port) = match addr_override {
+        Some((h, p)) => (h.to_string(), p.to_string()),
+        None => (default_host.to_string(), default_port.to_string()),
+    };
     let model_path = cfg.profile_model(profile);
-    let muse = crate::models::is_muse_glimmer(Path::new(&model_path));
+    let first = crate::models::first_shard(Path::new(&model_path));
+    let is_tq1_g = crate::models::is_tq1_g(Path::new(&first));
     let (k_src, v_src) = match (&profile.k, &profile.v) {
         (Some(k), Some(v)) => (k.as_str(), v.as_str()),
         _ => (profile.kv.as_str(), profile.kv.as_str()),
     };
-    let draft = if muse && cfg.mtp_enabled(profile) {
+    let k_type = map_llama_kv(k_src).with_context(|| {
+        format!(
+            "KV format '{k_src}' is not supported by llama-server (supported: {})",
+            crate::config::ALL_LLAMA_KV_FORMATS.join(", ")
+        )
+    })?;
+    let v_type = map_llama_kv(v_src).with_context(|| {
+        format!(
+            "KV format '{v_src}' is not supported by llama-server (supported: {})",
+            crate::config::ALL_LLAMA_KV_FORMATS.join(", ")
+        )
+    })?;
+    let draft = if cfg.mtp_enabled(profile) {
         cfg.profile_draft_model(profile)
-            .filter(|_| free_vram_mb.is_none_or(|free| draft_fits(cfg, profile, free)))
     } else {
         None
     };
-    // the drafter leaves little VRAM for CUDA graphs on a 12 GiB card, so
-    // keep the batch buffers small when it runs
-    let batch = if draft.is_some() {
-        profile.chunk.clamp(128, 512)
-    } else {
-        profile.chunk.clamp(128, 2048)
-    };
-    let ubatch = if draft.is_some() {
-        profile.chunk.clamp(128, 128)
-    } else {
-        profile.chunk.clamp(128, 256)
-    };
+    let (batch, ubatch) = llama_batch_sizes(profile);
+    let ctx = profile.ctx.max(512);
     let mut args = vec![
         "--host".into(),
-        host.into(),
+        host,
         "--port".into(),
-        port.into(),
+        port,
         "--ctx-size".into(),
-        llama_effective_ctx(profile.ctx).to_string(),
+        ctx.to_string(),
         "--n-gpu-layers".into(),
         "999".into(),
+        "--fit".into(),
+        "off".into(),
         "--flash-attn".into(),
         "on".into(),
         "--cache-type-k".into(),
-        map_llama_kv(k_src).into(),
+        k_type.into(),
         "--cache-type-v".into(),
-        map_llama_kv(v_src).into(),
+        v_type.into(),
         "--batch-size".into(),
         batch.to_string(),
         "--ubatch-size".into(),
         ubatch.to_string(),
         "--jinja".into(),
         "--slots".into(),
+        "--metrics".into(),
+        "--log-colors".into(),
+        "off".into(),
         "--parallel".into(),
         profile.parallel.unwrap_or(1).max(1).to_string(),
     ];
-    if !muse {
+    if is_tq1_g {
         args.push("--swa-full".into());
     }
-    if let Some(draft) = draft {
+    if is_llama_kv_host(profile.kv_host.as_deref()) {
+        args.push("--no-kv-offload".into());
+    }
+    if let Some(cache_ram) = cfg.cache_ram_mb {
+        args.push("--cache-ram".into());
+        args.push(cache_ram.to_string());
+    }
+
+    let mut spec_types: Vec<String> = Vec::new();
+    let mut draft_is_dspark = false;
+    if let Some(ref draft_path) = draft {
+        let name = crate::models::name_of(Path::new(draft_path)).to_ascii_lowercase();
+        if name.starts_with("dspark-") {
+            draft_is_dspark = true;
+            spec_types.push("draft-dspark".into());
+        } else {
+            spec_types.push("draft-dflash".into());
+        }
+    }
+    if let Some(extra) = profile
+        .spec_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        && is_llama_spec_type(extra)
+    {
+        spec_types.push(extra.to_ascii_lowercase());
+    }
+    if !spec_types.is_empty() {
         args.push("--spec-type".into());
-        args.push("draft-dflash".into());
+        args.push(spec_types.join(","));
+    }
+    if let Some(draft_path) = draft {
+        let n_max = cfg.effective_mtp_drafts(profile);
+        let dubatch = llama_draft_ubatch(ctx);
         args.push("--spec-draft-model".into());
-        args.push(draft);
+        args.push(draft_path);
         args.push("--spec-draft-ngl".into());
         args.push("999".into());
         args.push("--spec-draft-n-max".into());
-        args.push("4".into());
-        // a small draft batch and q4_0 draft K/V keep the first decode from
-        // OOMing on the CUDA graph alongside the 8.3 GiB target model
+        args.push(n_max.to_string());
+        if draft_is_dspark {
+            args.push("--spec-draft-p-min".into());
+            args.push("0".into());
+        }
         args.push("--spec-draft-n-ubatch".into());
-        args.push("64".into());
+        args.push(dubatch.to_string());
         args.push("--spec-draft-type-k".into());
         args.push("q4_0".into());
         args.push("--spec-draft-type-v".into());
         args.push("q4_0".into());
     }
-    if matches!(profile.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
-        args.push("--reasoning-effort".into());
-        args.push(profile.effort.clone());
+    match (vision, cfg.profile_mmproj_model(profile)) {
+        (true, Some(mmproj)) => {
+            args.push("--mmproj".into());
+            args.push(mmproj);
+            args.push("--no-mmproj-offload".into());
+        }
+        _ => {
+            args.push("--no-mmproj".into());
+        }
+    }
+    if let Some((flag, val)) = llama_effective_effort(&profile.effort) {
+        args.push(flag.into());
+        args.push(val.into());
     }
     let s = &cfg.sampling;
     if let Some(v) = s.temp {
@@ -219,7 +362,7 @@ pub fn llama_server_args(
         args.push("--dry-multiplier".into());
         args.push(SamplingConfig::format_f64(v));
     }
-    args
+    Ok(args)
 }
 
 /// Start the server in its own session so it survives the window closing and
@@ -376,23 +519,27 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     let model_path = crate::models::first_shard(Path::new(&model));
     let engine = Engine::for_model(Path::new(&model_path));
     if engine == Engine::LlamaServer {
-        cmd.arg(llama_server_cmd())
+        let bin = llama_server_cmd_for(Path::new(&model_path));
+        let label = Engine::label_for_model(Path::new(&model_path));
+        let devices = llama_gpu_devices(&bin);
+        anyhow::ensure!(
+            !devices.is_empty(),
+            "{label} has no GPU backend installed (install ggml-cuda)"
+        );
+        let args = llama_server_args(cfg, profile, vision, None)?;
+        cmd.arg(&bin)
             .arg("--model")
             .arg(&model_path)
             .arg("--alias")
             .arg(cfg.profile_model_id(profile));
-        let free_vram_mb = crate::sys::SysInfo::probe(cfg).vram_free();
-        for arg in llama_server_args(cfg, profile, Some(free_vram_mb)) {
+        for arg in args {
             cmd.arg(arg);
-        }
-        if vision && let Some(mmproj) = cfg.profile_mmproj_model(profile) {
-            cmd.arg("--mmproj").arg(mmproj);
         }
         cmd.stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .stdin(Stdio::null());
         clear_proxy(&mut cmd);
-        return spawn_detached(cmd, engine.label());
+        return spawn_detached(cmd, label);
     }
     cmd.arg("rustingstrata")
         .arg("serve")
@@ -448,7 +595,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     // with one in the way
     clear_proxy(&mut cmd);
 
-    spawn_detached(cmd, engine.label())
+    spawn_detached(cmd, Engine::label_for_model(Path::new(&model_path)))
 }
 
 /// Take the proxy out of the environment of the server.
@@ -684,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn muse_glimmer_uses_llama_engine_and_dflash_drafter() {
+    fn muse_glimmer_uses_normal_llama_server_and_honors_all_flags() {
         let root = std::env::temp_dir().join(format!(
             "brain-muse-test-{}-{}",
             std::process::id(),
@@ -701,6 +848,11 @@ mod tests {
         std::fs::write(&draft, b"d").unwrap();
 
         assert_eq!(Engine::for_model(&model), Engine::LlamaServer);
+        assert_eq!(llama_bin_for_model(&model), LLAMA_SERVER_BIN);
+        assert_eq!(
+            llama_bin_for_model(Path::new("/m/Loyal-Puli-1.5-30B-TQ1_G.gguf")),
+            LLAMA_PULI_BIN
+        );
         assert!(!crate::models::is_muse_glimmer(Path::new(
             "/m/Qwen4-35B-A3B-Q4_K_M.gguf"
         )));
@@ -709,67 +861,65 @@ mod tests {
             models_dir: root.to_string_lossy().to_string(),
             model: model.to_string_lossy().to_string(),
             mtp: true,
+            mtp_drafts: 8,
+            cache_ram_mb: Some(1024),
             ..Config::default()
         };
         let profile = Profile {
-            name: "Q8-64K".into(),
+            name: "Q8_0-128K".into(),
             ctx: 131072,
-            kv: "q8".into(),
+            kv: "q8_0".into(),
             chunk: 1024,
             mtp: true,
+            kv_host: Some("all".into()),
+            effort: "off".into(),
             ..Profile::default()
         };
-        let args = llama_server_args(&cfg, &profile, None);
+        let args = llama_server_args(&cfg, &profile, false, Some(("127.0.0.1", 19000))).unwrap();
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(!args.iter().any(|a| a == "--swa-full"));
-        assert!(has_pair("--ctx-size", "65536"));
+        assert!(has_pair("--host", "127.0.0.1"));
+        assert!(has_pair("--port", "19000"));
+        assert!(has_pair("--ctx-size", "131072"));
+        assert!(has_pair("--fit", "off"));
+        assert!(has_pair("--cache-type-k", "q8_0"));
+        assert!(has_pair("--cache-type-v", "q8_0"));
+        assert!(has_pair("--batch-size", "1024"));
+        assert!(has_pair("--ubatch-size", "256"));
+        assert!(args.iter().any(|a| a == "--no-kv-offload"));
+        assert!(has_pair("--cache-ram", "1024"));
+        assert!(args.iter().any(|a| a == "--metrics"));
+        assert!(args.iter().any(|a| a == "--slots"));
+        assert!(has_pair("--log-colors", "off"));
         assert!(has_pair("--spec-type", "draft-dflash"));
         assert!(has_pair("--spec-draft-model", &draft.to_string_lossy()));
         assert!(has_pair("--spec-draft-ngl", "999"));
-        assert!(has_pair("--spec-draft-n-max", "4"));
-        assert!(has_pair("--spec-draft-n-ubatch", "64"));
+        assert!(has_pair("--spec-draft-n-max", "8"));
+        assert!(has_pair("--spec-draft-n-ubatch", "32"));
         assert!(has_pair("--spec-draft-type-k", "q4_0"));
         assert!(has_pair("--spec-draft-type-v", "q4_0"));
-        assert!(has_pair("--batch-size", "512"));
-        assert!(has_pair("--ubatch-size", "128"));
-        // the drafter needs the model + drafter + K/V + runtime buffers
-        assert!(draft_fits(&cfg, &profile, 20_000));
-        let tight = llama_server_args(&cfg, &profile, Some(500));
-        assert!(!tight.iter().any(|a| a == "--spec-draft-model"));
+        assert!(has_pair("--reasoning", "off"));
+        assert!(args.iter().any(|a| a == "--no-mmproj"));
 
-        // realistic sizes: q4_0 at 64K fits the 12 GiB card's free VRAM,
-        // q8_0 and f16 do not
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&model)
-            .unwrap()
-            .set_len(8_878_616_000)
-            .unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&draft)
-            .unwrap()
-            .set_len(1_883_980_192)
-            .unwrap();
-        let q4 = Profile {
-            kv: "q4".into(),
+        // unsupported KV format must fail explicitly instead of silently falling back
+        let bad_kv = Profile {
+            kv: "q2".into(),
             ..profile.clone()
         };
-        assert!(draft_fits(&cfg, &q4, 10_897));
-        assert!(!draft_fits(&cfg, &profile, 10_897));
-        let f16 = Profile {
-            kv: "f16".into(),
-            ..profile.clone()
-        };
-        assert!(!draft_fits(&cfg, &f16, 10_897));
+        assert!(llama_server_args(&cfg, &bad_kv, false, None).is_err());
 
         // with the draft toggle off the drafter is left out
         let off = Profile {
             mtp: false,
+            spec_type: Some("ngram-cache".into()),
             ..profile.clone()
         };
-        let args = llama_server_args(&cfg, &off, None);
+        let args = llama_server_args(&cfg, &off, false, None).unwrap();
         assert!(!args.iter().any(|a| a == "--spec-draft-model"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--spec-type" && w[1] == "ngram-cache")
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -778,6 +928,7 @@ mod tests {
     fn llama_server_args_emit_gpu_kv_and_sampling_flags() {
         let cfg = Config {
             addr: "127.0.0.1:9000".into(),
+            model: "/m/Loyal-Puli-1.5-30B-TQ1_G.gguf".into(),
             sampling: crate::config::SamplingConfig {
                 temp: Some(1.0),
                 top_k: Some(64),
@@ -790,11 +941,11 @@ mod tests {
             name: "32K".into(),
             ctx: 32768,
             kv: "q4".into(),
-            chunk: 1024,
+            chunk: 512,
             effort: "high".into(),
             ..Profile::default()
         };
-        let args = llama_server_args(&cfg, &profile, None);
+        let args = llama_server_args(&cfg, &profile, false, None).unwrap();
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(has_pair("--host", "127.0.0.1"));
         assert!(has_pair("--port", "9000"));
@@ -804,14 +955,14 @@ mod tests {
         assert!(has_pair("--flash-attn", "on"));
         assert!(has_pair("--cache-type-k", "q4_0"));
         assert!(has_pair("--cache-type-v", "q4_0"));
-        assert!(has_pair("--batch-size", "1024"));
-        assert!(has_pair("--ubatch-size", "256"));
-        assert_eq!(llama_effective_ctx(131072), 65536);
+        assert!(has_pair("--batch-size", "512"));
+        assert!(has_pair("--ubatch-size", "128"));
         assert!(has_pair("--reasoning-effort", "high"));
         assert!(has_pair("--temp", "1"));
         assert!(has_pair("--top-k", "64"));
         assert!(has_pair("--top-p", "0.95"));
         assert!(args.iter().any(|a| a == "--jinja"));
         assert!(args.iter().any(|a| a == "--slots"));
+        assert!(args.iter().any(|a| a == "--metrics"));
     }
 }

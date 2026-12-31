@@ -109,14 +109,14 @@ const QUANTS: &[&str] = &[
 ];
 
 /// True for Loyal Puli's packed ternary `TQ1_G` GGUF format, which needs the
-/// patched `llama-puli` backend instead of `rustingstrata`.
+/// patched `llama-puli` fallback binary instead of upstream `llama-server`.
 pub fn is_tq1_g(path: &Path) -> bool {
     let name = name_of(path).to_ascii_uppercase();
     name.ends_with("-TQ1_G") || name.ends_with("_TQ1_G") || name.contains("-TQ1_G-")
 }
 
-/// True for Meta's Muse-Glimmer family. `llama-puli` (llama.cpp) keeps the
-/// attention and KV cache on the GPU for it and runs the DFlash2 drafter;
+/// True for Meta's Muse-Glimmer family. Standard `llama-server` (llama.cpp)
+/// keeps attention and KV cache on the GPU for it and runs the DFlash2 drafter;
 /// RustingStrata's CUDA path keeps attention on the CPU.
 pub fn is_muse_glimmer(path: &Path) -> bool {
     name_of(path).to_ascii_lowercase().contains("muse-glimmer")
@@ -358,12 +358,39 @@ fn common_prefix_tokens(a: &str, b: &str) -> usize {
         .count()
 }
 
+/// True for browser-style duplicate download names like `"model (1)"`.
+pub fn is_duplicate_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(')') else {
+        return false;
+    };
+    let Some((_, num)) = stem.rsplit_once(" (") else {
+        return false;
+    };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The separate DFlash/DFlash2 drafter that belongs to a model (Muse-Glimmer).
 ///
 /// The drafter is named after the base model without the variant suffix, for
 /// example `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` for the
 /// `Muse-Glimmer-1.5-30B-Ora` family, so the best shared name prefix wins.
+/// Ties prefer the same folder, non-duplicate filenames, and shorter clean names.
+#[cfg(test)]
 pub fn draft_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
+    draft_for_inner(models, family, None)
+}
+
+/// Like [`draft_for`], preferring drafters in the same directory as `model_path`.
+pub fn draft_for_model<'a>(models: &'a [Model], model_path: &Path) -> Option<&'a Model> {
+    let family = family_of(model_path);
+    draft_for_inner(models, &family, model_path.parent())
+}
+
+fn draft_for_inner<'a>(
+    models: &'a [Model],
+    family: &str,
+    preferred_dir: Option<&Path>,
+) -> Option<&'a Model> {
     if family.is_empty() {
         return None;
     }
@@ -381,10 +408,33 @@ pub fn draft_for<'a>(models: &'a [Model], family: &str) -> Option<&'a Model> {
             let shared = common_prefix_tokens(family, core);
             let contained =
                 m.name.to_lowercase().contains(&needle) || needle.contains(&core.to_lowercase());
-            (shared >= 3 || contained).then_some((shared, m))
+            if !(shared >= 3 || contained) {
+                return None;
+            }
+            let same_dir = preferred_dir.is_some_and(|dir| m.path.parent() == Some(dir));
+            let clean = !is_duplicate_name(&m.name);
+            Some(((same_dir, shared, clean), m))
         })
-        .max_by_key(|(shared, _)| *shared)
+        .max_by(|(ka, a), (kb, b)| {
+            ka.cmp(kb)
+                .then_with(|| b.name.len().cmp(&a.name.len()))
+                .then_with(|| b.name.cmp(&a.name))
+        })
         .map(|(_, m)| m)
+}
+
+/// All matching duplicate-named drafter files next to a model (for doctor warnings).
+pub fn has_duplicate_draft(models: &[Model], model_path: &Path) -> bool {
+    let Some(picked) = draft_for_model(models, model_path) else {
+        return false;
+    };
+    let dir = model_path.parent();
+    models.iter().any(|m| {
+        m.kind == Kind::Draft
+            && m.path != picked.path
+            && m.path.parent() == dir
+            && is_duplicate_name(&m.name)
+    })
 }
 
 /// The projector that belongs to a model.
@@ -548,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_a_dflash_download_with_a_duplicate_suffix() {
+    fn matches_a_dflash_download_preferring_clean_filename_and_same_dir() {
         let models = vec![
             Model {
                 path: PathBuf::from("/m/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
@@ -565,12 +615,16 @@ mod tests {
                 kind: Kind::Draft,
             },
         ];
+        assert!(is_duplicate_name(
+            "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K (1)"
+        ));
+        assert!(!is_duplicate_name("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K"));
         let picked = draft_for(&models, "Muse-Glimmer-1.5-30B-Ora").unwrap();
-        assert!(
-            picked
-                .name
-                .contains("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K")
-        );
+        assert_eq!(picked.name, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K");
+        assert!(has_duplicate_draft(
+            &models,
+            Path::new("/m/Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf")
+        ));
     }
 
     #[test]

@@ -484,40 +484,70 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                 (Some(k), Some(v)) => (k.as_str(), v.as_str()),
                 _ => (profile.kv.as_str(), profile.kv.as_str()),
             };
-            let swa = if crate::models::is_muse_glimmer(std::path::Path::new(&model_path)) {
-                ""
-            } else {
+            let k_label = server::map_llama_kv(k_src).unwrap_or(k_src);
+            let v_label = server::map_llama_kv(v_src).unwrap_or(v_src);
+            let swa = if crate::models::is_tq1_g(std::path::Path::new(&model_path)) {
                 " (swa-full)"
+            } else {
+                ""
+            };
+            let (batch, ubatch) = server::llama_batch_sizes(&profile);
+            let kv_host_tag = if server::is_llama_kv_host(profile.kv_host.as_deref()) {
+                " (no-kv-offload)"
+            } else {
+                ""
             };
             println!(
-                "Profile {}\n  engine {}\n  ctx {}{} · kv {}/{} · batch {} · ubatch {} · effort {}",
+                "Profile {}\n  engine {}\n  ctx {}{} · kv {}/{}{} · batch {} · ubatch {} · effort {}",
                 profile.name,
-                engine.label(),
-                server::llama_effective_ctx(profile.ctx),
+                server::Engine::label_for_model(std::path::Path::new(&model_path)),
+                profile.ctx.max(512),
                 swa,
-                server::map_llama_kv(k_src),
-                server::map_llama_kv(v_src),
-                profile.chunk.clamp(128, 2048),
-                profile.chunk.clamp(128, 256),
+                k_label,
+                v_label,
+                kv_host_tag,
+                batch,
+                ubatch,
                 profile.effort
             );
+            if server::map_llama_kv(k_src).is_none() || server::map_llama_kv(v_src).is_none() {
+                println!(
+                    "  warning: KV format '{k_src}/{v_src}' is not supported by llama-server (use {})",
+                    config::ALL_LLAMA_KV_FORMATS.join(", ")
+                );
+            }
             if let Some(par) = profile.parallel.filter(|&n| n > 1) {
                 println!("  parallel slots: {par}");
+            }
+            if let Some(cache_ram) = config.cache_ram_mb {
+                println!("  cache-ram: {cache_ram} MiB");
+            }
+            if let Some(spec) = profile
+                .spec_type
+                .as_deref()
+                .filter(|s| server::is_llama_spec_type(s))
+            {
+                println!("  speculative lookup: {spec}");
             }
             if !config.sampling.is_auto() {
                 println!("  sampling: {}", config.sampling.summary());
             }
             println!("  model: {}", config.profile_model_id(&profile));
-            if crate::models::is_muse_glimmer(std::path::Path::new(&model_path)) {
-                let draft = config.profile_draft_model(&profile);
-                println!(
-                    "  draft: {}",
-                    match (config.mtp_enabled(&profile), draft) {
-                        (true, Some(d)) => format!("DFlash ({d})"),
-                        (true, None) => "on (no dflash file)".into(),
-                        (false, _) => "off".into(),
-                    }
-                );
+            let draft = config.profile_draft_model(&profile);
+            println!(
+                "  draft: {}",
+                match (config.mtp_enabled(&profile), draft) {
+                    (true, Some(d)) =>
+                        format!("DFlash ×{} ({d})", config.effective_mtp_drafts(&profile)),
+                    (true, None) => "on (no dflash/dspark file)".into(),
+                    (false, _) => "off".into(),
+                }
+            );
+            match (vision, config.profile_mmproj_model(&profile)) {
+                (true, Some(p)) => println!("  vision: {p} (CPU)"),
+                (true, None) => println!("  vision: projector missing"),
+                (false, Some(_)) => println!("  vision: off"),
+                (false, None) => println!("  vision: off (no projector)"),
             }
             if !profile.works {
                 println!("  Unsupported KV format on this GPU");
@@ -645,12 +675,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         // the projector is part of what the server is: a server without it
         // cannot read a picture, so it has to be restarted for it. The same
         // goes for the model, the adapters and the draft head.
-        let the_same = srv.matches(
-            &config,
-            &profile,
-            vision,
-            cli.info.vram_free() + cli.info.server_vram(),
-        );
+        let the_same = srv.matches(&config, &profile, vision);
         if the_same {
             println!("Already running (PID {})", srv.pid);
             // what runs is what is remembered, so the next start comes back
@@ -712,12 +737,6 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
         config.addr,
         config.log_file
     );
-    if config.mtp_enabled(&profile)
-        && config.profile_draft_model(&profile).is_some()
-        && !server::draft_fits(&config, &profile, SysInfo::probe(&config).vram_free())
-    {
-        println!("  note: DFlash draft skipped, not enough free VRAM");
-    }
     // what runs is what is remembered, so the next start - of the app or of
     // the server - comes back to this state
     remember(&mut config, &profile, vision);
@@ -888,11 +907,14 @@ fn status(cli: &Cli) -> Result<()> {
             cli.info.vram_reserved
         );
     }
-    if let Some(st) = stats {
-        if st.busy && !st.loading && !st.unloaded {
-            use server::log::{Progress, Reader};
-            let mut reader = Reader::default();
+    if let Some(mut st) = stats {
+        let mut reader = server::log::Reader::default();
+        if (st.busy || st.backend == "llama.cpp") && !st.loading && !st.unloaded {
             reader.poll(&cli.config.log_file);
+            reader.apply_llama_stats(&mut st);
+        }
+        if st.busy && !st.loading && !st.unloaded {
+            use server::log::Progress;
             match reader.progress() {
                 Progress::Prefill(rate) if st.live_tokens == 0 => {
                     println!("  live       prefill {rate:.1} tok/s")
@@ -901,16 +923,35 @@ fn status(cli: &Cli) -> Result<()> {
                 _ => println!("  live       {} generated tokens", st.live_tokens),
             }
         }
+        let vram_used_mib = if st.vram.0 > 0 {
+            st.vram.0 / 1024 / 1024
+        } else {
+            cli.info.server_vram()
+        };
+        let vram_total_mib = if st.vram.1 > 0 {
+            st.vram.1 / 1024 / 1024
+        } else {
+            cli.info.vram_total
+        };
+        let device_label = if st.device.is_empty() {
+            cli.info.gpu_name.as_str()
+        } else {
+            st.device.as_str()
+        };
         println!(
-            "  model      {}\n  context    {}\n  device     {} ({})\n  vram       {} of {}\n  experts    {} GPU · {} CPU\n  requests   {} · {} prompt tokens · {} reply tokens\n  uptime     {}",
+            "  model      {}\n  context    {}\n  device     {} ({})\n  vram       {} of {}",
             st.model,
             st.ctx,
-            st.device,
+            device_label,
             st.backend,
-            crate::sys::mib(st.vram.0 / 1024 / 1024),
-            crate::sys::mib(st.vram.1 / 1024 / 1024),
-            st.experts.0,
-            st.experts.1,
+            crate::sys::mib(vram_used_mib),
+            crate::sys::mib(vram_total_mib),
+        );
+        if st.experts.0 > 0 || st.experts.1 > 0 {
+            println!("  experts    {} GPU · {} CPU", st.experts.0, st.experts.1);
+        }
+        println!(
+            "  requests   {} · {} prompt tokens · {} reply tokens\n  uptime     {}",
             st.requests,
             st.prompt_tokens,
             st.completion_tokens,
@@ -938,17 +979,7 @@ fn profiles_cmd(cli: &Cli, args: &[String]) -> Result<()> {
             let parsed = parse_kv_list(&kvs)?;
             cfg.tune_kvs = parsed;
         }
-        let mut opts = tuner::TuneOptions::from_config(&cfg);
-        let model_path = cfg.model_path();
-        if server::Engine::for_model(std::path::Path::new(&model_path))
-            == server::Engine::LlamaServer
-        {
-            // the llama engine caps context on this card at 64K
-            opts.contexts_k.retain(|k| *k <= 64);
-            if opts.contexts_k.is_empty() {
-                opts.contexts_k = vec![16, 32, 64];
-            }
-        }
+        let opts = tuner::TuneOptions::from_config(&cfg);
         let generated = tuner::generate_profiles(&hw, &opts);
         let count = generated.len();
         cfg.apply_generated_profiles(generated, hw.gpu_name.clone(), replace);

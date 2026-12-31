@@ -30,18 +30,21 @@ pub struct HardwareProfile {
     pub cores: u32,
     pub has_igpu: bool,
     pub has_mtp: bool,
+    pub is_llama: bool,
 }
 
 impl HardwareProfile {
     pub fn from_sys(info: &SysInfo, cfg: &Config) -> Self {
         let ram_total_mb = info.ram_total / (1024 * 1024);
         let cores = info.cores.trim().parse::<u32>().unwrap_or(4).max(1);
-        let has_mtp = cfg.found().iter().any(|m| {
-            matches!(
-                m.kind,
-                crate::models::Kind::Mtp | crate::models::Kind::Draft
-            )
-        });
+        let is_llama = cfg.active_engine() == crate::server::Engine::LlamaServer;
+        let probe_profile = Profile::default();
+        let has_mtp = if is_llama {
+            cfg.profile_draft_model(&probe_profile).is_some()
+        } else {
+            cfg.profile_mtp_model(&probe_profile).is_some()
+                || cfg.profile_draft_model(&probe_profile).is_some()
+        };
         Self {
             gpu_name: if info.gpu_name.is_empty() {
                 "NVIDIA GPU".into()
@@ -56,6 +59,7 @@ impl HardwareProfile {
             cores,
             has_igpu: info.has_igpu,
             has_mtp,
+            is_llama,
         }
     }
 
@@ -138,10 +142,14 @@ impl TuneOptions {
         modes
     }
 
-    /// Preferred KV format for `rustingstrata calibrate` (prefers `q4` if enabled).
+    /// Preferred KV format for calibration or Host-KV tracks.
     fn primary_kv(&self) -> &str {
-        if self.kvs.iter().any(|k| k.eq_ignore_ascii_case("q4")) {
-            "q4"
+        if let Some(k) = self
+            .kvs
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case("q4_0") || k.eq_ignore_ascii_case("q4"))
+        {
+            k.as_str()
         } else {
             self.kvs.first().map(String::as_str).unwrap_or("q4")
         }
@@ -301,26 +309,57 @@ fn default_ple(hw: &HardwareProfile) -> Option<String> {
 }
 
 /// Generate a hardware-scaled profile matrix honoring the user's selected
-/// KV quantizations, context lengths, and MTP ON/OFF preferences.
+/// KV quantizations, context lengths, and MTP/DFlash ON/OFF preferences.
 pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profile> {
     let gpu = (!hw.gpu_name.is_empty()).then(|| hw.gpu_name.clone());
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
     let hi_vram = hw.ai_budget_mb >= 7_000;
 
     let mut out = Vec::new();
     for kv in &opts.kvs {
-        let kv_lo = kv.to_ascii_lowercase();
+        let kv_lo = if hw.is_llama {
+            let Some(mapped) = crate::server::map_llama_kv(kv) else {
+                continue;
+            };
+            mapped.to_string()
+        } else {
+            kv.to_ascii_lowercase()
+        };
         let kv_up = kv_lo.to_uppercase();
         let quality = Profile::quality_for_kv(&kv_lo);
 
         for &ctx_k in &opts.contexts_k {
-            let bal_chunk = if hi_vram { 1024 } else { 512 };
-            let dec_chunk = if hi_vram { 256 } else { 128 };
-            let pre_chunk = if hi_vram && ctx_k <= 128 { 2048 } else { 1024 };
+            let bal_chunk = if hw.is_llama && ctx_k > 64 {
+                512
+            } else if hi_vram {
+                1024
+            } else {
+                512
+            };
+            let dec_chunk = if hw.is_llama {
+                512
+            } else if hi_vram {
+                256
+            } else {
+                128
+            };
+            let pre_chunk = if hw.is_llama && ctx_k > 64 {
+                1024
+            } else if hi_vram && ctx_k <= 128 {
+                2048
+            } else {
+                1024
+            };
 
             if opts.mtp_on {
-                let drafts = if hi_vram { 2 } else { 1 };
+                let (bal_drafts, dec_drafts) = if hw.is_llama {
+                    (4, 4)
+                } else if hi_vram {
+                    (1, 2)
+                } else {
+                    (1, 1)
+                };
                 out.push(Profile {
                     name: format!("{kv_up}-{ctx_k}K"),
                     ctx: ctx_k * 1024,
@@ -328,7 +367,7 @@ pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profil
                     chunk: bal_chunk,
                     effort: "high".into(),
                     mtp: true,
-                    mtp_drafts: Some(1),
+                    mtp_drafts: Some(bal_drafts),
                     ple_rows: ple.clone(),
                     pin,
                     quality_pct: quality,
@@ -344,7 +383,7 @@ pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profil
                     chunk: dec_chunk,
                     effort: "high".into(),
                     mtp: true,
-                    mtp_drafts: Some(drafts),
+                    mtp_drafts: Some(dec_drafts),
                     ple_rows: ple.clone(),
                     pin,
                     quality_pct: quality,
@@ -360,7 +399,7 @@ pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profil
                     chunk: pre_chunk,
                     effort: "high".into(),
                     mtp: true,
-                    mtp_drafts: Some(1),
+                    mtp_drafts: Some(bal_drafts),
                     ple_rows: ple.clone(),
                     pin,
                     quality_pct: quality,
@@ -385,7 +424,11 @@ pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profil
                     quality_pct: quality,
                     goal: "balanced".into(),
                     tuned_gpu: gpu.clone(),
-                    note: "No MTP".into(),
+                    note: if hw.is_llama {
+                        "No draft".into()
+                    } else {
+                        "No MTP".into()
+                    },
                     ..Profile::default()
                 });
                 out.push(Profile {
@@ -401,14 +444,24 @@ pub fn generate_profiles(hw: &HardwareProfile, opts: &TuneOptions) -> Vec<Profil
                     quality_pct: quality,
                     goal: "max-prefill".into(),
                     tuned_gpu: gpu.clone(),
-                    note: "No MTP · fast prefill".into(),
+                    note: if hw.is_llama {
+                        "No draft · fast prefill".into()
+                    } else {
+                        "No MTP · fast prefill".into()
+                    },
                     ..Profile::default()
                 });
             }
 
             if opts.host_kv && ctx_k >= 64 {
                 let use_mtp = opts.mtp_on;
-                let drafts = use_mtp.then_some(if hi_vram { 2 } else { 1 });
+                let drafts = use_mtp.then_some(if hw.is_llama {
+                    4
+                } else if hi_vram {
+                    2
+                } else {
+                    1
+                });
                 out.push(Profile {
                     name: format!("{kv_up}-{ctx_k}K-HostKV"),
                     ctx: ctx_k * 1024,
@@ -478,17 +531,30 @@ pub fn parse_bench_json(text: &str) -> Result<(f64, f64)> {
     Ok((prefill, decode))
 }
 
-/// Extract a concise, human-readable failure reason from rustingstrata stderr/stdout.
+/// Extract a concise, human-readable failure reason from server stderr/stdout.
 pub fn classify_bench_error(output: &str) -> String {
     let lower = output.to_ascii_lowercase();
     if lower.contains("cuda_error_out_of_memory")
+        || lower.contains("cuda error: out of memory")
+        || lower.contains("cudamalloc failed")
+        || lower.contains("ggml_cuda_pool_vmm")
         || lower.contains("out of memory")
         || lower.contains("vram margin")
         || lower.contains("not enough vram")
+        || lower.contains("not enough memory")
+        || lower.contains("failed to allocate")
     {
         return "Out of VRAM (within reserve)".into();
     }
-    if lower.contains("unsupported") || lower.contains("not supported") {
+    if lower.contains("has no gpu backend") {
+        return "No GPU backend installed (install ggml-cuda)".into();
+    }
+    if lower.contains("unknown cache type")
+        || lower.contains("unsupported cache")
+        || lower.contains("is not supported by llama-server")
+        || lower.contains("unsupported")
+        || lower.contains("not supported")
+    {
         return "Unsupported KV or feature".into();
     }
     if lower.contains("no such file") || lower.contains("missing") {
@@ -496,7 +562,8 @@ pub fn classify_bench_error(output: &str) -> String {
     }
     for line in output.lines().rev() {
         let t = line.trim();
-        if t.to_ascii_lowercase().contains("error") && t.len() <= 140 {
+        let tl = t.to_ascii_lowercase();
+        if (tl.contains("error") || tl.contains("failed to load")) && t.len() <= 140 {
             return t.to_string();
         }
     }
@@ -702,18 +769,26 @@ fn matrix_candidates_for(
     hw: &HardwareProfile,
     depth: TuneDepth,
 ) -> Vec<Profile> {
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
     let hi_vram = hw.ai_budget_mb >= 7_000;
     let quality = Profile::quality_for_kv(kv_lo);
     let kv_up = kv_lo.to_uppercase();
     let is_quick = matches!(depth, TuneDepth::Quick);
 
-    let chunks: &[u32] = match (is_quick, hi_vram) {
-        (true, true) => &[256, 512, 1024, 2048, 4096],
-        (true, false) => &[256, 512, 1024, 2048],
-        (false, true) => &[128, 256, 512, 1024, 2048, 4096],
-        (false, false) => &[128, 256, 512, 1024, 2048],
+    let chunks: &[u32] = if hw.is_llama {
+        if hw.ai_budget_mb >= 14_000 {
+            &[256, 512, 1024, 2048, 4096]
+        } else {
+            &[256, 512, 1024, 2048]
+        }
+    } else {
+        match (is_quick, hi_vram) {
+            (true, true) => &[256, 512, 1024, 2048, 4096],
+            (true, false) => &[256, 512, 1024, 2048],
+            (false, true) => &[128, 256, 512, 1024, 2048, 4096],
+            (false, false) => &[128, 256, 512, 1024, 2048],
+        }
     };
 
     let make =
@@ -738,16 +813,34 @@ fn matrix_candidates_for(
 
     let mut out = Vec::new();
     for &chunk in chunks {
-        out.push(make(chunk, mtp.then_some(1), false, None));
-        if mtp && hw.has_mtp && matches!(chunk, 256 | 512 | 1024) {
-            out.push(make(chunk, Some(2), false, None));
-            if !is_quick && hi_vram && chunk == 512 {
-                out.push(make(chunk, Some(3), false, None));
+        if hw.is_llama {
+            let base_draft = mtp.then_some(4);
+            out.push(make(chunk, base_draft, false, None));
+            if mtp && hw.has_mtp && matches!(chunk, 512 | 1024) && !is_quick {
+                out.push(make(chunk, Some(8), false, None));
+                if matches!(depth, TuneDepth::Thorough) {
+                    out.push(make(chunk, Some(15), false, None));
+                }
+            }
+        } else {
+            out.push(make(chunk, mtp.then_some(1), false, None));
+            if mtp && hw.has_mtp && matches!(chunk, 256 | 512 | 1024) {
+                out.push(make(chunk, Some(2), false, None));
+                if !is_quick && hi_vram && chunk == 512 {
+                    out.push(make(chunk, Some(3), false, None));
+                }
             }
         }
     }
     if host_kv && ctx_k >= 64 {
-        out.push(make(1024, mtp.then_some(2), false, Some("all")));
+        let host_draft = if hw.is_llama { 4 } else { 2 };
+        let host_chunk = if hw.is_llama { 512 } else { 1024 };
+        out.push(make(
+            host_chunk,
+            mtp.then_some(host_draft),
+            false,
+            Some("all"),
+        ));
     }
     out
 }
@@ -1343,6 +1436,19 @@ where
                         {
                             let mut winner = candidate.clone();
                             winner.name = winner_profile_name(mode, &kv_up, ctx_k, winner.mtp);
+                            let draft_note = if hw.is_llama {
+                                if winner.mtp { "DFlash" } else { "No draft" }
+                            } else if winner.mtp {
+                                "MTP"
+                            } else {
+                                "No MTP"
+                            };
+                            let goal_note = match mode {
+                                TuneMode::MaxSpeed => "fast decode",
+                                TuneMode::MaxPrefill => "fast prefill",
+                                _ => "balanced",
+                            };
+                            winner.note = format!("{draft_note} · {goal_note} · c{}", winner.chunk);
                             ctx_best = Some(winner.clone());
                             cfg.upsert_profile(winner.clone());
                             if !hw.gpu_name.is_empty() {
@@ -1685,7 +1791,14 @@ fn extended_host_chunks(hw: &HardwareProfile, depth: TuneDepth) -> Vec<u32> {
     }
 }
 
-fn extended_mtp_drafts(depth: TuneDepth) -> Vec<u32> {
+fn extended_mtp_drafts(depth: TuneDepth, is_llama: bool) -> Vec<u32> {
+    if is_llama {
+        return match depth {
+            TuneDepth::Quick => vec![2, 4, 8],
+            TuneDepth::Standard => vec![1, 2, 4, 8],
+            TuneDepth::Thorough => vec![1, 2, 4, 8, 12, 15],
+        };
+    }
     match depth {
         TuneDepth::Quick => vec![1, 2],
         TuneDepth::Standard => vec![1, 2, 3],
@@ -1733,11 +1846,17 @@ where
     let gpu_chunks = extended_gpu_chunks(hw, depth);
     let host_chunks = extended_host_chunks(hw, depth);
     let mtp_drafts = if hw.has_mtp && !parallel_fixed {
-        extended_mtp_drafts(depth)
+        extended_mtp_drafts(depth, hw.is_llama)
     } else {
         Vec::new()
     };
-    let extra_cpu = usize::from(matches!(depth, TuneDepth::Thorough));
+    let extra_cpu = if hw.is_llama {
+        0
+    } else {
+        usize::from(matches!(depth, TuneDepth::Thorough))
+    };
+    let ple_steps = if hw.is_llama { 0 } else { 3 };
+    let cpu_steps = if hw.is_llama { 0 } else { 6 };
     let mut est_total = 1
         + gpu_chunks.len()
         + host_chunks.len()
@@ -1746,9 +1865,9 @@ where
         } else {
             1 + mtp_drafts.len()
         }
+        + ple_steps
         + 3
-        + 3
-        + 6
+        + cpu_steps
         + extra_cpu;
 
     emit(TuneEvent::Started {
@@ -1761,6 +1880,12 @@ where
         kv_badge(&base),
         cfg.effective_vram_margin(&base),
     )));
+    if hw.is_llama {
+        emit(TuneEvent::Log(
+            "llama.cpp engine: skipping RustingStrata-only PLE and CPU-pin/prefill-cpu/fast-cpu stages."
+                .into(),
+        ));
+    }
     if parallel_fixed {
         emit(TuneEvent::Log(format!(
             "Note: --parallel {} is serve-only; preserved as-is and MTP sweep skipped (parallel disables MTP).",
@@ -1992,8 +2117,8 @@ where
         }
     }
 
-    // Stage 3: PLE rows
-    if !cancelled {
+    // Stage 3: PLE rows (RustingStrata only)
+    if !cancelled && !hw.is_llama {
         emit(TuneEvent::Log("Stage 3/5: PLE n-gram row placement".into()));
         let start = best.clone().unwrap_or_else(|| base.clone());
         for ple in ["auto", "ram", "disk"] {
@@ -2022,7 +2147,12 @@ where
             "Stage 4/5: Speculative lookup drafter".into(),
         ));
         let start = best.clone().unwrap_or_else(|| base.clone());
-        for spec in [None, Some("suffix"), Some("ngram-cache")] {
+        let specs: &[Option<&str>] = if hw.is_llama {
+            &[None, Some("ngram-mod"), Some("ngram-cache")]
+        } else {
+            &[None, Some("suffix"), Some("ngram-cache")]
+        };
+        for &spec in specs {
             if cancelled {
                 break;
             }
@@ -2042,8 +2172,8 @@ where
         }
     }
 
-    // Stage 5: CPU tuning flags
-    if !cancelled {
+    // Stage 5: CPU tuning flags (RustingStrata only)
+    if !cancelled && !hw.is_llama {
         emit(TuneEvent::Log("Stage 5/5: CPU tuning flags".into()));
         for pin in [false, true] {
             if cancelled {
@@ -2400,8 +2530,8 @@ where
     const COARSE_CHUNKS: &[u32] = &[2048, 1024, 512, 256, 128, 64];
     const REFINE_CHUNKS: &[u32] = &[1024, 512, 256, 128, 64];
 
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
     let pp = depth.pp().min(512);
     let tg = depth.tg().min(32);
 
@@ -2421,7 +2551,7 @@ where
                 chunk,
                 effort: "high".into(),
                 mtp: track.mtp,
-                mtp_drafts: track.mtp.then_some(1),
+                mtp_drafts: track.mtp.then_some(if hw.is_llama { 4 } else { 1 }),
                 kv_host: track.kv_host.clone(),
                 ple_rows: ple.clone(),
                 pin,
@@ -2560,14 +2690,15 @@ where
     let model = cfg.model_path();
     let first = crate::models::first_shard(Path::new(&model));
     if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
+        let label = crate::server::Engine::label_for_model(Path::new(&first));
         emit(TuneEvent::Step {
             index: 1,
             total: 1,
-            label: "Calibrating llama engine".into(),
-            detail: "llama-puli uses its own defaults; nothing to calibrate".into(),
+            label: format!("Calibrating {label}"),
+            detail: format!("{label} uses its own CUDA kernels; nothing to calibrate"),
         });
         emit(TuneEvent::Finished {
-            summary: "llama-puli needs no separate calibration".into(),
+            summary: format!("{label} needs no separate calibration"),
             ok: true,
             cancelled: false,
         });
@@ -2676,8 +2807,8 @@ fn speed_candidates_for(
     opts: &TuneOptions,
 ) -> Vec<Profile> {
     let kv_lo = kv.to_ascii_lowercase();
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
     let mut out = Vec::new();
     let mut push = |chunk: u32, mtp: bool, drafts: u32, kv_host: Option<&str>| {
         out.push(Profile {
@@ -2699,18 +2830,28 @@ fn speed_candidates_for(
     };
     let mut pushed_mtp = false;
     if opts.mtp_on && hw.has_mtp {
-        push(512, true, 1, None);
-        push(512, true, 2, None);
-        push(256, true, 2, None);
-        push(512, true, 3, None);
-        if opts.host_kv {
-            push(512, true, 2, Some("all"));
+        if hw.is_llama {
+            push(512, true, 4, None);
+            push(512, true, 8, None);
+            push(512, true, 15, None);
+            push(1024, true, 4, None);
+            if opts.host_kv {
+                push(512, true, 4, Some("all"));
+            }
+        } else {
+            push(512, true, 1, None);
+            push(512, true, 2, None);
+            push(256, true, 2, None);
+            push(512, true, 3, None);
+            if opts.host_kv {
+                push(512, true, 2, Some("all"));
+            }
         }
         pushed_mtp = true;
     }
     if opts.mtp_off || !pushed_mtp {
         push(512, false, 0, None);
-        push(256, false, 0, None);
+        push(if hw.is_llama { 1024 } else { 256 }, false, 0, None);
         if opts.host_kv && !pushed_mtp {
             push(512, false, 0, Some("all"));
         }
@@ -2725,9 +2866,15 @@ fn prefill_candidates_for(
     opts: &TuneOptions,
 ) -> Vec<Profile> {
     let kv_lo = kv.to_ascii_lowercase();
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
-    let chunks: &[u32] = if hw.ai_budget_mb >= 7_000 {
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
+    let chunks: &[u32] = if hw.is_llama {
+        if hw.ai_budget_mb >= 14_000 {
+            &[512, 1024, 2048, 4096]
+        } else {
+            &[512, 1024, 2048]
+        }
+    } else if hw.ai_budget_mb >= 7_000 {
         &[1024, 2048, 4096]
     } else {
         &[512, 1024, 2048]
@@ -2736,7 +2883,12 @@ fn prefill_candidates_for(
     let mut out = Vec::new();
     for &mtp in &mtp_modes {
         for &chunk in chunks {
-            for prefill_cpu in [false, true] {
+            let pcpu_opts: &[bool] = if hw.is_llama {
+                &[false]
+            } else {
+                &[false, true]
+            };
+            for &prefill_cpu in pcpu_opts {
                 out.push(Profile {
                     name: format!("{}-{ctx_k}K-P", kv_lo.to_uppercase()),
                     ctx: ctx_k * 1024,
@@ -2744,7 +2896,7 @@ fn prefill_candidates_for(
                     chunk,
                     effort: "high".into(),
                     mtp,
-                    mtp_drafts: mtp.then_some(1),
+                    mtp_drafts: mtp.then_some(if hw.is_llama { 4 } else { 1 }),
                     ple_rows: ple.clone(),
                     pin,
                     prefill_cpu,
@@ -2753,7 +2905,7 @@ fn prefill_candidates_for(
                     note: if mtp {
                         "Auto-tuned for peak prefill"
                     } else {
-                        "Auto-tuned for peak prefill (no MTP)"
+                        "Auto-tuned for peak prefill (no draft)"
                     }
                     .into(),
                     ..Profile::default()
@@ -2771,8 +2923,8 @@ fn balanced_candidates_for(
     opts: &TuneOptions,
 ) -> Vec<Profile> {
     let kv_lo = kv.to_ascii_lowercase();
-    let ple = default_ple(hw);
-    let pin = hw.cores >= 6;
+    let ple = (!hw.is_llama).then(|| default_ple(hw)).flatten();
+    let pin = !hw.is_llama && hw.cores >= 6;
     let chunks: &[u32] = if hw.ai_budget_mb >= 7_000 {
         &[512, 1024, 2048]
     } else {
@@ -2789,7 +2941,7 @@ fn balanced_candidates_for(
                 chunk,
                 effort: "high".into(),
                 mtp,
-                mtp_drafts: mtp.then_some(1),
+                mtp_drafts: mtp.then_some(if hw.is_llama { 4 } else { 1 }),
                 ple_rows: ple.clone(),
                 pin,
                 quality_pct: Profile::quality_for_kv(&kv_lo),
@@ -2803,10 +2955,10 @@ fn balanced_candidates_for(
                 name: format!("{}-{ctx_k}K", kv_lo.to_uppercase()),
                 ctx: ctx_k * 1024,
                 kv: kv_lo.clone(),
-                chunk: 1024,
+                chunk: if hw.is_llama { 512 } else { 1024 },
                 effort: "high".into(),
                 mtp: true,
-                mtp_drafts: Some(2),
+                mtp_drafts: Some(if hw.is_llama { 8 } else { 2 }),
                 ple_rows: ple.clone(),
                 pin,
                 quality_pct: Profile::quality_for_kv(&kv_lo),
@@ -2830,15 +2982,20 @@ fn optimize_single_candidates(base: &Profile, hw: &HardwareProfile) -> Vec<Profi
     for chunk in chunks {
         let mut p = base.clone();
         p.chunk = chunk;
-        p.pin = hw.cores >= 6;
+        if !hw.is_llama {
+            p.pin = hw.cores >= 6;
+        }
         out.push(p);
     }
     if base.mtp && hw.has_mtp {
-        for drafts in [1u32, 2] {
+        let draft_list: &[u32] = if hw.is_llama { &[2, 4, 8, 15] } else { &[1, 2] };
+        for &drafts in draft_list {
             if base.mtp_drafts != Some(drafts) {
                 let mut p = base.clone();
                 p.mtp_drafts = Some(drafts);
-                p.pin = hw.cores >= 6;
+                if !hw.is_llama {
+                    p.pin = hw.cores >= 6;
+                }
                 out.push(p);
             }
         }
@@ -2889,7 +3046,7 @@ fn bench_candidate(
     let model = cfg.profile_model(profile);
     let first = crate::models::first_shard(Path::new(&model));
     if crate::server::Engine::for_model(Path::new(&first)) == crate::server::Engine::LlamaServer {
-        return bench_candidate_llama(cfg, profile, pp, tg, timeout, cancel);
+        return bench_candidate_llama(cfg, profile, pp, tg, reps, timeout, cancel);
     }
     let mut cmd = Command::new("rustingstrata");
     cmd.arg("bench")
@@ -3025,7 +3182,7 @@ fn bench_candidate(
     }
 }
 
-/// A free localhost port for a temporary `llama-puli` server.
+/// A free localhost port for a temporary `llama-server` process.
 fn free_local_port() -> Option<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
     listener.local_addr().ok().map(|addr| addr.port())
@@ -3040,40 +3197,48 @@ fn stop_bench_child(child: &mut std::process::Child, readers: Vec<std::thread::J
     }
 }
 
-/// Benchmark one profile on the llama engine: start `llama-puli` on a spare
-/// port, send one chat completion whose prompt is about `pp` tokens and read
-/// the prefill and decode rates from the server's timings.
+/// Benchmark one profile on `llama-server` (or `llama-puli` for `TQ1_G`):
+/// starts on a spare port with the exact profile flags (never silently dropping
+/// DFlash or capping context), runs `reps` uncached completions, records peak
+/// VRAM, and enforces the configured desktop VRAM reserve.
 fn bench_candidate_llama(
     cfg: &Config,
     profile: &Profile,
     pp: u32,
     tg: u32,
+    reps: u32,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> BenchOutcome {
+    let model = cfg.profile_model(profile);
+    let first = crate::models::first_shard(Path::new(&model));
+    let first_path = Path::new(&first);
+    let bin = crate::server::llama_server_cmd_for(first_path);
+    let label = crate::server::Engine::label_for_model(first_path);
+    if crate::server::llama_gpu_devices(&bin).is_empty() {
+        return BenchOutcome::Failed(format!(
+            "{label} has no GPU backend installed (install ggml-cuda)"
+        ));
+    }
+    if cfg.mtp_enabled(profile) && cfg.profile_draft_model(profile).is_none() {
+        return BenchOutcome::Failed("No DFlash/DSpark draft model found".into());
+    }
     let Some(port) = free_local_port() else {
         return BenchOutcome::Failed("No free local port for the benchmark server".into());
     };
-    let model = cfg.profile_model(profile);
-    let first = crate::models::first_shard(Path::new(&model));
-    let free_vram = SysInfo::probe(cfg).vram_free();
-    let mut args = crate::server::llama_server_args(cfg, profile, Some(free_vram));
-    for pair in args.chunks_mut(2) {
-        if pair.len() < 2 {
-            continue;
-        }
-        if pair[0] == "--host" {
-            pair[1] = "127.0.0.1".into();
-        } else if pair[0] == "--port" {
-            pair[1] = port.to_string();
-        }
-    }
-    let mut cmd = Command::new(crate::server::llama_server_cmd());
+    let args =
+        match crate::server::llama_server_args(cfg, profile, false, Some(("127.0.0.1", port))) {
+            Ok(args) => args,
+            Err(e) => return BenchOutcome::Failed(e.to_string()),
+        };
+    let free_before = SysInfo::probe(cfg).vram_free();
+    let margin = cfg.effective_vram_margin(profile);
+
+    let mut cmd = Command::new(&bin);
     cmd.arg("--model")
         .arg(&first)
         .arg("--alias")
         .arg(cfg.profile_model_id(profile))
-        .arg("--no-warmup")
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3082,7 +3247,7 @@ fn bench_candidate_llama(
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return BenchOutcome::Failed(format!("Could not run llama-puli: {e}")),
+        Err(e) => return BenchOutcome::Failed(format!("Could not run {label}: {e}")),
     };
     let pid = child.id();
     let captured = Arc::new(Mutex::new(String::new()));
@@ -3111,6 +3276,26 @@ fn bench_candidate_llama(
         }));
     }
 
+    let vram_stop = Arc::new(AtomicBool::new(false));
+    let vram_peak = Arc::new(AtomicU64::new(0));
+    let vram_thread = {
+        let stop = Arc::clone(&vram_stop);
+        let peak = Arc::clone(&vram_peak);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(mb) = process_vram_mb(pid) {
+                    peak.fetch_max(mb, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+    };
+    let stop_all = |child: &mut std::process::Child, readers: Vec<std::thread::JoinHandle<()>>| {
+        vram_stop.store(true, Ordering::Relaxed);
+        stop_bench_child(child, readers);
+        let _ = vram_thread.join();
+    };
+
     let started = Instant::now();
     let health = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -3120,12 +3305,12 @@ fn bench_candidate_llama(
     let mut ready = false;
     while started.elapsed() < timeout {
         if cancel.load(Ordering::Relaxed) {
-            stop_bench_child(&mut child, readers);
+            stop_all(&mut child, readers);
             return BenchOutcome::Cancelled;
         }
         if let Ok(Some(_)) = child.try_wait() {
             let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
-            stop_bench_child(&mut child, readers);
+            stop_all(&mut child, readers);
             return BenchOutcome::Failed(classify_bench_error(&log));
         }
         if let Some(client) = health.as_ref()
@@ -3141,10 +3326,12 @@ fn bench_candidate_llama(
     }
     if !ready {
         let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
-        stop_bench_child(&mut child, readers);
+        stop_all(&mut child, readers);
         return BenchOutcome::Failed(classify_bench_error(&log));
     }
-    let mut peak_vram_mb = process_vram_mb(pid);
+    if let Some(mb) = process_vram_mb(pid) {
+        vram_peak.fetch_max(mb, Ordering::Relaxed);
+    }
 
     // about `pp` tokens of the benchmark prompt (roughly four characters a token)
     let prompt_text = resolve_bench_prompt_file(cfg)
@@ -3162,7 +3349,8 @@ fn bench_candidate_llama(
         "messages": [{"role": "user", "content": content}],
         "max_tokens": tg.max(1),
         "temperature": 0.0,
-        "stream": false
+        "stream": false,
+        "cache_prompt": false
     });
     let client = match reqwest::blocking::Client::builder()
         .timeout(timeout)
@@ -3170,60 +3358,99 @@ fn bench_candidate_llama(
     {
         Ok(client) => client,
         Err(e) => {
-            stop_bench_child(&mut child, readers);
+            stop_all(&mut child, readers);
             return BenchOutcome::Failed(format!("Could not build the benchmark client: {e}"));
         }
     };
-    let response = client
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&body)
-        .send();
-    if let Some(mb) = process_vram_mb(pid) {
-        peak_vram_mb = Some(peak_vram_mb.map_or(mb, |prev| prev.max(mb)));
-    }
-    let response = match response {
-        Ok(response) => response,
-        Err(e) => {
-            let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
-            stop_bench_child(&mut child, readers);
-            if cancel.load(Ordering::Relaxed) {
-                return BenchOutcome::Cancelled;
+
+    let reps = reps.max(1);
+    let mut prefill_sum = 0.0;
+    let mut decode_sum = 0.0;
+    for _ in 0..reps {
+        if cancel.load(Ordering::Relaxed) {
+            stop_all(&mut child, readers);
+            return BenchOutcome::Cancelled;
+        }
+        let response = match client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send()
+        {
+            Ok(response) => response,
+            Err(e) => {
+                let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+                stop_all(&mut child, readers);
+                if cancel.load(Ordering::Relaxed) {
+                    return BenchOutcome::Cancelled;
+                }
+                return BenchOutcome::Failed(if log.trim().is_empty() {
+                    format!("Benchmark request failed: {e}")
+                } else {
+                    classify_bench_error(&log)
+                });
             }
-            return BenchOutcome::Failed(if log.trim().is_empty() {
-                format!("Benchmark request failed: {e}")
-            } else {
-                classify_bench_error(&log)
-            });
-        }
-    };
-    let value: Value = match response.json() {
-        Ok(value) => value,
-        Err(e) => {
+        };
+        let status = response.status();
+        let value: Value = match response.json() {
+            Ok(value) => value,
+            Err(e) => {
+                let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
+                stop_all(&mut child, readers);
+                return BenchOutcome::Failed(if log.trim().is_empty() {
+                    format!("Invalid benchmark response: {e}")
+                } else {
+                    classify_bench_error(&log)
+                });
+            }
+        };
+        if !status.is_success() {
+            let msg = value
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
             let log = captured.lock().map(|g| g.clone()).unwrap_or_default();
-            stop_bench_child(&mut child, readers);
-            return BenchOutcome::Failed(if log.trim().is_empty() {
-                format!("Invalid benchmark response: {e}")
-            } else {
-                classify_bench_error(&log)
-            });
+            stop_all(&mut child, readers);
+            return BenchOutcome::Failed(classify_bench_error(&format!("{msg}\n{log}")));
         }
-    };
-    let timings = value.get("timings");
-    let prefill = timings
-        .and_then(|t| t.get("prompt_per_second"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.);
-    let decode = timings
-        .and_then(|t| t.get("predicted_per_second"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.);
-    stop_bench_child(&mut child, readers);
-    if prefill <= 0. || decode <= 0. {
-        return BenchOutcome::Failed("llama-puli returned no timings".into());
+        let timings = value.get("timings");
+        let prefill = timings
+            .and_then(|t| t.get("prompt_per_second"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.);
+        let decode = timings
+            .and_then(|t| t.get("predicted_per_second"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.);
+        if prefill <= 0. || decode <= 0. {
+            stop_all(&mut child, readers);
+            return BenchOutcome::Failed(format!("{label} returned no timings"));
+        }
+        prefill_sum += prefill;
+        decode_sum += decode;
+    }
+
+    if let Some(mb) = process_vram_mb(pid) {
+        vram_peak.fetch_max(mb, Ordering::Relaxed);
+    }
+    let peak_raw = vram_peak.load(Ordering::Relaxed);
+    let peak_vram_mb = (peak_raw > 0).then_some(peak_raw);
+    stop_all(&mut child, readers);
+
+    if let Some(peak) = peak_vram_mb
+        && margin > 0
+        && free_before > 0
+        && peak > free_before.saturating_sub(margin)
+    {
+        let budget = free_before.saturating_sub(margin);
+        return BenchOutcome::Failed(format!(
+            "Out of VRAM ({peak} MiB > {budget} MiB within {margin} MiB reserve)"
+        ));
     }
     BenchOutcome::Ok(BenchResult {
-        prefill_tok_s: prefill,
-        decode_tok_s: decode,
+        prefill_tok_s: prefill_sum / reps as f64,
+        decode_tok_s: decode_sum / reps as f64,
         vram_used_mb: peak_vram_mb,
     })
 }
@@ -3282,7 +3509,11 @@ fn kv_badge(p: &Profile) -> String {
 
 fn mtp_desc(cfg: &Config, p: &Profile) -> String {
     if cfg.mtp_enabled(p) {
-        format!("×{}", cfg.effective_mtp_drafts(p))
+        if cfg.profile_engine(p) == crate::server::Engine::LlamaServer {
+            format!("dflash×{}", cfg.effective_mtp_drafts(p))
+        } else {
+            format!("×{}", cfg.effective_mtp_drafts(p))
+        }
     } else {
         "off".into()
     }
@@ -3297,37 +3528,54 @@ fn trial_label(p: &Profile, use_name: bool) -> String {
 }
 
 fn trial_detail(cfg: &Config, p: &Profile) -> String {
+    let is_llama = cfg.profile_engine(p) == crate::server::Engine::LlamaServer;
     let mut parts = vec![
         format!("ctx {}", ctx_k_label(p.ctx)),
         format!("kv {}", kv_badge(p)),
-        format!("chunk {}", p.chunk),
-        format!("mtp {}", mtp_desc(cfg, p)),
+        if is_llama {
+            let (b, ub) = crate::server::llama_batch_sizes(p);
+            format!("batch {b}/{ub}")
+        } else {
+            format!("chunk {}", p.chunk)
+        },
+        format!(
+            "{} {}",
+            if is_llama { "draft" } else { "mtp" },
+            mtp_desc(cfg, p)
+        ),
     ];
     let margin = cfg.effective_vram_margin(p);
     if margin > 0 {
         parts.push(format!("reserve {margin} MiB"));
     }
     if let Some(host) = p.kv_host.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("kv-host {host}"));
+        if is_llama {
+            parts.push("no-kv-offload".into());
+        } else {
+            parts.push(format!("kv-host {host}"));
+        }
     }
-    if let Some(ple) = p.ple_rows.as_deref().filter(|s| !s.is_empty()) {
+    if !is_llama && let Some(ple) = p.ple_rows.as_deref().filter(|s| !s.is_empty()) {
         parts.push(format!("ple {ple}"));
     }
     if let Some(spec) = p
         .spec_type
         .as_deref()
         .filter(|s| !s.is_empty() && *s != "none")
+        .filter(|s| !is_llama || crate::server::is_llama_spec_type(s))
     {
         parts.push(format!("spec {spec}"));
     }
-    if p.pin {
-        parts.push("pin".into());
-    }
-    if p.prefill_cpu {
-        parts.push("prefill-cpu".into());
-    }
-    if p.fast_cpu {
-        parts.push("fast-cpu".into());
+    if !is_llama {
+        if p.pin {
+            parts.push("pin".into());
+        }
+        if p.prefill_cpu {
+            parts.push("prefill-cpu".into());
+        }
+        if p.fast_cpu {
+            parts.push("fast-cpu".into());
+        }
     }
     parts.join(" · ")
 }
@@ -3347,6 +3595,7 @@ mod tests {
             cores: 6,
             has_igpu: false,
             has_mtp: true,
+            is_llama: false,
         }
     }
 
@@ -3361,6 +3610,7 @@ mod tests {
             cores: 8,
             has_igpu: true,
             has_mtp: true,
+            is_llama: false,
         }
     }
 
@@ -3448,6 +3698,35 @@ mod tests {
             classify_bench_error("error: prefill buffer: DriverError(CUDA_ERROR_OUT_OF_MEMORY)"),
             "Out of VRAM (within reserve)"
         );
+        assert_eq!(
+            classify_bench_error("0.04.144 E CUDA error: out of memory\nggml_cuda_pool_vmm::alloc"),
+            "Out of VRAM (within reserve)"
+        );
+        assert_eq!(
+            classify_bench_error("KV format 'q2' is not supported by llama-server"),
+            "Unsupported KV or feature"
+        );
+    }
+
+    #[test]
+    fn llama_generated_profiles_skip_invalid_kv_and_rustingstrata_fields() {
+        let mut hw = hw_rtx3060_desktop();
+        hw.is_llama = true;
+        let opts = TuneOptions {
+            kvs: vec!["q2".into(), "turbo4".into(), "q4_0".into(), "q8_0".into()],
+            contexts_k: vec![64, 128],
+            mtp_on: true,
+            mtp_off: false,
+            host_kv: false,
+            find_max_ctx: false,
+        };
+        let profiles = generate_profiles(&hw, &opts);
+        assert!(!profiles.is_empty());
+        assert!(profiles.iter().all(|p| p.kv == "q4_0" || p.kv == "q8_0"));
+        assert!(profiles.iter().all(|p| p.ple_rows.is_none() && !p.pin));
+        assert!(profiles.iter().all(|p| p.mtp_drafts == Some(4)));
+        assert!(profiles.iter().any(|p| p.ctx == 131072 && p.chunk == 512));
+        assert!(profiles.iter().any(|p| p.ctx == 65536 && p.chunk == 1024));
     }
 
     #[test]

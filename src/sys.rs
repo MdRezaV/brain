@@ -7,9 +7,11 @@ use std::process::Command;
 pub struct ServerInfo {
     pub pid: u32,
     pub engine: crate::server::Engine,
+    pub binary: String,
     pub ctx: Option<u32>,
     pub kv: Option<String>,
     pub chunk: Option<u32>,
+    pub ubatch: Option<u32>,
     pub profile: Option<String>,
     /// the server has a vision projector loaded
     pub vision: bool,
@@ -25,6 +27,7 @@ pub struct ServerInfo {
     lora_scales: Vec<String>,
     drafts: u32,
     vram_margin_mb: u64,
+    cache_ram_mb: Option<u64>,
     kv_host: Option<String>,
     ple_rows: Option<String>,
     parallel: u32,
@@ -37,17 +40,7 @@ pub struct ServerInfo {
 
 impl ServerInfo {
     /// Compare launch settings, including changes made on the Models and Tune pages.
-    ///
-    /// `free_vram_mb` decides whether the DFlash drafter would be launched:
-    /// the llama engine leaves it out when the card cannot hold it beside the
-    /// model, so a running server without it still matches.
-    pub fn matches(
-        &self,
-        cfg: &Config,
-        p: &crate::config::Profile,
-        vision: bool,
-        free_vram_mb: u64,
-    ) -> bool {
+    pub fn matches(&self, cfg: &Config, p: &crate::config::Profile, vision: bool) -> bool {
         let model = cfg.profile_model(p);
         let path = crate::models::first_shard(std::path::Path::new(&model));
         let want_engine = crate::server::Engine::for_model(std::path::Path::new(&path));
@@ -56,23 +49,29 @@ impl ServerInfo {
         }
         let want_parallel = p.parallel.unwrap_or(1).max(1);
         if want_engine == crate::server::Engine::LlamaServer {
+            let want_bin = crate::server::llama_bin_for_model(std::path::Path::new(&path));
+            if self.binary != want_bin {
+                return false;
+            }
             let (k_src, v_src) = match (&p.k, &p.v) {
                 (Some(k), Some(v)) => (k.as_str(), v.as_str()),
                 _ => (p.kv.as_str(), p.kv.as_str()),
             };
-            let want_kv = if k_src.eq_ignore_ascii_case(v_src) {
-                crate::server::map_llama_kv(k_src).to_string()
-            } else {
-                format!(
-                    "{}-{}",
-                    crate::server::map_llama_kv(k_src),
-                    crate::server::map_llama_kv(v_src)
-                )
+            let (Some(k_mapped), Some(v_mapped)) = (
+                crate::server::map_llama_kv(k_src),
+                crate::server::map_llama_kv(v_src),
+            ) else {
+                return false;
             };
-            let want_effort = if matches!(p.effort.as_str(), "low" | "medium" | "high" | "xhigh") {
-                p.effort.as_str()
+            let want_kv = if k_mapped.eq_ignore_ascii_case(v_mapped) {
+                k_mapped.to_string()
             } else {
-                ""
+                format!("{k_mapped}-{v_mapped}")
+            };
+            let want_effort = match crate::server::llama_effective_effort(&p.effort) {
+                Some(("--reasoning", "off")) => "off",
+                Some((_, val)) => val,
+                None => "",
             };
             let want_samp = crate::config::SamplingConfig {
                 think_temp: None,
@@ -82,18 +81,43 @@ impl ServerInfo {
             };
             let want_draft = if cfg.mtp_enabled(p) {
                 cfg.profile_draft_model(p)
-                    .filter(|_| crate::server::draft_fits(cfg, p, free_vram_mb))
             } else {
                 None
             };
-            return self.ctx == Some(crate::server::llama_effective_ctx(p.ctx))
+            let want_drafts = if want_draft.is_some() {
+                cfg.effective_mtp_drafts(p)
+            } else {
+                0
+            };
+            let want_vision = vision && cfg.profile_mmproj_model(p).is_some();
+            let (want_batch, want_ubatch) = crate::server::llama_batch_sizes(p);
+            let want_kv_host = crate::server::is_llama_kv_host(p.kv_host.as_deref());
+            let want_lookup = p
+                .spec_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| crate::server::is_llama_spec_type(s))
+                .map(|s| s.to_ascii_lowercase());
+            let running_lookup = self.spec_type.as_deref().and_then(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .find(|s| crate::server::is_llama_spec_type(s))
+                    .map(|s| s.to_ascii_lowercase())
+            });
+            return self.ctx == Some(p.ctx.max(512))
                 && self.kv.as_deref() == Some(want_kv.as_str())
-                && self.chunk == Some(p.chunk.clamp(128, 2048))
+                && self.chunk == Some(want_batch)
+                && self.ubatch == Some(want_ubatch)
                 && self.effort == want_effort
                 && self.model.as_deref() == Some(path.as_str())
+                && self.vision == want_vision
                 && self.parallel == want_parallel
+                && crate::server::is_llama_kv_host(self.kv_host.as_deref()) == want_kv_host
+                && self.cache_ram_mb == cfg.cache_ram_mb
                 && self.mtp == want_draft.is_some()
                 && self.draft_model == want_draft
+                && (want_draft.is_none() || self.drafts == want_drafts)
+                && running_lookup == want_lookup
                 && self.sampling.approx_eq(&want_samp);
         }
         let scale = crate::config::scale_text(cfg.lora_scale);
@@ -230,15 +254,17 @@ impl SysInfo {
         // ---- the server ----------------------------------------------------
         if let Some(pid) = server_pid() {
             let cmdline = cmdline_of(pid);
-            let engine = engine_of(pid, &cmdline);
+            let (engine, binary) = engine_of(pid, &cmdline);
             let is_llama = engine == crate::server::Engine::LlamaServer;
             let ctx = flag_value(&cmdline, if is_llama { "--ctx-size" } else { "--ctx" })
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-c")).flatten())
                 .and_then(|v| v.parse().ok());
             let kv = if is_llama {
-                match (
-                    flag_value(&cmdline, "--cache-type-k"),
-                    flag_value(&cmdline, "--cache-type-v"),
-                ) {
+                let k =
+                    flag_value(&cmdline, "--cache-type-k").or_else(|| flag_value(&cmdline, "-ctk"));
+                let v =
+                    flag_value(&cmdline, "--cache-type-v").or_else(|| flag_value(&cmdline, "-ctv"));
+                match (k, v) {
                     (Some(k), Some(v)) if k.eq_ignore_ascii_case(&v) => Some(k),
                     (Some(k), Some(v)) => Some(format!("{k}-{v}")),
                     (Some(k), None) | (None, Some(k)) => Some(k),
@@ -255,17 +281,23 @@ impl SysInfo {
                 })
             };
             let chunk = flag_value(&cmdline, if is_llama { "--batch-size" } else { "--chunk" })
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-b")).flatten())
                 .and_then(|v| v.parse().ok());
-            // the projector is loaded when --mmproj names a file
-            let vision = if is_llama {
-                false
+            let ubatch = if is_llama {
+                flag_value(&cmdline, "--ubatch-size")
+                    .or_else(|| flag_value(&cmdline, "-ub"))
+                    .and_then(|v| v.parse().ok())
             } else {
-                flag_value(&cmdline, "--mmproj")
-                    .map(|v| v != "none")
-                    .unwrap_or(false)
+                None
             };
+            // the projector is loaded when --mmproj names a file
+            let vision = flag_value(&cmdline, "--mmproj")
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-mm")).flatten())
+                .map(|v| !v.is_empty() && v != "none")
+                .unwrap_or(false);
             // the model the server was given
-            let model = flag_value(&cmdline, "--model");
+            let model = flag_value(&cmdline, "--model")
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-m")).flatten());
             // the adapters: every --lora is "path:scale"
             let lora: Vec<String> = if is_llama {
                 Vec::new()
@@ -293,16 +325,22 @@ impl SysInfo {
                 }
             };
             let drafts = if is_llama {
-                flag_value(&cmdline, "--spec-draft-n-max")
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(1)
+                if draft_model.is_some() {
+                    flag_value(&cmdline, "--spec-draft-n-max")
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(3)
+                } else {
+                    0
+                }
             } else {
                 flag_value(&cmdline, "--mtp")
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(1)
             };
             let kv_host = if is_llama {
-                None
+                (has_cmdline_flag(&cmdline, "--no-kv-offload")
+                    || has_cmdline_flag(&cmdline, "-nkvo"))
+                .then(|| "all".to_string())
             } else {
                 flag_value(&cmdline, "--kv-host").filter(|s| !s.is_empty())
             };
@@ -311,21 +349,33 @@ impl SysInfo {
             } else {
                 flag_value(&cmdline, "--ple-rows").filter(|s| !s.is_empty())
             };
+            let cache_ram_mb = flag_value(&cmdline, "--cache-ram")
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-cram")).flatten())
+                .and_then(|v| v.parse().ok());
             let parallel = flag_value(&cmdline, "--parallel")
+                .or_else(|| is_llama.then(|| flag_value(&cmdline, "-np")).flatten())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(1u32)
                 .max(1);
-            let spec_type = if is_llama {
-                None
-            } else {
-                flag_value(&cmdline, "--spec-type").filter(|s| !s.is_empty() && s != "none")
-            };
+            let spec_type =
+                flag_value(&cmdline, "--spec-type").filter(|s| !s.is_empty() && s != "none");
             let vram_margin_mb = if is_llama {
                 0
             } else {
                 flag_value(&cmdline, "--vram-margin")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0)
+            };
+            let effort = if is_llama {
+                let reasoning =
+                    flag_value(&cmdline, "--reasoning").or_else(|| flag_value(&cmdline, "-rea"));
+                if reasoning.as_deref() == Some("off") {
+                    "off".to_string()
+                } else {
+                    flag_value(&cmdline, "--reasoning-effort").unwrap_or_default()
+                }
+            } else {
+                flag_value(&cmdline, "--reasoning-effort").unwrap_or_default()
             };
             let pin = !is_llama && has_cmdline_flag(&cmdline, "--pin");
             let prefill_cpu = !is_llama && has_cmdline_flag(&cmdline, "--prefill-cpu");
@@ -365,20 +415,30 @@ impl SysInfo {
                 force_sampling: !is_llama && has_cmdline_flag(&cmdline, "--force-sampling"),
             };
             let profile = if is_llama {
-                ctx.and_then(|c| {
-                    cfg.profiles
+                match (ctx, kv.as_deref(), chunk) {
+                    (Some(c), Some(k), Some(ch)) => cfg
+                        .profiles
                         .iter()
-                        .find(|p| {
-                            crate::server::llama_effective_ctx(p.ctx) == c
-                                && p.name == cfg.serve_profile
+                        .filter(|p| {
+                            let pk = crate::server::map_llama_kv(&p.kv).unwrap_or("");
+                            p.ctx.max(512) == c
+                                && pk.eq_ignore_ascii_case(k)
+                                && crate::server::llama_batch_sizes(p).0 == ch
                         })
-                        .or_else(|| {
-                            cfg.profiles
-                                .iter()
-                                .find(|p| crate::server::llama_effective_ctx(p.ctx) == c)
+                        .min_by_key(|p| {
+                            let want_host = crate::server::is_llama_kv_host(p.kv_host.as_deref());
+                            let run_host = crate::server::is_llama_kv_host(kv_host.as_deref());
+                            let draft_mismatch = mtp && cfg.effective_mtp_drafts(p) != drafts;
+                            (
+                                p.mtp != mtp,
+                                want_host != run_host,
+                                draft_mismatch,
+                                p.name != cfg.serve_profile,
+                            )
                         })
-                        .map(|p| p.name.clone())
-                })
+                        .map(|p| p.name.clone()),
+                    _ => None,
+                }
             } else {
                 match (ctx, kv.as_deref(), chunk) {
                     (Some(c), Some(k), Some(ch)) => cfg
@@ -390,16 +450,18 @@ impl SysInfo {
             info.server = Some(ServerInfo {
                 pid,
                 engine,
+                binary,
                 ctx,
                 kv,
                 chunk,
+                ubatch,
                 profile,
                 vision,
                 model,
                 lora,
                 mtp,
                 draft_model,
-                effort: flag_value(&cmdline, "--reasoning-effort").unwrap_or_default(),
+                effort,
                 lora_scales: flag_values(&cmdline, "--lora")
                     .iter()
                     .map(|arg| {
@@ -410,6 +472,7 @@ impl SysInfo {
                     .collect(),
                 drafts,
                 vram_margin_mb,
+                cache_ram_mb,
                 kv_host,
                 ple_rows,
                 parallel,
@@ -486,10 +549,21 @@ impl SysInfo {
         // ---- the log ------------------------------------------------------
         // what the server said about the adapters, and what went wrong
         let log = crate::server::tail(&cfg.log_file, 400);
-        info.last_error = log.iter().rev().find(|l| l.contains("error:")).map(|l| {
-            let text = l.split_once("error:").map(|(_, r)| r.trim()).unwrap_or(l);
-            text.trim_end_matches(')').to_string()
-        });
+        info.last_error = log
+            .iter()
+            .rev()
+            .find(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower.contains("error:") || lower.contains("cuda error") || lower.contains(" e ")
+            })
+            .map(|l| {
+                let text = l
+                    .split_once("error:")
+                    .or_else(|| l.split_once("CUDA error:"))
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or(l.trim());
+                text.trim_end_matches(')').to_string()
+            });
         info.lora_vram_mb = log.iter().rev().find_map(|l| {
             if !l.contains("lora: applying to") {
                 return None;
@@ -615,7 +689,9 @@ impl SysInfo {
         self.vram_clients
             .iter()
             .filter(|(name, _)| {
-                name.contains("rustingstrata") || name.contains(crate::server::LLAMA_SERVER_BIN)
+                name.contains("rustingstrata")
+                    || name.contains(crate::server::LLAMA_SERVER_BIN)
+                    || name.contains(crate::server::LLAMA_PULI_BIN)
             })
             .filter_map(|(_, mem)| {
                 mem.split_whitespace()
@@ -717,7 +793,7 @@ pub fn server_pid() -> Option<u32> {
     server_pids().first().copied()
 }
 
-/// Every serving backend process (`rustingstrata serve` or `llama-puli`).
+/// Every serving backend process (`rustingstrata serve`, `llama-server`, or `llama-puli`).
 ///
 /// Only the servers are counted: rustingstrata also has other commands,
 /// and a calibration or a benchmark running is not a server.
@@ -738,32 +814,46 @@ pub fn server_pids() -> Vec<u32> {
             pids.push(pid);
         }
     }
-    if let Ok(out) = Command::new("pgrep")
-        .args(["-x", crate::server::LLAMA_SERVER_BIN])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let Ok(pid) = line.trim().parse::<u32>() else {
-                continue;
-            };
-            if !is_zombie(pid) && !pids.contains(&pid) {
-                pids.push(pid);
+    for bin in [
+        crate::server::LLAMA_SERVER_BIN,
+        crate::server::LLAMA_PULI_BIN,
+    ] {
+        if let Ok(out) = Command::new("pgrep").args(["-x", bin]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let Ok(pid) = line.trim().parse::<u32>() else {
+                    continue;
+                };
+                if !is_zombie(pid) && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
             }
         }
     }
     pids
 }
 
-fn engine_of(pid: u32, cmdline: &str) -> crate::server::Engine {
+fn engine_of(pid: u32, cmdline: &str) -> (crate::server::Engine, String) {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let comm = comm.trim();
     let argv0 = cmdline.split('\0').next().unwrap_or_default();
-    if comm.trim() == crate::server::LLAMA_SERVER_BIN
+    if comm == crate::server::LLAMA_PULI_BIN || argv0.ends_with(crate::server::LLAMA_PULI_BIN) {
+        (
+            crate::server::Engine::LlamaServer,
+            crate::server::LLAMA_PULI_BIN.to_string(),
+        )
+    } else if comm == crate::server::LLAMA_SERVER_BIN
         || argv0.ends_with(crate::server::LLAMA_SERVER_BIN)
     {
-        crate::server::Engine::LlamaServer
+        (
+            crate::server::Engine::LlamaServer,
+            crate::server::LLAMA_SERVER_BIN.to_string(),
+        )
     } else {
-        crate::server::Engine::RustingStrata
+        (
+            crate::server::Engine::RustingStrata,
+            "rustingstrata".to_string(),
+        )
     }
 }
 
@@ -997,24 +1087,6 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         ));
     }
 
-    let version = sh("rustingstrata --version 2>/dev/null");
-    let nvcc = std::path::Path::new("/opt/cuda/bin/nvcc").exists() || which("nvcc").is_some();
-    let toolkit = nvrc_ok(nvcc);
-    out.push(check(
-        "CUDA",
-        if version.is_empty() || gpu.is_empty() || !toolkit {
-            CheckState::Fail
-        } else {
-            CheckState::Pass
-        },
-        if version.is_empty() {
-            "RustingStrata unavailable".into()
-        } else {
-            version
-        },
-        (!toolkit).then(|| "CUDA toolkit missing. RustingStrata needs NVRTC.".into()),
-    ));
-
     let serve = cfg
         .profiles
         .iter()
@@ -1022,6 +1094,82 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .cloned()
         .unwrap_or_default();
     let model_path = cfg.profile_model(&serve);
+    let first_model = crate::models::first_shard(std::path::Path::new(&model_path));
+    let engine = crate::server::Engine::for_model(std::path::Path::new(&first_model));
+
+    if engine == crate::server::Engine::LlamaServer {
+        let bin = crate::server::llama_server_cmd_for(std::path::Path::new(&first_model));
+        let label = crate::server::Engine::label_for_model(std::path::Path::new(&first_model));
+        let bin_exists = std::path::Path::new(&bin).is_file() || which(label).is_some();
+        let version = if bin_exists {
+            Command::new(&bin)
+                .arg("--version")
+                .output()
+                .ok()
+                .map(|o| {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    let src = if out.trim().is_empty() {
+                        String::from_utf8_lossy(&o.stderr)
+                    } else {
+                        out
+                    };
+                    src.lines().next().unwrap_or("").trim().to_string()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let devices = if bin_exists {
+            crate::server::llama_gpu_devices(&bin)
+        } else {
+            Vec::new()
+        };
+        out.push(check(
+            "Engine",
+            if !bin_exists || devices.is_empty() {
+                CheckState::Fail
+            } else {
+                CheckState::Pass
+            },
+            if !bin_exists {
+                format!("{label} not found")
+            } else if version.is_empty() {
+                bin.clone()
+            } else {
+                format!("{label} · {version}")
+            },
+            if !bin_exists {
+                Some(if label == crate::server::LLAMA_PULI_BIN {
+                    "TQ1_G requires the patched llama-puli binary".into()
+                } else {
+                    "Install llama-cpp and ggml-cuda".into()
+                })
+            } else if devices.is_empty() {
+                Some("No GPU backend detected — install ggml-cuda".into())
+            } else {
+                Some(devices.join(" · "))
+            },
+        ));
+    } else {
+        let version = sh("rustingstrata --version 2>/dev/null");
+        let nvcc = std::path::Path::new("/opt/cuda/bin/nvcc").exists() || which("nvcc").is_some();
+        let toolkit = nvrc_ok(nvcc);
+        out.push(check(
+            "CUDA",
+            if version.is_empty() || gpu.is_empty() || !toolkit {
+                CheckState::Fail
+            } else {
+                CheckState::Pass
+            },
+            if version.is_empty() {
+                "RustingStrata unavailable".into()
+            } else {
+                version
+            },
+            (!toolkit).then(|| "CUDA toolkit missing. RustingStrata needs NVRTC.".into()),
+        ));
+    }
+
     let model_ok = std::path::Path::new(&model_path).is_file();
     let found = cfg.found();
     let shards = found
@@ -1030,17 +1178,25 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         .map(|m| m.shards.len())
         .unwrap_or(1);
     let mut extra = Vec::new();
-    let engine = crate::server::Engine::for_model(std::path::Path::new(&model_path));
     let mut engine_ok = true;
     if engine == crate::server::Engine::LlamaServer {
-        let bin = crate::server::llama_server_cmd();
-        engine_ok = std::path::Path::new(&bin).is_file()
-            || which(crate::server::LLAMA_SERVER_BIN).is_some();
+        let bin = crate::server::llama_server_cmd_for(std::path::Path::new(&first_model));
+        let label = crate::server::Engine::label_for_model(std::path::Path::new(&first_model));
+        engine_ok = std::path::Path::new(&bin).is_file() || which(label).is_some();
         extra.push(if engine_ok {
-            format!("Engine · {}", engine.label())
+            format!("Engine · {label}")
         } else {
-            format!("Engine missing · {}", engine.label())
+            format!("Engine missing · {label}")
         });
+        if crate::server::map_llama_kv(&serve.kv).is_none() {
+            extra.push(format!("Unsupported KV '{}' for llama-server", serve.kv));
+        }
+        if crate::models::has_duplicate_draft(&found, std::path::Path::new(&first_model)) {
+            extra.push("Duplicate draft copy detected (clean filename preferred)".into());
+        }
+        if cfg.profile_mmproj_model(&serve).is_none() {
+            extra.push("No vision projector".to_string());
+        }
     } else {
         match cfg.profile_mtp_model(&serve) {
             Some(_m) => extra.push(format!(
@@ -1333,6 +1489,16 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                     return Some(found);
                 }
                 match (s.ctx, s.kv.as_deref(), s.chunk) {
+                    (Some(ctx), Some(kv), Some(chunk))
+                        if s.engine == crate::server::Engine::LlamaServer =>
+                    {
+                        cfg.profiles.iter().find(|p| {
+                            p.ctx.max(512) == ctx
+                                && crate::server::map_llama_kv(&p.kv)
+                                    .is_some_and(|mk| mk.eq_ignore_ascii_case(kv))
+                                && crate::server::llama_batch_sizes(p).0 == chunk
+                        })
+                    }
                     (Some(ctx), Some(kv), Some(chunk)) => cfg.profile_of(ctx, kv, chunk, s.mtp),
                     _ => None,
                 }
@@ -1368,37 +1534,41 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     // split model that is the first shard, so the name can end in
     // "-00001-of-00003". Any file that starts with the name of the model
     // counts.
-    let calibration = format!(
-        "{}/.cache/rusting_strata/strata-{}.json",
-        home(),
-        cfg.profile_model_id(&serve)
-    );
-    let calibrated = std::path::Path::new(&calibration).exists()
-        || std::fs::read_dir(format!("{}/.cache/rusting_strata", home()))
-            .ok()
-            .map(|dir| {
-                dir.filter_map(|e| e.ok()).any(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|n| n.starts_with(&format!("strata-{}", cfg.profile_model_id(&serve))))
-                        .unwrap_or(false)
+    if engine == crate::server::Engine::RustingStrata {
+        let calibration = format!(
+            "{}/.cache/rusting_strata/strata-{}.json",
+            home(),
+            cfg.profile_model_id(&serve)
+        );
+        let calibrated = std::path::Path::new(&calibration).exists()
+            || std::fs::read_dir(format!("{}/.cache/rusting_strata", home()))
+                .ok()
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok()).any(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|n| {
+                                n.starts_with(&format!("strata-{}", cfg.profile_model_id(&serve)))
+                            })
+                            .unwrap_or(false)
+                    })
                 })
-            })
-            .unwrap_or(false);
-    out.push(check(
-        "Calibration",
-        if calibrated {
-            CheckState::Pass
-        } else {
-            CheckState::Warn
-        },
-        calibration.clone(),
-        Some(if calibrated {
-            "Calibration found".into()
-        } else {
-            "Run rustingstrata calibrate".into()
-        }),
-    ));
+                .unwrap_or(false);
+        out.push(check(
+            "Calibration",
+            if calibrated {
+                CheckState::Pass
+            } else {
+                CheckState::Warn
+            },
+            calibration.clone(),
+            Some(if calibrated {
+                "Calibration found".into()
+            } else {
+                "Run rustingstrata calibrate".into()
+            }),
+        ));
+    }
 
     // 12 - the adapters and the card
     //
@@ -1442,22 +1612,30 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     }
 
     let mtp = cfg.mtp_enabled(&serve);
-    let head = cfg
-        .profile_mtp_model(&serve)
-        .or_else(|| cfg.profile_draft_model(&serve));
+    let head = if engine == crate::server::Engine::LlamaServer {
+        cfg.profile_draft_model(&serve)
+    } else {
+        cfg.profile_mtp_model(&serve)
+            .or_else(|| cfg.profile_draft_model(&serve))
+    };
+    let dup_draft = engine == crate::server::Engine::LlamaServer
+        && crate::models::has_duplicate_draft(&found, std::path::Path::new(&first_model));
     out.push(check(
         "Draft head",
-        if mtp && head.is_none() {
+        if (mtp && head.is_none()) || dup_draft {
             CheckState::Warn
         } else {
             CheckState::Pass
         },
         if mtp {
-            head.unwrap_or_else(|| "Missing draft file".into())
+            match head {
+                Some(path) => format!("{path} (×{})", cfg.effective_mtp_drafts(&serve)),
+                None => "Missing draft file".into(),
+            }
         } else {
             "Disabled".into()
         },
-        None,
+        dup_draft.then(|| "Duplicate draft file found (clean filename selected)".into()),
     ));
 
     let measured = cfg.profiles.iter().filter(|p| p.is_measured()).count();
