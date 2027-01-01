@@ -83,6 +83,7 @@ fn gui(args: &[String]) -> Result<()> {
     let renderer = gpu::Renderer::from_text(&config.renderer);
     match gpu::select(renderer) {
         gpu::Renderer::Nvidia => eprintln!("brain: NVIDIA renderer"),
+        gpu::Renderer::Amd => eprintln!("brain: AMD renderer"),
         gpu::Renderer::Intel => eprintln!("brain: Intel renderer"),
         gpu::Renderer::Software => eprintln!("brain: software (CPU) renderer"),
         gpu::Renderer::Auto => eprintln!("brain: using the session renderer"),
@@ -94,7 +95,9 @@ fn gui(args: &[String]) -> Result<()> {
             Some(tab) => tab,
             None => {
                 eprintln!("brain: '{name}' is not a page");
-                eprintln!("Choose profiles, tune, models, power, requests, logs or doctor");
+                eprintln!(
+                    "Choose profiles, tune, models, power, requests, logs, doctor or settings"
+                );
                 std::process::exit(1);
             }
         },
@@ -195,10 +198,10 @@ impl Cli {
 fn usage() {
     println!(
         "\
-brain — RustingStrata monitor
+brain — local LLM server monitor & auto-tuner
 
   brain                      Open the desktop app
-  brain gui --page <name>    Open profiles, tune, models, power, requests, logs or doctor
+  brain gui --page <name>    Open profiles, tune, models, power, requests, logs, doctor or settings
   brain serve                Start the default profile
   brain serve --context 32K  Start with a different context
   brain stop                 Stop the server
@@ -207,7 +210,7 @@ brain — RustingStrata monitor
   brain profiles             List profiles and benchmarks
   brain profiles generate    Create hardware-tailored profiles for this GPU
   brain tune                 Auto-tune full matrix, max-speed, max-prefill, max-context, balanced or all
-  brain config               View or update VRAM/RAM reserves, model folders and renderer
+  brain config               View or update machine, compute, path, binary and renderer settings
   brain models               List, add, configure or remove models and scan folders
   brain power                Show or apply GPU and CPU power/frequency limits
   brain sync [--revert]      Update OpenCode for the running model, or revert to last config
@@ -241,10 +244,32 @@ Options for brain serve
 
 Options for brain config
 
-  --models-dir <dir>   Primary folder scanned for GGUF models
-  --lora-dir <dir>     Folder scanned for LoRA adapter GGUF files
-  --opencode-auto      Auto-configure OpenCode on ready and revert on stop
-  --no-opencode-auto   Leave OpenCode configuration manual
+  --auto                     Auto-detect recommended backend, reserves & renderer for this PC
+  --addr <host:port>         Server bind address (e.g. 127.0.0.1:8080 or 0.0.0.0:8080)
+  --log-file <path>          Server log file path
+  --backend <b|auto>         Compute backend: auto, cuda, vulkan, hip or cpu
+  --device <d>               GPU device index(es) or backend names (e.g. 0, 1, 0,1, Vulkan0)
+  --split <ratio|auto>       Multi-GPU layer split (e.g. 50,50 or auto)
+  --threads <n|auto>         CPU worker thread count (0 or auto = engine default)
+  --vram-margin <mb>         Desktop VRAM reserve in MiB (0 = engine default)
+  --ram-margin <mb>          Host RAM reserve in MiB (0 = engine default)
+  --cache-ram <mb|default>   Host prefix cache RAM in MiB (0 = off, default = engine default)
+  --max-ram <mb|off>         Absolute host RAM cap in MiB for RustingStrata (0/off = use margin)
+  --gpu-layers <n|all>       llama-server GPU layers (all/auto = 999, 0 = CPU only)
+  --flash-attn <mode>        llama-server Flash Attention: on, auto or off
+  --strata-bin <path|auto>   Custom rustingstrata binary path (auto = search PATH)
+  --llama-bin <path|auto>    Custom llama-server binary path (auto = search PATH)
+  --puli-bin <path|auto>     Custom llama-puli binary path (auto = search PATH)
+  --extra-strata-args <args> Extra flags appended to rustingstrata ('clear' to remove)
+  --extra-llama-args <args>  Extra flags appended to llama-server ('clear' to remove)
+  --bench-prompt <file|auto> Custom benchmark prompt text file ('default'/'auto' for built-in)
+  --models-dir <dir>         Primary folder scanned for GGUF models
+  --lora-dir <dir>           Folder scanned for LoRA adapter GGUF files
+  --renderer <r>             Window Vulkan renderer: software, auto, nvidia, amd or intel
+  --opencode-auto            Auto-configure OpenCode on ready and revert on stop
+  --no-opencode-auto         Leave OpenCode configuration manual
+  --opencode-config <p|auto> Custom path to opencode.json ('default'/'auto' for standard path)
+  --opencode-output <n|auto> OpenCode reply token cap ('auto' = 1/4 of context)
 
 Commands for brain models
 
@@ -737,7 +762,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                         config.profile_model_id(&profile)
                     },
                 };
-                match opencode::apply(&target) {
+                match opencode::apply_with(config.opencode_config_path.as_deref(), &target) {
                     Ok(()) => {
                         let _ = opencode::reload();
                         println!(
@@ -756,7 +781,12 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
             profile.name
         );
         server::stop_pid(srv.pid)?;
-        if opencode::has_backup() && matches!(opencode::revert(), Ok(true)) {
+        if opencode::has_backup()
+            && matches!(
+                opencode::revert_with(config.opencode_config_path.as_deref()),
+                Ok(true)
+            )
+        {
             let _ = opencode::reload();
         }
     }
@@ -798,7 +828,7 @@ fn serve(cli: &Cli, args: &[String]) -> Result<()> {
                             config.profile_model_id(&profile)
                         },
                     };
-                    match opencode::apply(&target) {
+                    match opencode::apply_with(config.opencode_config_path.as_deref(), &target) {
                         Ok(()) => {
                             let _ = opencode::reload();
                             println!(
@@ -837,8 +867,9 @@ fn remember(config: &mut Config, profile: &Profile, vision: bool) {
 /// Tell opencode which context the server runs with, how long a reply may
 /// be, and what the model can take — or revert to the last saved config.
 fn sync(cli: &Cli, args: &[String]) -> Result<()> {
+    let oc_custom = cli.config.opencode_config_path.as_deref();
     if has_flag(args, "--revert") {
-        match opencode::revert() {
+        match opencode::revert_with(oc_custom) {
             Ok(true) => {
                 let _ = opencode::reload();
                 println!("OpenCode reverted to previous config");
@@ -882,7 +913,7 @@ fn sync(cli: &Cli, args: &[String]) -> Result<()> {
         image,
         model_id: model,
     };
-    match opencode::apply(&target) {
+    match opencode::apply_with(oc_custom, &target) {
         Ok(()) => {
             let _ = opencode::reload();
             println!(
@@ -905,8 +936,13 @@ fn sync(cli: &Cli, args: &[String]) -> Result<()> {
 
 /// Stop the server.
 fn stop() -> Result<()> {
-    let stopped = server::stop()?;
-    let reverted = opencode::revert();
+    let cfg = Config::load().ok();
+    let stopped = match cfg.as_ref() {
+        Some(c) => server::stop_for(c)?,
+        None => server::stop()?,
+    };
+    let reverted =
+        opencode::revert_with(cfg.as_ref().and_then(|c| c.opencode_config_path.as_deref()));
     if stopped {
         println!("Server stopped");
     } else {
@@ -1067,16 +1103,81 @@ fn parse_ctx_k_list(raw: &str) -> Result<Vec<u32>> {
     Ok(list)
 }
 
-/// `brain config [--vram-margin <mb>] [--ram-margin <mb>] [--renderer <r>] [--auto]`
+/// `brain config [options]` — view or update machine, compute, memory, path, and integration settings.
 fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     let mut cfg = cli.config.clone();
     let hw = tuner::HardwareProfile::from_sys(&cli.info, &cfg);
     let mut changed = false;
 
+    let is_clear = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "default" | "none" | "clear" | "off"
+        )
+    };
+
     if has_flag(args, "--auto") {
         cfg.vram_margin_mb = hw.recommended_vram_margin_mb();
         cfg.ram_margin_mb = hw.recommended_ram_margin_mb();
         cfg.renderer = gpu::recommended(hw.has_igpu).into();
+        cfg.backend = if cli.info.vram_total == 0 {
+            "cpu".into()
+        } else {
+            "auto".into()
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--addr") {
+        anyhow::ensure!(
+            v.contains(':') && !v.trim().is_empty(),
+            "Invalid server address '{v}' (expected HOST:PORT)"
+        );
+        cfg.addr = v.trim().to_string();
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--log-file") {
+        cfg.log_file = if is_clear(&v) {
+            format!("{}/serve.log", cfg.state_dir)
+        } else {
+            v.trim().to_string()
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--backend") {
+        let norm = match v.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto",
+            "cuda" => "cuda",
+            "vulkan" | "vk" => "vulkan",
+            "hip" | "rocm" => "hip",
+            "cpu" | "none" => "cpu",
+            other => {
+                anyhow::bail!("Unknown backend '{other}' (use auto, cuda, vulkan, hip, or cpu)")
+            }
+        };
+        cfg.backend = norm.to_string();
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--device") {
+        cfg.gpu_devices = if v.trim().is_empty() {
+            "0".into()
+        } else {
+            v.trim().to_string()
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--split") {
+        cfg.layer_split = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--threads") {
+        cfg.cpu_threads = if is_clear(&v) {
+            None
+        } else {
+            let n: u32 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid CPU thread count '{v}'"))?;
+            (n > 0).then_some(n)
+        };
         changed = true;
     }
     if let Some(v) = flag(args, "--vram-margin") {
@@ -1091,8 +1192,80 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("Invalid RAM reserve '{v}'"))?;
         changed = true;
     }
+    if let Some(v) = flag(args, "--cache-ram") {
+        cfg.cache_ram_mb =
+            match v.trim().to_ascii_lowercase().as_str() {
+                "default" | "auto" | "clear" => None,
+                "off" | "none" => Some(0),
+                _ => Some(v.parse().map_err(|_| {
+                    anyhow::anyhow!("Invalid --cache-ram '{v}' (MiB, 0, or default)")
+                })?),
+            };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--max-ram") {
+        cfg.max_ram_mb = if is_clear(&v) {
+            None
+        } else {
+            let mb: u64 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid --max-ram '{v}' (MiB or off)"))?;
+            (mb > 0).then_some(mb)
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--gpu-layers") {
+        cfg.llama_gpu_layers = match v.trim().to_ascii_lowercase().as_str() {
+            "all" | "auto" | "default" => None,
+            _ => Some(
+                v.parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid --gpu-layers '{v}' (number or all)"))?,
+            ),
+        };
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--flash-attn") {
+        let norm = match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => "on",
+            "auto" => "auto",
+            "off" | "false" | "0" => "off",
+            other => anyhow::bail!("Invalid --flash-attn '{other}' (use on, auto, or off)"),
+        };
+        cfg.llama_flash_attn = norm.to_string();
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--strata-bin") {
+        cfg.rustingstrata_bin = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--llama-bin") {
+        cfg.llama_server_bin = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--puli-bin") {
+        cfg.llama_puli_bin = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--extra-strata-args") {
+        cfg.extra_strata_args = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--extra-llama-args") {
+        cfg.extra_llama_args = (!is_clear(&v)).then(|| v.trim().to_string());
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--bench-prompt") {
+        cfg.bench_prompt_file = if is_clear(&v) {
+            None
+        } else {
+            let p = launch_file(&v)
+                .ok_or_else(|| anyhow::anyhow!("Benchmark prompt file not found: '{v}'"))?;
+            Some(p)
+        };
+        changed = true;
+    }
     if let Some(v) = flag(args, "--renderer") {
-        cfg.renderer = v;
+        cfg.renderer = gpu::Renderer::from_text(&v).as_str().to_string();
         changed = true;
     }
     if let Some(v) = flag(args, "--models-dir") {
@@ -1125,6 +1298,25 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         cfg.opencode_auto = false;
         changed = true;
     }
+    if let Some(v) = flag(args, "--opencode-config") {
+        cfg.opencode_config_path = (!is_clear(&v)).then(|| {
+            std::path::absolute(&v)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| v.trim().to_string())
+        });
+        changed = true;
+    }
+    if let Some(v) = flag(args, "--opencode-output") {
+        cfg.opencode_output = if is_clear(&v) {
+            None
+        } else {
+            let n: u32 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid --opencode-output '{v}'"))?;
+            (n > 0).then_some(n)
+        };
+        changed = true;
+    }
     if changed {
         cfg.save()?;
     }
@@ -1134,7 +1326,7 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     println!(
         "  topology       {}",
         if hw.has_igpu {
-            "Dual-GPU (iGPU + NVIDIA dGPU)"
+            "Dual-GPU (iGPU + dGPU)"
         } else {
             "Single-GPU desktop"
         }
@@ -1154,23 +1346,73 @@ fn config_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         hw.tier_label()
     );
     println!(
-        "  RAM reserve    {} MiB (of {} MiB total)",
-        cfg.ram_margin_mb, hw.ram_total_mb
+        "  RAM reserve    {} MiB (of {} MiB total{})",
+        cfg.ram_margin_mb,
+        hw.ram_total_mb,
+        cfg.max_ram_mb
+            .map(|m| format!(", max-ram cap {m} MiB"))
+            .unwrap_or_default()
+    );
+    println!(
+        "  cache-ram      {}",
+        cfg.cache_ram_mb
+            .map(|m| format!("{m} MiB"))
+            .unwrap_or_else(|| "engine default".into())
+    );
+    println!("  address        http://{}", cfg.addr);
+    println!("  log file       {}", cfg.log_file);
+    println!(
+        "  compute        backend {} · device {} · split {} · threads {}",
+        cfg.normalized_backend(),
+        cfg.effective_gpu_devices(),
+        cfg.layer_split.as_deref().unwrap_or("auto"),
+        cfg.cpu_threads
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto".into())
+    );
+    println!(
+        "  llama.cpp      gpu-layers {} · flash-attn {}",
+        cfg.effective_llama_gpu_layers(),
+        cfg.effective_flash_attn()
+    );
+    println!("  models dir     {}", cfg.models_dir);
+    println!("  lora dir       {}", cfg.lora_dir);
+    println!(
+        "  binaries       rustingstrata={} · llama-server={} · llama-puli={}",
+        cfg.rustingstrata_cmd(),
+        cfg.llama_server_bin
+            .as_deref()
+            .unwrap_or(server::LLAMA_SERVER_BIN),
+        cfg.llama_puli_bin
+            .as_deref()
+            .unwrap_or(server::LLAMA_PULI_BIN)
+    );
+    if let Some(ref extra) = cfg.extra_strata_args {
+        println!("  strata args    {extra}");
+    }
+    if let Some(ref extra) = cfg.extra_llama_args {
+        println!("  llama args     {extra}");
+    }
+    println!(
+        "  bench prompt   {}",
+        cfg.bench_prompt_file
+            .as_deref()
+            .unwrap_or("built-in realistic prompt")
     );
     println!("  renderer       {}", cfg.renderer);
     println!(
-        "  opencode       {}",
-        if cfg.opencode_auto {
-            "auto (configure on ready, revert on stop)"
-        } else {
-            "manual"
-        }
+        "  opencode       {} · {} · output {}",
+        if cfg.opencode_auto { "auto" } else { "manual" },
+        cfg.opencode_config_path_buf().display(),
+        cfg.opencode_output
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "auto".into())
     );
     println!(
         "  profiles       {} ({})",
         cfg.profiles.len(),
         if cfg.gpu_profile.is_empty() {
-            "legacy default table"
+            "default starter table"
         } else {
             &cfg.gpu_profile
         }
@@ -1850,6 +2092,12 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
             ("power", "--reset" | "--turbo" | "--no-turbo") => continue,
             ("config", "--auto" | "--opencode-auto" | "--no-opencode-auto") => continue,
             ("sync", "--revert") => continue,
+            ("config", "--extra-strata-args" | "--extra-llama-args") => {
+                anyhow::ensure!(
+                    args.next().is_some_and(|v| !v.is_empty()),
+                    "{option} requires a value"
+                );
+            }
             ("gui", "--page" | "-p")
             | (
                 "serve",
@@ -1868,7 +2116,11 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
             | ("power", "--gpu" | "--cpu-watts" | "--cpu-pl2" | "--cpu-mhz" | "--epp")
             | (
                 "config",
-                "--vram-margin" | "--ram-margin" | "--renderer" | "--models-dir" | "--lora-dir",
+                "--addr" | "--log-file" | "--backend" | "--device" | "--split" | "--threads"
+                | "--vram-margin" | "--ram-margin" | "--cache-ram" | "--max-ram" | "--gpu-layers"
+                | "--flash-attn" | "--strata-bin" | "--llama-bin" | "--puli-bin" | "--bench-prompt"
+                | "--renderer" | "--models-dir" | "--lora-dir" | "--opencode-config"
+                | "--opencode-output",
             ) => {
                 anyhow::ensure!(
                     args.next().is_some_and(
@@ -2154,7 +2406,49 @@ mod tests {
         assert!(
             validate_options(
                 "config",
-                &["--models-dir", "/mnt/models", "--lora-dir", "/mnt/loras"].map(String::from)
+                &[
+                    "--addr",
+                    "0.0.0.0:8080",
+                    "--backend",
+                    "vulkan",
+                    "--device",
+                    "0,1",
+                    "--split",
+                    "30,70",
+                    "--threads",
+                    "8",
+                    "--cache-ram",
+                    "4096",
+                    "--max-ram",
+                    "24576",
+                    "--gpu-layers",
+                    "32",
+                    "--flash-attn",
+                    "auto",
+                    "--strata-bin",
+                    "/opt/bin/rustingstrata",
+                    "--llama-bin",
+                    "/opt/bin/llama-server",
+                    "--puli-bin",
+                    "/opt/bin/llama-puli",
+                    "--extra-strata-args",
+                    "--arena --rpc 10.0.0.2:8090",
+                    "--extra-llama-args",
+                    "--mlock --no-mmap",
+                    "--bench-prompt",
+                    "default",
+                    "--renderer",
+                    "amd",
+                    "--opencode-config",
+                    "/tmp/opencode.json",
+                    "--opencode-output",
+                    "16384",
+                    "--models-dir",
+                    "/mnt/models",
+                    "--lora-dir",
+                    "/mnt/loras",
+                ]
+                .map(String::from)
             )
             .is_ok()
         );

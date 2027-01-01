@@ -66,19 +66,38 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
+/// Resolve the executable path for `rustingstrata` from PATH or standard user install directories.
+pub fn rustingstrata_cmd() -> String {
+    if let Some(found) = find_in_path("rustingstrata") {
+        return found;
+    }
+    let home = crate::config::user_home();
+    for rel in [".local/bin/rustingstrata", ".cargo/bin/rustingstrata"] {
+        let candidate = Path::new(&home).join(rel);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    "rustingstrata".to_string()
+}
+
 /// Resolve the executable path for a specific llama.cpp binary name (`llama-server` or `llama-puli`).
 pub fn llama_server_cmd_for_bin(bin: &str) -> String {
     if bin == LLAMA_PULI_BIN {
-        if let Ok(home) = std::env::var("HOME") {
-            let local = Path::new(&home).join(".local/bin").join(LLAMA_PULI_BIN);
-            if local.is_file() {
-                return local.to_string_lossy().to_string();
-            }
+        let home = crate::config::user_home();
+        let local = Path::new(&home).join(".local/bin").join(LLAMA_PULI_BIN);
+        if local.is_file() {
+            return local.to_string_lossy().to_string();
         }
         return find_in_path(LLAMA_PULI_BIN).unwrap_or_else(|| LLAMA_PULI_BIN.to_string());
     }
     if let Some(found) = find_in_path(bin) {
         return found;
+    }
+    let home = crate::config::user_home();
+    let local = Path::new(&home).join(".local/bin").join(bin);
+    if local.is_file() {
+        return local.to_string_lossy().to_string();
     }
     let system = Path::new("/usr/bin").join(bin);
     if system.is_file() {
@@ -234,6 +253,10 @@ pub fn llama_server_args(
     };
     let (batch, ubatch) = llama_batch_sizes(profile);
     let ctx = profile.ctx.max(512);
+    let ngl = cfg.effective_llama_gpu_layers();
+    let flash_attn = cfg.effective_flash_attn();
+    let backend = cfg.normalized_backend();
+    let gpu_devices = cfg.effective_gpu_devices();
     let mut args = vec![
         "--host".into(),
         host,
@@ -242,11 +265,11 @@ pub fn llama_server_args(
         "--ctx-size".into(),
         ctx.to_string(),
         "--n-gpu-layers".into(),
-        "999".into(),
+        ngl.to_string(),
         "--fit".into(),
         "off".into(),
         "--flash-attn".into(),
-        "on".into(),
+        flash_attn.into(),
         "--cache-type-k".into(),
         k_type.into(),
         "--cache-type-v".into(),
@@ -263,6 +286,37 @@ pub fn llama_server_args(
         "--parallel".into(),
         profile.parallel.unwrap_or(1).max(1).to_string(),
     ];
+    if backend == "cpu" {
+        args.push("--device".into());
+        args.push("none".into());
+    } else {
+        if gpu_devices.chars().any(|c| c.is_ascii_alphabetic()) {
+            args.push("--device".into());
+            args.push(gpu_devices);
+        } else if let Ok(idx) = gpu_devices.parse::<u32>()
+            && idx > 0
+        {
+            args.push("--main-gpu".into());
+            args.push(idx.to_string());
+            if cfg.layer_split.is_none() {
+                args.push("--split-mode".into());
+                args.push("none".into());
+            }
+        }
+        if let Some(split) = cfg
+            .layer_split
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--tensor-split".into());
+            args.push(split.to_string());
+        }
+    }
+    if let Some(threads) = cfg.cpu_threads.filter(|&n| n > 0) {
+        args.push("--threads".into());
+        args.push(threads.to_string());
+    }
     if use_swa_full {
         args.push("--swa-full".into());
     }
@@ -304,7 +358,7 @@ pub fn llama_server_args(
         args.push("--spec-draft-model".into());
         args.push(draft_path);
         args.push("--spec-draft-ngl".into());
-        args.push("999".into());
+        args.push(ngl.to_string());
         args.push("--spec-draft-n-max".into());
         args.push(n_max.to_string());
         if draft_is_dspark {
@@ -369,39 +423,59 @@ pub fn llama_server_args(
         args.push("--dry-multiplier".into());
         args.push(SamplingConfig::format_f64(v));
     }
+    if let Some(extra) = cfg
+        .extra_llama_args
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend(crate::config::parse_shell_args(extra));
+    }
     Ok(args)
 }
 
-/// Start the server in its own session so it survives the window closing and
-/// does not get the terminal's Ctrl-C. Its output goes to the log file.
-///
-/// `vision` loads the projector, so the server can read a picture. The
-/// encoder is kept on the CPU: the card has no room for it, and the
-/// system RAM has plenty. The flag is always given, because the server
-/// would otherwise pick up a projector file next to the model on its own
-/// and take the VRAM it needs for the context.
 /// Build the engine-tuning arguments shared by `rustingstrata serve` and `rustingstrata bench`.
 pub fn engine_args(cfg: &Config, profile: &Profile) -> Vec<String> {
-    let mut args = vec![
-        "--backend".to_string(),
-        "cuda".to_string(),
-        "--device".to_string(),
-        "0".to_string(),
-        "--gpu".to_string(),
-        "--ctx".to_string(),
-        profile.ctx.to_string(),
-        "--chunk".to_string(),
-        profile.chunk.to_string(),
-    ];
+    let mut args = Vec::new();
+    let backend = cfg.normalized_backend();
+    if backend != "cpu" {
+        if backend != "auto" {
+            args.push("--backend".to_string());
+            args.push(backend.to_string());
+        }
+        args.push("--device".to_string());
+        args.push(cfg.effective_gpu_devices());
+        if let Some(split) = cfg
+            .layer_split
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--split".to_string());
+            args.push(split.to_string());
+        }
+        args.push("--gpu".to_string());
+    }
+    args.push("--ctx".to_string());
+    args.push(profile.ctx.to_string());
+    args.push("--chunk".to_string());
+    args.push(profile.chunk.to_string());
+    if let Some(threads) = cfg.cpu_threads.filter(|&n| n > 0) {
+        args.push("--threads".to_string());
+        args.push(threads.to_string());
+    }
     for flag in profile.kv_flags() {
         args.push(flag);
     }
     let vram_margin = cfg.effective_vram_margin(profile);
-    if vram_margin > 0 {
+    if vram_margin > 0 && backend != "cpu" {
         args.push("--vram-margin".to_string());
         args.push(vram_margin.to_string());
     }
-    if cfg.ram_margin_mb > 0 {
+    if let Some(max_ram) = cfg.max_ram_mb.filter(|&n| n > 0) {
+        args.push("--max-ram".to_string());
+        args.push(max_ram.to_string());
+    } else if cfg.ram_margin_mb > 0 {
         args.push("--ram-margin".to_string());
         args.push(cfg.ram_margin_mb.to_string());
     }
@@ -452,6 +526,14 @@ pub fn engine_args(cfg: &Config, profile: &Profile) -> Vec<String> {
         // to be told to leave it out
         args.push("--mtp".to_string());
         args.push("0".to_string());
+    }
+    if let Some(extra) = cfg
+        .extra_strata_args
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.extend(crate::config::parse_shell_args(extra));
     }
     args
 }
@@ -530,11 +612,13 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
     if engine == Engine::LlamaServer {
         let bin = cfg.llama_server_cmd_for(Path::new(&model_path));
         let label = cfg.engine_label_for_model(Path::new(&model_path));
-        let devices = llama_gpu_devices(&bin);
-        anyhow::ensure!(
-            !devices.is_empty(),
-            "{label} has no GPU backend installed (install ggml-cuda)"
-        );
+        if cfg.effective_llama_gpu_layers() > 0 {
+            let devices = llama_gpu_devices(&bin);
+            anyhow::ensure!(
+                !devices.is_empty(),
+                "{label} has no GPU backend detected (install a GPU backend or set backend to CPU in Settings)"
+            );
+        }
         let args = llama_server_args(cfg, profile, vision, None)?;
         cmd.arg(&bin)
             .arg("--model")
@@ -550,7 +634,7 @@ pub fn start(cfg: &Config, profile: &Profile, vision: bool) -> Result<u32> {
         clear_proxy(&mut cmd);
         return spawn_detached(cmd, label);
     }
-    cmd.arg("rustingstrata")
+    cmd.arg(cfg.rustingstrata_cmd())
         .arg("serve")
         .arg("--model")
         // a split model is given by its first shard: the server finds the
@@ -658,7 +742,7 @@ fn spawn_detached(mut cmd: Command, label: &str) -> Result<u32> {
 /// replacement server that started while the old one was unloading.
 pub fn stop_pid(pid: u32) -> Result<()> {
     for (signal, attempts, ms) in [("-TERM", 30, 500), ("-KILL", 40, 250)] {
-        if !crate::sys::server_pids().contains(&pid) {
+        if !crate::sys::is_pid_running(pid) {
             return Ok(());
         }
         let status = Command::new("kill")
@@ -666,12 +750,12 @@ pub fn stop_pid(pid: u32) -> Result<()> {
             .arg(pid.to_string())
             .status()?;
         anyhow::ensure!(
-            status.success() || !crate::sys::server_pids().contains(&pid),
+            status.success() || !crate::sys::is_pid_running(pid),
             "Failed to send {signal} to PID {pid}"
         );
         for _ in 0..attempts {
             std::thread::sleep(std::time::Duration::from_millis(ms));
-            if !crate::sys::server_pids().contains(&pid) {
+            if !crate::sys::is_pid_running(pid) {
                 return Ok(());
             }
         }
@@ -681,6 +765,14 @@ pub fn stop_pid(pid: u32) -> Result<()> {
 
 pub fn stop() -> Result<bool> {
     let pids = crate::sys::server_pids();
+    for &pid in &pids {
+        stop_pid(pid)?;
+    }
+    Ok(!pids.is_empty())
+}
+
+pub fn stop_for(cfg: &Config) -> Result<bool> {
+    let pids = crate::sys::server_pids_for(cfg);
     for &pid in &pids {
         stop_pid(pid)?;
     }
@@ -1013,5 +1105,77 @@ mod tests {
         assert!(args.iter().any(|a| a == "--jinja"));
         assert!(args.iter().any(|a| a == "--slots"));
         assert!(args.iter().any(|a| a == "--metrics"));
+    }
+
+    #[test]
+    fn engine_and_llama_args_honor_general_hardware_and_extra_settings() {
+        let profile = Profile {
+            name: "32K".into(),
+            ctx: 32768,
+            kv: "q4".into(),
+            chunk: 512,
+            ..Profile::default()
+        };
+
+        // RustingStrata Vulkan multi-GPU with split, threads, max-ram, and extra args
+        let cfg = Config {
+            backend: "vulkan".into(),
+            gpu_devices: "0,1".into(),
+            layer_split: Some("30,70".into()),
+            cpu_threads: Some(8),
+            max_ram_mb: Some(24576),
+            extra_strata_args: Some("--arena --rpc 10.0.0.5:8090".into()),
+            mtp: false,
+            ..Config::default()
+        };
+        let args = engine_args(&cfg, &profile);
+        let has_pair =
+            |list: &[String], k: &str, v: &str| list.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair(&args, "--backend", "vulkan"));
+        assert!(has_pair(&args, "--device", "0,1"));
+        assert!(has_pair(&args, "--split", "30,70"));
+        assert!(has_pair(&args, "--threads", "8"));
+        assert!(has_pair(&args, "--max-ram", "24576"));
+        assert!(args.iter().any(|a| a == "--gpu"));
+        assert!(args.iter().any(|a| a == "--arena"));
+        assert!(has_pair(&args, "--rpc", "10.0.0.5:8090"));
+
+        // RustingStrata CPU mode omits GPU/backend/device/split/vram-margin flags
+        let cpu_cfg = Config {
+            backend: "cpu".into(),
+            vram_margin_mb: 2048,
+            mtp: false,
+            ..Config::default()
+        };
+        let cpu_args = engine_args(&cpu_cfg, &profile);
+        assert!(!cpu_args.iter().any(|a| a == "--gpu"));
+        assert!(!cpu_args.iter().any(|a| a == "--backend"));
+        assert!(!cpu_args.iter().any(|a| a == "--device"));
+        assert!(!cpu_args.iter().any(|a| a == "--vram-margin"));
+
+        // llama-server CPU mode sets --n-gpu-layers 0 and --device none
+        let llama_cpu = llama_server_args(&cpu_cfg, &profile, false, None).unwrap();
+        assert!(has_pair(&llama_cpu, "--n-gpu-layers", "0"));
+        assert!(has_pair(&llama_cpu, "--device", "none"));
+
+        // llama-server custom Vulkan device, partial GPU layers, flash-attn auto, tensor-split, threads, extra args
+        let llama_custom_cfg = Config {
+            backend: "vulkan".into(),
+            gpu_devices: "Vulkan0,Vulkan1".into(),
+            layer_split: Some("50,50".into()),
+            cpu_threads: Some(10),
+            llama_gpu_layers: Some(28),
+            llama_flash_attn: "auto".into(),
+            extra_llama_args: Some("--mlock --no-mmap".into()),
+            ..Config::default()
+        };
+        let llama_custom = llama_server_args(&llama_custom_cfg, &profile, false, None).unwrap();
+        assert!(has_pair(&llama_custom, "--n-gpu-layers", "28"));
+        assert!(has_pair(&llama_custom, "--flash-attn", "auto"));
+        assert!(has_pair(&llama_custom, "--device", "Vulkan0,Vulkan1"));
+        assert!(has_pair(&llama_custom, "--tensor-split", "50,50"));
+        assert!(has_pair(&llama_custom, "--threads", "10"));
+        assert!(llama_custom.iter().any(|a| a == "--mlock"));
+        assert!(llama_custom.iter().any(|a| a == "--no-mmap"));
     }
 }

@@ -252,9 +252,9 @@ impl SysInfo {
         let mut info = SysInfo::default();
 
         // ---- the server ----------------------------------------------------
-        if let Some(pid) = server_pid() {
+        if let Some(pid) = server_pid_for(cfg) {
             let cmdline = cmdline_of(pid);
-            let (engine, binary) = engine_of(pid, &cmdline);
+            let (engine, binary) = engine_of(pid, &cmdline, cfg);
             let is_llama = engine == crate::server::Engine::LlamaServer;
             let ctx = flag_value(&cmdline, if is_llama { "--ctx-size" } else { "--ctx" })
                 .or_else(|| is_llama.then(|| flag_value(&cmdline, "-c")).flatten())
@@ -498,24 +498,44 @@ impl SysInfo {
             info.vram_used = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             info.vram_total = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
         }
-        let clients =
-            nvidia_smi("--query-compute-apps=process_name,used_memory --format=csv,noheader");
-        for line in clients.lines() {
-            let mut parts = line.split(',').map(|s| s.trim());
-            if let (Some(name), Some(mem)) = (parts.next(), parts.next()) {
-                info.vram_clients.push((name.to_string(), mem.to_string()));
+        if info.vram_total > 0 {
+            let clients =
+                nvidia_smi("--query-compute-apps=process_name,used_memory --format=csv,noheader");
+            for line in clients.lines() {
+                let mut parts = line.split(',').map(|s| s.trim());
+                if let (Some(name), Some(mem)) = (parts.next(), parts.next()) {
+                    info.vram_clients.push((name.to_string(), mem.to_string()));
+                }
             }
+            // what the driver keeps for itself is not ours to use
+            let gpu_detail = nvidia_smi("-q");
+            let (reserved, attached) = card_display(&gpu_detail);
+            info.vram_reserved = reserved;
+            info.display_attached = attached;
+            // nvidia-smi is setuid-root, so its process table shows the graphics
+            // clients too - that is how we see the compositor on the dGPU.
+            info.kwin_on_dgpu = nvidia_smi("")
+                .lines()
+                .any(|l| l.contains("kwin") && l.contains('|'));
+            let pcie = nvidia_smi(
+                "--query-gpu=pcie.link.gen.max,pcie.link.width.max,pcie.link.width.current,pcie.link.gen.current --format=csv,noheader",
+            );
+            let mut p = pcie.split(',').map(|s| s.trim());
+            info.pcie_gen = p.next().unwrap_or("?").to_string();
+            info.pcie_width_max = p.next().unwrap_or("?").to_string();
+            info.pcie_width = p.next().unwrap_or("?").to_string();
+            info.pcie_gen_now = p.next().unwrap_or("?").to_string();
+            info.pcie_gen_capable = pcie_link_capability(&gpu_detail);
+            let util = nvidia_smi("--query-gpu=utilization.gpu --format=csv,noheader,nounits");
+            info.gpu_util = util.trim().parse().unwrap_or(0);
+        } else if let Some(drm) = probe_drm_gpu() {
+            if info.gpu_name.is_empty() {
+                info.gpu_name = drm.name;
+            }
+            info.vram_total = drm.vram_total_mib;
+            info.vram_used = drm.vram_used_mib;
+            info.gpu_util = drm.gpu_util;
         }
-        // what the driver keeps for itself is not ours to use
-        let gpu_detail = nvidia_smi("-q");
-        let (reserved, attached) = card_display(&gpu_detail);
-        info.vram_reserved = reserved;
-        info.display_attached = attached;
-        // nvidia-smi is setuid-root, so its process table shows the graphics
-        // clients too - that is how we see the compositor on the dGPU.
-        info.kwin_on_dgpu = nvidia_smi("")
-            .lines()
-            .any(|l| l.contains("kwin") && l.contains('|'));
 
         // ---- ram -----------------------------------------------------------
         let mem = sh("free -b | awk '/^Mem:/ {print $2, $3, $4, $6, $7}'");
@@ -584,21 +604,6 @@ impl SysInfo {
         // ---- the machine ---------------------------------------------------
         let sw = sh("free -b | awk '/^Swap:/ {print $3}'");
         info.swap_used = sw.trim().parse().unwrap_or(0);
-        // the card drops its link to gen 1 when it is idle, so the headline
-        // number is what the card can do and the current one is kept apart
-        let pcie = nvidia_smi(
-            "--query-gpu=pcie.link.gen.max,pcie.link.width.max,pcie.link.width.current,pcie.link.gen.current --format=csv,noheader",
-        );
-        let mut p = pcie.split(',').map(|s| s.trim());
-        info.pcie_gen = p.next().unwrap_or("?").to_string();
-        info.pcie_width_max = p.next().unwrap_or("?").to_string();
-        info.pcie_width = p.next().unwrap_or("?").to_string();
-        info.pcie_gen_now = p.next().unwrap_or("?").to_string();
-        // what the card and the host say they could do, which is more than
-        // the driver admits to in the quick answer
-        info.pcie_gen_capable = pcie_link_capability(&gpu_detail);
-        let util = nvidia_smi("--query-gpu=utilization.gpu --format=csv,noheader,nounits");
-        info.gpu_util = util.trim().parse().unwrap_or(0);
         info.cpu = sh("lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1");
         info.cores = sh("nproc | tr -d ' '");
         info.kernel = sh("uname -r");
@@ -707,30 +712,107 @@ fn has_cmdline_flag(cmdline: &str, flag: &str) -> bool {
     cmdline.split('\0').any(|arg| arg == flag)
 }
 
-/// Detect whether the machine has a non-NVIDIA integrated GPU (Intel or AMD)
-/// alongside the NVIDIA card.
-pub fn has_igpu() -> bool {
-    if std::path::Path::new(crate::gpu::INTEL_ICD).exists() {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
-        return false;
-    };
+struct DrmGpuInfo {
+    name: String,
+    vram_total_mib: u64,
+    vram_used_mib: u64,
+    gpu_util: u32,
+}
+
+/// Probe non-NVIDIA GPUs (AMD `amdgpu` and Intel `xe`/`i915` DRM cards) via Linux sysfs.
+fn probe_drm_gpu() -> Option<DrmGpuInfo> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut best: Option<DrmGpuInfo> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("card") || name.contains('-') {
             continue;
         }
-        let vendor = std::fs::read_to_string(entry.path().join("device/vendor"))
+        let dev = entry.path().join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor"))
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        if vendor == "0x8086" || vendor == "0x1002" {
-            return true;
+        let total_bytes = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let used_bytes = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if total_bytes == 0 && vendor != "0x1002" && vendor != "0x8086" {
+            continue;
+        }
+        let vram_total_mib = total_bytes / (1024 * 1024);
+        let vram_used_mib = used_bytes / (1024 * 1024);
+        let gpu_util = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let gpu_name = std::fs::read_to_string(dev.join("product_name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let uevent = std::fs::read_to_string(dev.join("uevent")).ok()?;
+                let slot = uevent
+                    .lines()
+                    .find_map(|l| l.strip_prefix("PCI_SLOT_NAME="))?;
+                let out = Command::new("lspci").args(["-s", slot]).output().ok()?;
+                let line = String::from_utf8_lossy(&out.stdout);
+                line.split_once(": ")
+                    .map(|(_, desc)| desc.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| match vendor.as_str() {
+                "0x1002" => "AMD Radeon GPU".to_string(),
+                "0x8086" => "Intel GPU".to_string(),
+                _ => "Linux DRM GPU".to_string(),
+            });
+        let candidate = DrmGpuInfo {
+            name: gpu_name,
+            vram_total_mib,
+            vram_used_mib,
+            gpu_util,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|b| candidate.vram_total_mib > b.vram_total_mib)
+        {
+            best = Some(candidate);
         }
     }
-    false
+    best
+}
+
+/// Detect whether the machine has a dual-GPU topology (an integrated Intel/AMD
+/// GPU alongside a discrete GPU) rather than a single-GPU desktop.
+pub fn has_igpu() -> bool {
+    let mut vendors: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let vendor = std::fs::read_to_string(entry.path().join("device/vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if !vendor.is_empty() {
+                vendors.push(vendor);
+            }
+        }
+    }
+    if vendors.len() >= 2 {
+        return vendors.iter().any(|v| v == "0x8086" || v == "0x1002");
+    }
+    // Single DRM card: only treat as dual-GPU if an NVIDIA GPU is present alongside an Intel ICD.
+    let has_nvidia = vendors.iter().any(|v| v == "0x10de");
+    has_nvidia && crate::gpu::has_icd(crate::gpu::Renderer::Intel)
 }
 
 /// Parse the active desktop OpenGL renderer from `glxinfo -B` (handles both
@@ -793,31 +875,58 @@ pub fn server_pid() -> Option<u32> {
     server_pids().first().copied()
 }
 
+pub fn server_pid_for(cfg: &Config) -> Option<u32> {
+    server_pids_for(cfg).first().copied()
+}
+
 /// Every serving backend process (`rustingstrata serve`, `llama-server`, or `llama-puli`).
 ///
 /// Only the servers are counted: rustingstrata also has other commands,
 /// and a calibration or a benchmark running is not a server.
 pub fn server_pids() -> Vec<u32> {
+    server_pids_with(&[])
+}
+
+/// Every serving backend process, also checking any custom binary names from `cfg`.
+pub fn server_pids_for(cfg: &Config) -> Vec<u32> {
+    let extra = cfg.custom_server_bins();
+    server_pids_with(&extra)
+}
+
+fn server_pids_with(extra_bins: &[String]) -> Vec<u32> {
     let mut pids = Vec::new();
-    if let Ok(out) = Command::new("pgrep").args(["-x", "rustingstrata"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let Ok(pid) = line.trim().parse::<u32>() else {
-                continue;
-            };
-            if is_zombie(pid) {
-                continue;
+    let mut strata_names = vec!["rustingstrata".to_string()];
+    let mut llama_names = vec![
+        crate::server::LLAMA_SERVER_BIN.to_string(),
+        crate::server::LLAMA_PULI_BIN.to_string(),
+    ];
+    for name in extra_bins {
+        if name.contains("strata") {
+            if !strata_names.contains(name) {
+                strata_names.push(name.clone());
             }
-            if cmdline_of(pid).split('\0').nth(1) != Some("serve") {
-                continue;
-            }
-            pids.push(pid);
+        } else if !llama_names.contains(name) {
+            llama_names.push(name.clone());
         }
     }
-    for bin in [
-        crate::server::LLAMA_SERVER_BIN,
-        crate::server::LLAMA_PULI_BIN,
-    ] {
+    for bin in &strata_names {
+        if let Ok(out) = Command::new("pgrep").args(["-x", bin]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let Ok(pid) = line.trim().parse::<u32>() else {
+                    continue;
+                };
+                if is_zombie(pid) || pids.contains(&pid) {
+                    continue;
+                }
+                if cmdline_of(pid).split('\0').nth(1) != Some("serve") {
+                    continue;
+                }
+                pids.push(pid);
+            }
+        }
+    }
+    for bin in &llama_names {
         if let Ok(out) = Command::new("pgrep").args(["-x", bin]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
@@ -833,17 +942,31 @@ pub fn server_pids() -> Vec<u32> {
     pids
 }
 
-fn engine_of(pid: u32, cmdline: &str) -> (crate::server::Engine, String) {
+fn engine_of(pid: u32, cmdline: &str, cfg: &Config) -> (crate::server::Engine, String) {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
     let comm = comm.trim();
     let argv0 = cmdline.split('\0').next().unwrap_or_default();
-    if comm == crate::server::LLAMA_PULI_BIN || argv0.ends_with(crate::server::LLAMA_PULI_BIN) {
+    let puli_custom = cfg
+        .llama_puli_bin
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str());
+    let llama_custom = cfg
+        .llama_server_bin
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str());
+    if comm == crate::server::LLAMA_PULI_BIN
+        || argv0.ends_with(crate::server::LLAMA_PULI_BIN)
+        || puli_custom.is_some_and(|c| comm == c || argv0.ends_with(c))
+    {
         (
             crate::server::Engine::LlamaServer,
             crate::server::LLAMA_PULI_BIN.to_string(),
         )
     } else if comm == crate::server::LLAMA_SERVER_BIN
         || argv0.ends_with(crate::server::LLAMA_SERVER_BIN)
+        || llama_custom.is_some_and(|c| comm == c || argv0.ends_with(c))
     {
         (
             crate::server::Engine::LlamaServer,
@@ -975,19 +1098,35 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     }
 
     let gpu = info.gpu_name.as_str();
+    let backend = cfg.normalized_backend();
     let mut detail = format!("{} MiB free", info.vram_free());
     for (name, mem) in &info.vram_clients {
         detail.push_str(&format!(" · {name} {mem}"));
     }
     let shared_desktop = !info.has_igpu || !cfg.renderer.eq_ignore_ascii_case("intel");
     let (gpu_state, gpu_extra) = if info.vram_total == 0 {
-        (CheckState::Fail, None)
+        if backend == "cpu" {
+            (
+                CheckState::Pass,
+                Some("Running in CPU mode (configured in Settings)".into()),
+            )
+        } else {
+            (
+                CheckState::Warn,
+                Some(
+                    "No discrete VRAM detected — use CPU backend in Settings if this PC has no GPU"
+                        .into(),
+                ),
+            )
+        }
     } else if info.kwin_on_dgpu && !shared_desktop {
         (CheckState::Warn, Some("KWin is using GPU memory".into()))
     } else if info.kwin_on_dgpu && cfg.vram_margin_mb < 1024 {
         (
             CheckState::Warn,
-            Some("Desktop shares this GPU · Set Desktop VRAM reserve ≥ 1,024 MiB in Tune".into()),
+            Some(
+                "Desktop shares this GPU · Set Desktop VRAM reserve ≥ 1,024 MiB in Settings".into(),
+            ),
         )
     } else if info.kwin_on_dgpu {
         (
@@ -1001,10 +1140,18 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         (CheckState::Pass, None)
     };
     out.push(check(
-        if gpu.is_empty() { "NVIDIA GPU" } else { gpu },
+        if gpu.is_empty() {
+            if backend == "cpu" { "Compute" } else { "GPU" }
+        } else {
+            gpu
+        },
         gpu_state,
         if info.vram_total == 0 {
-            "No memory data from nvidia-smi".into()
+            if backend == "cpu" {
+                format!("CPU ({} cores)", info.cores)
+            } else {
+                "No discrete GPU VRAM detected".into()
+            }
         } else {
             detail
         },
@@ -1112,7 +1259,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     if engine == crate::server::Engine::LlamaServer {
         let bin = cfg.llama_server_cmd_for(std::path::Path::new(&first_model));
         let label = cfg.engine_label_for_model(std::path::Path::new(&first_model));
-        let bin_exists = std::path::Path::new(&bin).is_file() || which(label).is_some();
+        let bin_exists = std::path::Path::new(&bin).is_file() || which(&bin).is_some();
         let version = if bin_exists {
             Command::new(&bin)
                 .arg("--version")
@@ -1131,6 +1278,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         } else {
             String::new()
         };
+        let need_gpu = cfg.effective_llama_gpu_layers() > 0;
         let devices = if bin_exists {
             crate::server::llama_gpu_devices(&bin)
         } else {
@@ -1138,7 +1286,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         };
         out.push(check(
             "Engine",
-            if !bin_exists || devices.is_empty() {
+            if !bin_exists || (need_gpu && devices.is_empty()) {
                 CheckState::Fail
             } else {
                 CheckState::Pass
@@ -1152,34 +1300,67 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             },
             if !bin_exists {
                 Some(if label == crate::server::LLAMA_PULI_BIN {
-                    "TQ1_G requires the patched llama-puli binary".into()
+                    "TQ1_G requires the patched llama-puli binary (or set path in Settings)".into()
                 } else {
-                    "Install llama-cpp and ggml-cuda".into()
+                    "Install llama.cpp or set the binary path in Settings".into()
                 })
-            } else if devices.is_empty() {
-                Some("No GPU backend detected — install ggml-cuda".into())
+            } else if need_gpu && devices.is_empty() {
+                Some(
+                    "No GPU backend detected — install CUDA/Vulkan/ROCm backend or switch backend to CPU in Settings"
+                        .into(),
+                )
+            } else if !need_gpu {
+                Some("CPU mode (--n-gpu-layers 0)".into())
             } else {
                 Some(devices.join(" · "))
             },
         ));
     } else {
-        let version = sh("rustingstrata --version 2>/dev/null");
-        let nvcc = std::path::Path::new("/opt/cuda/bin/nvcc").exists() || which("nvcc").is_some();
-        let toolkit = nvrc_ok(nvcc);
-        out.push(check(
-            "CUDA",
-            if version.is_empty() || gpu.is_empty() || !toolkit {
-                CheckState::Fail
-            } else {
-                CheckState::Pass
-            },
-            if version.is_empty() {
-                "RustingStrata unavailable".into()
-            } else {
+        let strata_bin = cfg.rustingstrata_cmd();
+        let version = Command::new(&strata_bin)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let needs_cuda =
+            backend == "cuda" || (backend == "auto" && gpu.to_ascii_lowercase().contains("nvidia"));
+        if needs_cuda {
+            let toolkit = has_cuda_toolkit();
+            out.push(check(
+                "Engine · CUDA",
+                if version.is_empty() || gpu.is_empty() || !toolkit {
+                    CheckState::Fail
+                } else {
+                    CheckState::Pass
+                },
+                if version.is_empty() {
+                    format!("rustingstrata not found ({strata_bin})")
+                } else {
+                    version
+                },
+                (!toolkit)
+                    .then(|| "CUDA toolkit / NVRTC not found (switch to Vulkan/CPU in Settings if not using CUDA)".into()),
+            ));
+        } else {
+            out.push(check(
+                "Engine",
+                if version.is_empty() {
+                    CheckState::Fail
+                } else {
+                    CheckState::Pass
+                },
+                if version.is_empty() {
+                    format!("rustingstrata not found ({strata_bin})")
+                } else {
+                    format!("{version} · backend {backend}")
+                },
                 version
-            },
-            (!toolkit).then(|| "CUDA toolkit missing. RustingStrata needs NVRTC.".into()),
-        ));
+                    .is_empty()
+                    .then(|| "Install rustingstrata or set its path in Settings".into()),
+            ));
+        }
     }
 
     let model_ok = std::path::Path::new(&model_path).is_file();
@@ -1277,7 +1458,8 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     ));
 
     // 7 - opencode has to talk to this server
-    let opencode = format!("{}/.config/opencode/opencode.json", home());
+    let opencode_custom = cfg.opencode_config_path.as_deref();
+    let opencode = cfg.opencode_config_path_buf().to_string_lossy().to_string();
     let mut base_url = String::new();
     let mut model = String::new();
     let mut model_ids: Vec<String> = Vec::new();
@@ -1316,7 +1498,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let server_running = info.server.is_some() || stats.is_some();
     let server_ready = stats.as_ref().is_some_and(|s| s.is_ready());
     let backup_active = crate::opencode::has_backup();
-    let active_model = crate::opencode::active_model();
+    let active_model = crate::opencode::active_model_with(opencode_custom);
     let model_detail = format!(
         "{model}{}",
         if effort.is_empty() {
@@ -1429,7 +1611,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
 
     if check_opencode_limits {
         // 8 - opencode has to allow the context the server runs with
-        let limit = crate::opencode::context_limit();
+        let limit = crate::opencode::context_limit_with(opencode_custom);
         let running_ctx = info.server.as_ref().and_then(|s| s.ctx);
         match (limit, running_ctx) {
             (Some(limit), Some(ctx)) if limit != ctx as u64 => {
@@ -1467,7 +1649,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             .as_ref()
             .map(|s| s.vision)
             .unwrap_or_else(|| cfg.vision && cfg.profile_mmproj_model(&serve).is_some());
-        let told = crate::opencode::takes_images();
+        let told = crate::opencode::takes_images_with(opencode_custom);
         match (running_vision, told) {
             (false, false) => out.push(check(
                 "OpenCode images",
@@ -1499,7 +1681,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         // call. opencode sends this limit as max_tokens, and the reasoning
         // tokens come out of the same budget, so a cap that is too small cuts
         // a tool call in the middle of its arguments and the call is lost.
-        let output = crate::opencode::output_limit();
+        let output = crate::opencode::output_limit_with(opencode_custom);
         let running_profile = info
             .server
             .as_ref()
@@ -1671,7 +1853,7 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
             CheckState::Pass
         },
         if cfg.gpu_profile.is_empty() {
-            format!("{} profiles · Default RTX 3050 table", cfg.profiles.len())
+            format!("{} profiles · Default starter table", cfg.profiles.len())
         } else {
             format!(
                 "{} profiles for {} · {} benchmarked",
@@ -1718,11 +1900,40 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
 
 /// The home directory of the user we run as.
 fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/home/ed".to_string())
+    crate::config::user_home()
 }
 
-fn nvrc_ok(nvcc_present: bool) -> bool {
-    nvcc_present || std::path::Path::new("/etc/ld.so.conf.d/cuda.conf").exists()
+fn has_cuda_toolkit() -> bool {
+    if which("nvcc").is_some()
+        || std::path::Path::new("/opt/cuda/bin/nvcc").exists()
+        || std::path::Path::new("/usr/local/cuda/bin/nvcc").exists()
+        || std::path::Path::new("/etc/ld.so.conf.d/cuda.conf").exists()
+    {
+        return true;
+    }
+    if let Ok(cuda_home) = std::env::var("CUDA_HOME")
+        && std::path::Path::new(&cuda_home).join("bin/nvcc").exists()
+    {
+        return true;
+    }
+    for dir in [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/local/cuda/lib64",
+        "/opt/cuda/lib64",
+    ] {
+        if let Ok(entries) = std::fs::read_dir(dir)
+            && entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("libnvrtc.so"))
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn which(bin: &str) -> Option<String> {

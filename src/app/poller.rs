@@ -1,8 +1,8 @@
 //! Poll server telemetry independently of GPU probes and server shutdown.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -32,8 +32,10 @@ pub enum Work {
 
 pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<Work>> {
     let (work, rx) = mpsc::channel();
+    let shared_target = Arc::new(Mutex::new((config.addr.clone(), config.log_file.clone())));
     let mut machine = config.clone();
     let results = tx.clone();
+    let machine_target = Arc::clone(&shared_target);
     std::thread::Builder::new()
         .name("brain-machine".into())
         .spawn(move || {
@@ -47,6 +49,9 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
                 }
                 let found = match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(Work::Refresh(config)) => {
+                        if let Ok(mut target) = machine_target.lock() {
+                            *target = (config.addr.clone(), config.log_file.clone());
+                        }
                         machine = *config;
                         continue;
                     }
@@ -74,7 +79,11 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
             let mut log = Reader::default();
             while !tx.is_closed() {
                 let start = Instant::now();
-                let update = log.poll(&config.log_file);
+                let (addr, log_file) = shared_target
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| (config.addr.clone(), config.log_file.clone()));
+                let update = log.poll(&log_file);
                 if (update.reset || !update.lines.is_empty())
                     && tx.send_blocking(Found::Log(update)).is_err()
                 {
@@ -82,7 +91,7 @@ pub fn start(config: Config, tx: Sender<Found>) -> anyhow::Result<mpsc::Sender<W
                 }
                 let mut stats = client
                     .as_ref()
-                    .and_then(|client| crate::stats::fetch_with(client, &config.addr));
+                    .and_then(|client| crate::stats::fetch_with(client, &addr));
                 if let Some(st) = stats.as_mut() {
                     log.apply_llama_stats(st);
                 }

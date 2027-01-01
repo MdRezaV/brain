@@ -422,7 +422,7 @@ impl TuneHistoryEntry {
 }
 
 fn tune_history_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ed".to_string());
+    let home = crate::config::user_home();
     PathBuf::from(format!("{home}/.local/state/brain/tune-history.json"))
 }
 
@@ -1794,12 +1794,12 @@ where
     );
 
     // Stop any running server holding GPU VRAM before benchmarking.
-    if let Some(pid) = crate::sys::server_pid() {
+    if let Some(pid) = crate::sys::server_pid_for(&cfg) {
         emit(TuneEvent::Log(format!(
             "Stopping running server (PID {pid}) to free GPU VRAM for benchmarking…"
         )));
         crate::server::stop_pid(pid)?;
-        match crate::opencode::revert() {
+        match crate::opencode::revert_with(cfg.opencode_config_path.as_deref()) {
             Ok(true) => {
                 crate::opencode::reload_async();
                 emit(TuneEvent::Log(
@@ -4787,15 +4787,27 @@ where
     };
     let margin = cfg.effective_vram_margin(&active);
 
-    let mut cmd = Command::new("rustingstrata");
-    cmd.arg("calibrate")
-        .arg("--model")
-        .arg(&first)
-        .arg("--backend")
-        .arg("cuda")
-        .arg("--device")
-        .arg("0")
-        .arg("--ctx")
+    let mut cmd = Command::new(cfg.rustingstrata_cmd());
+    cmd.arg("calibrate").arg("--model").arg(&first);
+    let backend = cfg.normalized_backend();
+    if backend != "cpu" {
+        if backend != "auto" {
+            cmd.arg("--backend").arg(backend);
+        }
+        cmd.arg("--device").arg(cfg.effective_gpu_devices());
+        if let Some(split) = cfg
+            .layer_split
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--split").arg(split);
+        }
+    }
+    if let Some(threads) = cfg.cpu_threads.filter(|&n| n > 0) {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    cmd.arg("--ctx")
         .arg(cal_ctx.to_string())
         .arg("--pp")
         .arg(&pp_arg)
@@ -4812,10 +4824,12 @@ where
     for flag in active.kv_flags() {
         cmd.arg(flag);
     }
-    if margin > 0 {
+    if margin > 0 && backend != "cpu" {
         cmd.arg("--vram-margin").arg(margin.to_string());
     }
-    if cfg.ram_margin_mb > 0 {
+    if let Some(max_ram) = cfg.max_ram_mb.filter(|&n| n > 0) {
+        cmd.arg("--max-ram").arg(max_ram.to_string());
+    } else if cfg.ram_margin_mb > 0 {
         cmd.arg("--ram-margin").arg(cfg.ram_margin_mb.to_string());
     }
     if let Some(cache_ram) = cfg.cache_ram_mb {
@@ -5322,7 +5336,7 @@ fn probe_strata_model_info(cfg: &Config, first_shard: &Path) -> StrataModelInfo 
                 .map(|md| md.len() / (1024 * 1024))
         })
         .unwrap_or(0);
-    let mut cmd = Command::new("rustingstrata");
+    let mut cmd = Command::new(cfg.rustingstrata_cmd());
     cmd.arg("info")
         .arg("--model")
         .arg(first_shard)
@@ -5431,7 +5445,7 @@ fn bench_candidate_once(
 
     let trial_env = ctx.cache.and_then(BenchCacheSession::prepare_trial);
 
-    let mut cmd = Command::new("rustingstrata");
+    let mut cmd = Command::new(effective_cfg.rustingstrata_cmd());
     cmd.arg("bench")
         .arg("--model")
         .arg(&first)
@@ -5671,9 +5685,9 @@ fn bench_candidate_llama(
     let first_path = Path::new(&first);
     let bin = cfg.llama_server_cmd_for(first_path);
     let label = cfg.engine_label_for_model(first_path);
-    if crate::server::llama_gpu_devices(&bin).is_empty() {
+    if cfg.effective_llama_gpu_layers() > 0 && crate::server::llama_gpu_devices(&bin).is_empty() {
         return BenchOutcome::Failed(format!(
-            "{label} has no GPU backend installed (install ggml-cuda)"
+            "{label} has no GPU backend detected (install a GPU backend or set backend to CPU in Settings)"
         ));
     }
     if cfg.mtp_enabled(profile) && cfg.profile_draft_model(profile).is_none() {

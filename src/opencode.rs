@@ -29,6 +29,8 @@ struct Backup {
     version: u32,
     #[serde(default = "default_true")]
     file_existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_path: Option<String>,
     had_model: bool,
     model: Option<Value>,
     had_providers: bool,
@@ -78,11 +80,24 @@ impl Drop for FileLock {
 }
 
 fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/home/ed".to_string())
+    crate::config::user_home()
+}
+
+/// Default OpenCode JSON configuration path (`~/.config/opencode/opencode.json`).
+pub fn default_config_path() -> PathBuf {
+    PathBuf::from(format!("{}/.config/opencode/opencode.json", home()))
+}
+
+/// Resolve an optional user override path to `opencode.json`.
+pub fn resolve_config_path(custom: Option<&str>) -> PathBuf {
+    match custom.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => default_config_path(),
+    }
 }
 
 fn config_path() -> PathBuf {
-    PathBuf::from(format!("{}/.config/opencode/opencode.json", home()))
+    default_config_path()
 }
 
 fn backup_path() -> PathBuf {
@@ -98,8 +113,14 @@ pub fn has_backup() -> bool {
 }
 
 /// The top-level default model currently set in OpenCode, e.g. `"strata/Qwen4"`.
+#[allow(dead_code)]
 pub fn active_model() -> Option<String> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
+    active_model_with(None)
+}
+
+/// The top-level default model currently set in the given OpenCode config path.
+pub fn active_model_with(custom: Option<&str>) -> Option<String> {
+    let text = std::fs::read_to_string(resolve_config_path(custom)).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     active_model_in(&json)
 }
@@ -121,20 +142,32 @@ fn active_model_in(json: &Value) -> Option<String> {
 }
 
 /// The context the opencode model allows.
+#[allow(dead_code)]
 pub fn context_limit() -> Option<u64> {
-    let model = model()?;
+    context_limit_with(None)
+}
+
+/// The context the opencode model allows, reading an optional custom config path.
+pub fn context_limit_with(custom: Option<&str>) -> Option<u64> {
+    let model = model_with(custom)?;
     model.get("limit")?.get("context")?.as_u64()
 }
 
 /// The most reply tokens opencode may ask for.
+#[allow(dead_code)]
 pub fn output_limit() -> Option<u64> {
-    let model = model()?;
+    output_limit_with(None)
+}
+
+/// The most reply tokens opencode may ask for, reading an optional custom config path.
+pub fn output_limit_with(custom: Option<&str>) -> Option<u64> {
+    let model = model_with(custom)?;
     model.get("limit")?.get("output")?.as_u64()
 }
 
 /// What opencode thinks the model can take, like ["text"].
-pub fn input_modalities() -> Option<Vec<String>> {
-    let model = model()?;
+pub fn input_modalities_with(custom: Option<&str>) -> Option<Vec<String>> {
+    let model = model_with(custom)?;
     let caps = model.get("capabilities")?;
     let input = caps.get("input")?.as_array()?;
     Some(
@@ -146,16 +179,22 @@ pub fn input_modalities() -> Option<Vec<String>> {
 }
 
 /// Does opencode think the model can take a picture?
+#[allow(dead_code)]
 pub fn takes_images() -> bool {
-    match input_modalities() {
+    takes_images_with(None)
+}
+
+/// Does opencode think the model can take a picture, reading an optional custom config path?
+pub fn takes_images_with(custom: Option<&str>) -> bool {
+    match input_modalities_with(custom) {
         Some(list) => list.iter().any(|m| m.starts_with("image")),
         None => false,
     }
 }
 
 /// The active strata model in the opencode config.
-fn model() -> Option<Value> {
-    let text = std::fs::read_to_string(config_path()).ok()?;
+fn model_with(custom: Option<&str>) -> Option<Value> {
+    let text = std::fs::read_to_string(resolve_config_path(custom)).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     let models = json
         .get("providers")?
@@ -172,16 +211,36 @@ fn model() -> Option<Value> {
 }
 
 /// Back up previous `model` and `providers.strata` keys (if not already backed up)
-/// and configure OpenCode to use the running RustingStrata server.
+/// and configure OpenCode to use the running local server.
+#[allow(dead_code)]
 pub fn apply(target: &Target) -> Result<()> {
     apply_at(&config_path(), &backup_path(), target)
+}
+
+/// Configure OpenCode at an optional custom `opencode.json` path.
+pub fn apply_with(custom_config: Option<&str>, target: &Target) -> Result<()> {
+    apply_at(&resolve_config_path(custom_config), &backup_path(), target)
 }
 
 /// Restore the previously backed up `model` and `providers.strata` keys while
 /// preserving unrelated edits made while the server was running.
 /// Returns `Ok(true)` if a backup was reverted, or `Ok(false)` if none existed.
+#[allow(dead_code)]
 pub fn revert() -> Result<bool> {
-    revert_at(&config_path(), &backup_path())
+    revert_with(None)
+}
+
+/// Restore the previously backed up OpenCode config (honoring custom path or the path recorded in the backup).
+pub fn revert_with(custom_config: Option<&str>) -> Result<bool> {
+    let backup = backup_path();
+    let recorded = std::fs::read_to_string(&backup)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Backup>(&t).ok())
+        .and_then(|b| b.config_path)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let target_cfg = recorded.unwrap_or_else(|| resolve_config_path(custom_config));
+    revert_at(&target_cfg, &backup)
 }
 
 /// Locate the `opencode` CLI binary on `PATH` or in standard user install paths.
@@ -286,6 +345,7 @@ fn apply_at(config: &Path, backup: &Path, target: &Target) -> Result<()> {
         let saved = Backup {
             version: 1,
             file_existed,
+            config_path: Some(config.to_string_lossy().to_string()),
             had_model,
             model,
             had_providers,

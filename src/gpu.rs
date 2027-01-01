@@ -1,110 +1,173 @@
-//! Which device the window is drawn on.
+//! Which Vulkan device the desktop window is drawn on.
 //!
-//! By default the window is drawn on the CPU: the Vulkan loader is pinned to
-//! Mesa's software driver (llvmpipe), so GPUI sees only a CPU adapter and
-//! the window uses no VRAM at all. The NVIDIA RTX 3050 is left for the model
-//! server alone, and the Intel iGPU carries no graphics either.
+//! By default the window is drawn on the CPU when Mesa's software driver
+//! (llvmpipe) is installed, so GPUI sees only a CPU adapter and uses zero
+//! VRAM. That leaves every MiB of the discrete GPU available to the LLM server.
 //!
-//! The desktop renders on the Intel iGPU and the NVIDIA RTX 3050 is left for
-//! the model server alone, so the session pins the Vulkan loader to the Intel
-//! ICD (`VK_ICD_FILENAMES` and `VK_DRIVER_FILES` in `/etc/environment` and
-//! `~/.config/environment.d/50-kwin-igpu.conf`). The window is a part of the
-//! desktop, so it is drawn there as well: the NVIDIA card carries no graphics
-//! at all, and every MiB of it is the model's.
-//!
-//! The device is still asked for by name, and it has to be asked for before the
-//! window is opened, because the loader reads the environment when it loads
-//! the driver:
-//!
-//! - `VK_DRIVER_FILES` is read first and `VK_ICD_FILENAMES` second, so both
-//!   have to point at the same ICD. Setting only `VK_ICD_FILENAMES` (which
-//!   is what the old `rustingstrata-nvidia` wrapper did) leaves the loader on
-//!   the Intel card, because the session's `VK_DRIVER_FILES` still wins.
-//! - the loader reads the environment when it loads the driver, so this has
-//!   to happen before GPUI opens the window.
-//!
-//! CUDA is not touched by any of this: the server that `brain` starts talks
-//! to the card over CUDA and does not care which Vulkan driver the loader
-//! would have picked.
+//! On dual-GPU machines (e.g. Intel or AMD iGPU alongside a discrete GPU),
+//! users can also pin the window to the iGPU so the discrete GPU stays free.
+//! The Vulkan loader reads `VK_DRIVER_FILES` first and `VK_ICD_FILENAMES`
+//! second when loading the driver, so both variables are set before GPUI opens
+//! the window. CUDA/HIP compute used by the model server is unaffected.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// the Vulkan ICD of the NVIDIA card
-pub const NVIDIA_ICD: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
-/// the Vulkan ICD of the Intel iGPU
-pub const INTEL_ICD: &str = "/usr/share/vulkan/icd.d/intel_icd.json";
-/// the Vulkan ICD of Mesa's software driver (llvmpipe): CPU rasterization,
-/// no GPU, no VRAM
-pub const SOFTWARE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
+/// Standard Vulkan ICD search directories across Linux distributions
+/// (Arch, Ubuntu/Debian, Fedora/RHEL, openSUSE, NixOS, local builds).
+const ICD_DIRS: &[&str] = &[
+    "/usr/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+    "/run/opengl-driver/share/vulkan/icd.d",
+    "/usr/local/share/vulkan/icd.d",
+];
 
 /// The renderer the window wants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Renderer {
-    /// the NVIDIA card
+    /// NVIDIA GPU
     Nvidia,
-    /// the Intel iGPU
+    /// AMD GPU (RADV / AMDVLK)
+    Amd,
+    /// Intel iGPU / Arc GPU (ANV)
     Intel,
-    /// the CPU (llvmpipe software rasterizer)
+    /// CPU software rasterizer (Mesa llvmpipe, zero VRAM)
     Software,
-    /// whatever the session already says
+    /// Follow whatever the desktop session already configures
     Auto,
 }
 
 impl Renderer {
-    /// Read the choice out of the config.
+    /// Read the choice out of config text.
     ///
-    /// An unknown word is treated as "auto" rather than as an error: a
-    /// misspelled line in the config should not keep the window from opening.
+    /// An unknown word is treated as `"auto"` rather than an error so a typo in
+    /// `config.toml` never prevents the desktop window from opening.
     pub fn from_text(text: &str) -> Renderer {
         match text.trim().to_ascii_lowercase().as_str() {
             "nvidia" | "dgpu" | "rtx" => Renderer::Nvidia,
+            "amd" | "radeon" | "radv" => Renderer::Amd,
             "intel" | "igpu" => Renderer::Intel,
             "software" | "cpu" | "llvmpipe" => Renderer::Software,
             _ => Renderer::Auto,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Renderer::Nvidia => "nvidia",
+            Renderer::Amd => "amd",
+            Renderer::Intel => "intel",
+            Renderer::Software => "software",
+            Renderer::Auto => "auto",
+        }
+    }
+}
+
+/// Match filename prefixes used by distro Vulkan ICD JSON manifests.
+fn icd_prefixes(renderer: Renderer) -> &'static [&'static str] {
+    match renderer {
+        Renderer::Nvidia => &["nvidia_icd"],
+        Renderer::Amd => &["radeon_icd", "amd_icd", "amd_pro_icd"],
+        Renderer::Intel => &["intel_icd", "intel_hasvk_icd"],
+        Renderer::Software => &["lvp_icd"],
+        Renderer::Auto => &[],
+    }
+}
+
+/// Find the best matching Vulkan ICD file for `renderer` inside `dirs`.
+fn find_icd_in_dirs(renderer: Renderer, dirs: &[&Path]) -> Option<PathBuf> {
+    let prefixes = icd_prefixes(renderer);
+    if prefixes.is_empty() {
+        return None;
+    }
+    let arch = std::env::consts::ARCH;
+    for dir in dirs {
+        // Prefer exact un-suffixed or host-architecture filenames first.
+        for prefix in prefixes {
+            for candidate_name in [
+                format!("{prefix}.json"),
+                format!("{prefix}.{arch}.json"),
+                format!("{prefix}_x86_64.json"),
+            ] {
+                let path = dir.join(candidate_name);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+        // Fallback: scan directory for any matching `<prefix>*.json` (avoiding 32-bit i686 on 64-bit hosts).
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    return false;
+                };
+                if !name.ends_with(".json") || (arch != "x86" && name.contains("i686")) {
+                    return false;
+                }
+                prefixes.iter().any(|pref| name.starts_with(pref))
+            })
+            .collect();
+        matches.sort();
+        if let Some(first) = matches.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Locate the installed Vulkan ICD JSON path for `renderer`, if any.
+pub fn find_icd(renderer: Renderer) -> Option<PathBuf> {
+    let dirs: Vec<&Path> = ICD_DIRS.iter().map(Path::new).collect();
+    find_icd_in_dirs(renderer, &dirs)
+}
+
+/// True when a Vulkan ICD for `renderer` is installed on this host (always true for `Auto`).
+pub fn has_icd(renderer: Renderer) -> bool {
+    renderer == Renderer::Auto || find_icd(renderer).is_some()
 }
 
 /// The renderer brain recommends for a machine: software when the llvmpipe
-/// ICD is installed (no VRAM), else the Intel iGPU on a dual-GPU machine,
-/// else whatever the session already says.
+/// ICD is installed (no VRAM), else Intel/AMD iGPU when a dual-GPU setup is
+/// detected, else whatever the session already uses.
 pub fn recommended(has_igpu: bool) -> &'static str {
-    if Path::new(SOFTWARE_ICD).exists() {
+    if has_icd(Renderer::Software) {
         "software"
-    } else if has_igpu {
+    } else if has_igpu && has_icd(Renderer::Intel) {
         "intel"
+    } else if has_igpu && has_icd(Renderer::Amd) {
+        "amd"
     } else {
         "auto"
     }
 }
 
-/// Point the Vulkan loader at the card the window should be drawn on.
+/// Point the Vulkan loader at the device the window should be drawn on.
 ///
-/// Returns the card that was picked, and says so on stderr when the wanted
-/// one is not installed, so the window still opens on whatever is there.
+/// Returns the renderer actually selected, falling back to `Auto` if the
+/// requested ICD is not installed on this host.
 pub fn select(renderer: Renderer) -> Renderer {
-    let icd = match renderer {
-        Renderer::Nvidia => NVIDIA_ICD,
-        Renderer::Intel => INTEL_ICD,
-        Renderer::Software => SOFTWARE_ICD,
-        Renderer::Auto => return Renderer::Auto,
-    };
-
-    if !Path::new(icd).exists() {
-        eprintln!(
-            "brain: {} is not installed - the window is drawn by the other card",
-            icd
-        );
+    if renderer == Renderer::Auto {
         return Renderer::Auto;
     }
 
-    // the loader reads VK_DRIVER_FILES first and only then VK_ICD_FILENAMES,
-    // so both are set: the session pins both at the Intel card.
-    // SAFETY: the window is the only thread at this point, and nothing else
-    // reads these variables until the loader is done with them.
+    let Some(icd) = find_icd(renderer) else {
+        eprintln!(
+            "brain: no Vulkan ICD installed for {} - falling back to session renderer",
+            renderer.as_str()
+        );
+        return Renderer::Auto;
+    };
+
+    // The loader reads VK_DRIVER_FILES first and only then VK_ICD_FILENAMES,
+    // so both are set to override any desktop session environment pin.
+    // SAFETY: the window is single-threaded at startup before GPUI initializes Vulkan.
     unsafe {
-        std::env::set_var("VK_ICD_FILENAMES", icd);
-        std::env::set_var("VK_DRIVER_FILES", icd);
+        std::env::set_var("VK_ICD_FILENAMES", &icd);
+        std::env::set_var("VK_DRIVER_FILES", &icd);
     }
 
     renderer
@@ -112,7 +175,7 @@ pub fn select(renderer: Renderer) -> Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::Renderer;
+    use super::*;
 
     #[test]
     fn software_aliases_map_to_software() {
@@ -122,12 +185,44 @@ mod tests {
     }
 
     #[test]
-    fn existing_aliases_stay_put() {
+    fn vendor_aliases_and_amd_map_cleanly() {
         assert_eq!(Renderer::from_text("nvidia"), Renderer::Nvidia);
         assert_eq!(Renderer::from_text("dgpu"), Renderer::Nvidia);
+        assert_eq!(Renderer::from_text("amd"), Renderer::Amd);
+        assert_eq!(Renderer::from_text("Radeon"), Renderer::Amd);
+        assert_eq!(Renderer::from_text("radv"), Renderer::Amd);
         assert_eq!(Renderer::from_text("intel"), Renderer::Intel);
         assert_eq!(Renderer::from_text("igpu"), Renderer::Intel);
         assert_eq!(Renderer::from_text("auto"), Renderer::Auto);
         assert_eq!(Renderer::from_text("nonsense"), Renderer::Auto);
+    }
+
+    #[test]
+    fn finds_multi_distro_icd_filenames() {
+        let dir = std::env::temp_dir().join(format!(
+            "brain-icd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lvp = dir.join("lvp_icd.x86_64.json");
+        let radv = dir.join("radeon_icd.x86_64.json");
+        let radv32 = dir.join("radeon_icd.i686.json");
+        let intel = dir.join("intel_icd.x86_64.json");
+        std::fs::write(&lvp, "{}").unwrap();
+        std::fs::write(&radv, "{}").unwrap();
+        std::fs::write(&radv32, "{}").unwrap();
+        std::fs::write(&intel, "{}").unwrap();
+
+        let dirs = [dir.as_path()];
+        assert_eq!(find_icd_in_dirs(Renderer::Software, &dirs), Some(lvp));
+        assert_eq!(find_icd_in_dirs(Renderer::Amd, &dirs), Some(radv));
+        assert_eq!(find_icd_in_dirs(Renderer::Intel, &dirs), Some(intel));
+        assert_eq!(find_icd_in_dirs(Renderer::Nvidia, &dirs), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

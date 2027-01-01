@@ -839,9 +839,48 @@ pub struct Config {
     /// not name one
     #[serde(default)]
     pub opencode_output: Option<u32>,
+    /// Optional custom path to OpenCode's `opencode.json` (None = ~/.config/opencode/opencode.json)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_config_path: Option<String>,
     /// Automatically configure OpenCode when the server is ready and revert when stopped.
     #[serde(default = "yes")]
     pub opencode_auto: bool,
+    /// Inference backend: "auto", "cuda", "vulkan", "hip", or "cpu"
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    /// GPU device index(es) or backend device names (e.g. "0", "1", "0,1", "Vulkan0")
+    #[serde(default = "default_gpu_devices")]
+    pub gpu_devices: String,
+    /// Multi-GPU layer split ratio (e.g. "50,50" or "30,70"); None = engine proportional split
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_split: Option<String>,
+    /// CPU worker thread count override (`--threads N`); None = engine auto/calibrated
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u32>,
+    /// Absolute host RAM cap in MiB (`--max-ram` for RustingStrata); None = use `ram_margin_mb`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ram_mb: Option<u64>,
+    /// `llama-server` GPU layer offload (`--n-gpu-layers`; None = 999 all GPU, or 0 when backend = cpu)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_gpu_layers: Option<u32>,
+    /// `llama-server` Flash Attention mode (`--flash-attn`: "on", "auto", or "off")
+    #[serde(default = "default_flash_attn")]
+    pub llama_flash_attn: String,
+    /// Optional custom path or command for `rustingstrata`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustingstrata_bin: Option<String>,
+    /// Optional custom path or command for `llama-server`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_server_bin: Option<String>,
+    /// Optional custom path or command for `llama-puli`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_puli_bin: Option<String>,
+    /// Extra CLI flags appended to `rustingstrata serve` and `rustingstrata bench`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_strata_args: Option<String>,
+    /// Extra CLI flags appended to `llama-server` / `llama-puli`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_llama_args: Option<String>,
     /// load the vision projector, so the server can read a picture
     #[serde(default)]
     pub vision: bool,
@@ -944,6 +983,73 @@ fn yes() -> bool {
     true
 }
 
+fn default_backend() -> String {
+    "auto".to_string()
+}
+
+fn default_gpu_devices() -> String {
+    "0".to_string()
+}
+
+fn default_flash_attn() -> String {
+    "on".to_string()
+}
+
+/// Split a shell-like CLI argument string into individual arguments, supporting
+/// single/double quotes and backslash escapes.
+pub fn parse_shell_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && c == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        out.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    current.push(c);
+                }
+            },
+        }
+    }
+    if in_token {
+        out.push(current);
+    }
+    out
+}
+
 /// The recommended renderer for a machine with no hardware probe at hand:
 /// software (llvmpipe) when installed, otherwise follow the session.
 fn default_renderer() -> String {
@@ -982,36 +1088,45 @@ pub fn default_output(ctx: u32) -> u32 {
     (ctx / 4).clamp(8192, 32768) / 1024 * 1024
 }
 
-/// The folder the base models are in.
+/// The default folder scanned for GGUF models.
 ///
-/// The models of this machine live in a folder of their own, with the LoRA
-/// adapters next to it. The folder is found rather than written down, so a
-/// fresh config works on this machine as it is.
+/// Checks common portable user locations first and falls back to `~/models`
+/// so fresh installs work on any Linux PC without machine-specific paths.
 fn default_models_dir() -> String {
-    let home_dir = home();
-    let candidates = [
-        "/mnt/ext/Models".to_string(),
-        format!("{home_dir}/Models"),
-        format!("{home_dir}/models"),
-        "/mnt/ext/Models/Qwen4-35B-A3B/base".to_string(),
-    ];
+    let home_dir = user_home();
+    let mut candidates = vec![format!("{home_dir}/Models"), format!("{home_dir}/models")];
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME")
+        && !xdg_data.trim().is_empty()
+    {
+        candidates.push(format!("{}/models", xdg_data.trim_end_matches('/')));
+    } else {
+        candidates.push(format!("{home_dir}/.local/share/models"));
+    }
+    candidates.push("/mnt/ext/Models".to_string());
     for c in &candidates {
         if std::path::Path::new(c).is_dir() {
             return c.clone();
         }
     }
-    candidates[0].clone()
+    format!("{home_dir}/models")
 }
 
-/// The folder the LoRA adapters are in: the one next to the base folder.
+/// The default folder scanned for LoRA adapter GGUF files.
 fn default_lora_dir(models_dir: &str) -> String {
-    if let Some(parent) = std::path::Path::new(models_dir).parent() {
-        let candidate = parent.join("LoRA");
+    let base = std::path::Path::new(models_dir);
+    for candidate in [
+        base.parent().map(|p| p.join("LoRA")),
+        Some(base.join("LoRA")),
+        Some(base.join("loras")),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if candidate.is_dir() {
             return candidate.to_string_lossy().to_string();
         }
     }
-    "/mnt/ext/Models/Qwen4-35B-A3B/LoRA".to_string()
+    base.join("LoRA").to_string_lossy().to_string()
 }
 
 /// The model the server runs: the first base model that is found.
@@ -1128,7 +1243,20 @@ impl Default for Config {
             log_file: format!("{state}/serve.log"),
             serve_profile: "Q4-64K".to_string(),
             opencode_output: None,
+            opencode_config_path: None,
             opencode_auto: true,
+            backend: default_backend(),
+            gpu_devices: default_gpu_devices(),
+            layer_split: None,
+            cpu_threads: None,
+            max_ram_mb: None,
+            llama_gpu_layers: None,
+            llama_flash_attn: default_flash_attn(),
+            rustingstrata_bin: None,
+            llama_server_bin: None,
+            llama_puli_bin: None,
+            extra_strata_args: None,
+            extra_llama_args: None,
             vision: true,
             mtp: true,
             mtp_drafts: 1,
@@ -1175,8 +1303,26 @@ fn parse_tokens_decimal(value: &str) -> Option<u32> {
     Some(tokens.round() as u32)
 }
 
+/// Portable home directory resolution for any user/machine (never hardcodes a username).
+pub fn user_home() -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| ".".to_string())
+}
+
 fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/home/ed".to_string())
+    user_home()
 }
 
 /// "131072" or "128K" or "1M" as a number of tokens (1024 to a K).
@@ -1700,9 +1846,209 @@ impl Config {
         }
     }
 
-    /// Resolved executable path for a llama.cpp-backed model, honoring `ModelEntry.engine`.
+    /// Resolved executable path for `rustingstrata`, honoring `rustingstrata_bin`.
+    pub fn rustingstrata_cmd(&self) -> String {
+        if let Some(custom) = self
+            .rustingstrata_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
+        crate::server::rustingstrata_cmd()
+    }
+
+    /// Resolved executable path for a llama.cpp-backed model, honoring custom binary overrides
+    /// (`llama_server_bin` / `llama_puli_bin`) and `ModelEntry.engine`.
     pub fn llama_server_cmd_for(&self, path: &std::path::Path) -> String {
-        crate::server::llama_server_cmd_for_bin(self.llama_bin_for_model(path))
+        let bin = self.llama_bin_for_model(path);
+        let custom = if bin == crate::server::LLAMA_PULI_BIN {
+            self.llama_puli_bin.as_deref()
+        } else {
+            self.llama_server_bin.as_deref()
+        };
+        if let Some(cmd) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+            return cmd.to_string();
+        }
+        crate::server::llama_server_cmd_for_bin(bin)
+    }
+
+    /// Normalized inference backend (`"auto"`, `"cuda"`, `"vulkan"`, `"hip"`, or `"cpu"`).
+    pub fn normalized_backend(&self) -> &'static str {
+        match self.backend.trim().to_ascii_lowercase().as_str() {
+            "cuda" => "cuda",
+            "vulkan" | "vk" => "vulkan",
+            "hip" | "rocm" => "hip",
+            "cpu" | "none" => "cpu",
+            _ => "auto",
+        }
+    }
+
+    /// Normalized GPU device selector (defaults to `"0"` when blank).
+    pub fn effective_gpu_devices(&self) -> String {
+        let trimmed = self.gpu_devices.trim();
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Normalized Flash Attention mode for `llama-server` (`"on"`, `"auto"`, or `"off"`).
+    pub fn effective_flash_attn(&self) -> &'static str {
+        match self.llama_flash_attn.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" => "off",
+            "auto" => "auto",
+            _ => "on",
+        }
+    }
+
+    /// Effective `--n-gpu-layers` for `llama-server` (`0` in CPU mode, else configured value or `999`).
+    pub fn effective_llama_gpu_layers(&self) -> u32 {
+        if self.normalized_backend() == "cpu" {
+            0
+        } else {
+            self.llama_gpu_layers.unwrap_or(999)
+        }
+    }
+
+    /// Resolved path to OpenCode's JSON config file.
+    pub fn opencode_config_path_buf(&self) -> PathBuf {
+        crate::opencode::resolve_config_path(self.opencode_config_path.as_deref())
+    }
+
+    /// Extra binary basenames configured by the user (for detecting custom-named server processes).
+    pub fn custom_server_bins(&self) -> Vec<String> {
+        let mut bins = Vec::new();
+        for raw in [
+            self.rustingstrata_bin.as_deref(),
+            self.llama_server_bin.as_deref(),
+            self.llama_puli_bin.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(name) = std::path::Path::new(raw.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+            {
+                let s = name.to_string();
+                if !bins.contains(&s) {
+                    bins.push(s);
+                }
+            }
+        }
+        bins
+    }
+
+    /// Remember the server bind address (`HOST:PORT`).
+    pub fn set_addr(&mut self, addr: &str) -> Result<()> {
+        let trimmed = addr.trim();
+        anyhow::ensure!(
+            !trimmed.is_empty() && trimmed.contains(':'),
+            "Server address must be HOST:PORT (e.g. 127.0.0.1:8080)"
+        );
+        self.addr = trimmed.to_string();
+        self.save()
+    }
+
+    /// Remember the server log file path.
+    pub fn set_log_file(&mut self, path: &str) -> Result<()> {
+        let trimmed = path.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Log file path cannot be empty");
+        self.log_file = trimmed.to_string();
+        self.save()
+    }
+
+    /// Remember the compute backend (`auto`, `cuda`, `vulkan`, `hip`, or `cpu`).
+    pub fn set_backend(&mut self, backend: &str) -> Result<()> {
+        let norm = match backend.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto",
+            "cuda" => "cuda",
+            "vulkan" | "vk" => "vulkan",
+            "hip" | "rocm" => "hip",
+            "cpu" | "none" => "cpu",
+            other => {
+                anyhow::bail!("Unknown backend '{other}' (use auto, cuda, vulkan, hip, or cpu)")
+            }
+        };
+        self.backend = norm.to_string();
+        self.save()
+    }
+
+    /// Remember the GPU device index(es) or backend device names.
+    pub fn set_gpu_devices(&mut self, devices: &str) -> Result<()> {
+        let trimmed = devices.trim();
+        self.gpu_devices = if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        self.save()
+    }
+
+    /// Remember the multi-GPU layer split ratio (`None` for automatic proportional split).
+    pub fn set_layer_split(&mut self, split: Option<String>) -> Result<()> {
+        self.layer_split = split
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.save()
+    }
+
+    /// Remember the CPU thread override (`None` = engine auto/calibrated).
+    pub fn set_cpu_threads(&mut self, threads: Option<u32>) -> Result<()> {
+        self.cpu_threads = threads.filter(|&n| n > 0);
+        self.save()
+    }
+
+    /// Remember the host prefix cache RAM budget in MiB (`None` = engine default).
+    pub fn set_cache_ram(&mut self, mb: Option<u64>) -> Result<()> {
+        self.cache_ram_mb = mb;
+        self.save()
+    }
+
+    /// Remember the absolute host RAM cap in MiB (`None` = use `ram_margin_mb`).
+    pub fn set_max_ram(&mut self, mb: Option<u64>) -> Result<()> {
+        self.max_ram_mb = mb.filter(|&n| n > 0);
+        self.save()
+    }
+
+    /// Remember the `llama-server` GPU layer offload override (`None` = 999 all layers).
+    pub fn set_llama_gpu_layers(&mut self, layers: Option<u32>) -> Result<()> {
+        self.llama_gpu_layers = layers;
+        self.save()
+    }
+
+    /// Remember the `llama-server` Flash Attention mode (`on`, `auto`, or `off`).
+    pub fn set_llama_flash_attn(&mut self, mode: &str) -> Result<()> {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => "on",
+            "auto" => "auto",
+            "off" | "false" | "0" => "off",
+            other => anyhow::bail!("Unknown flash-attn mode '{other}' (use on, auto, or off)"),
+        };
+        self.llama_flash_attn = norm.to_string();
+        self.save()
+    }
+
+    /// Remember the OpenCode reply token cap (`None` = auto based on context).
+    pub fn set_opencode_output(&mut self, tokens: Option<u32>) -> Result<()> {
+        self.opencode_output = tokens.filter(|&n| n > 0);
+        self.save()
+    }
+
+    /// Remember an optional custom path to `opencode.json` (`None` = default path).
+    pub fn set_opencode_config_path(&mut self, path: Option<String>) -> Result<()> {
+        self.opencode_config_path = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.save()
+    }
+
+    /// Remember an optional custom benchmark prompt file (`None` = built-in corpus).
+    pub fn set_bench_prompt_file(&mut self, path: Option<String>) -> Result<()> {
+        self.bench_prompt_file = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.save()
     }
 
     /// Whether `--swa-full` should be passed to llama.cpp for `path`.
@@ -2929,5 +3275,96 @@ mod tests {
         assert_eq!(decoded.custom_models, cfg.custom_models);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_shell_args_supports_quotes_and_escapes() {
+        assert_eq!(
+            parse_shell_args(r#"--arena --chat-template "/my dir/chat.jinja" --tag 'a b' --x\ y"#),
+            vec![
+                "--arena",
+                "--chat-template",
+                "/my dir/chat.jinja",
+                "--tag",
+                "a b",
+                "--x y",
+            ]
+        );
+        assert!(parse_shell_args("   ").is_empty());
+    }
+
+    #[test]
+    fn portable_general_settings_round_trip_and_backward_compat() {
+        // Minimal legacy TOML without any new hardware/binary fields must still parse cleanly.
+        let legacy = r#"
+models_dir = "/tmp/models"
+model = "/tmp/models/demo.gguf"
+addr = "127.0.0.1:8080"
+state_dir = "/tmp/state"
+log_file = "/tmp/state/serve.log"
+serve_profile = "Q4-32K"
+
+[[profiles]]
+name = "Q4-32K"
+ctx = 32768
+kv = "q4"
+chunk = 512
+"#;
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.normalized_backend(), "auto");
+        assert_eq!(parsed.effective_gpu_devices(), "0");
+        assert_eq!(parsed.effective_flash_attn(), "on");
+        assert_eq!(parsed.effective_llama_gpu_layers(), 999);
+        assert!(parsed.layer_split.is_none());
+        assert!(parsed.cpu_threads.is_none());
+        assert!(parsed.extra_strata_args.is_none());
+
+        // Custom general settings round-trip cleanly.
+        let mut custom = parsed;
+        custom.backend = "cpu".into();
+        assert_eq!(custom.effective_llama_gpu_layers(), 0);
+        custom.backend = "vulkan".into();
+        custom.gpu_devices = "0,1".into();
+        custom.layer_split = Some("40,60".into());
+        custom.cpu_threads = Some(12);
+        custom.max_ram_mb = Some(24576);
+        custom.llama_gpu_layers = Some(32);
+        custom.llama_flash_attn = "auto".into();
+        custom.rustingstrata_bin = Some("/opt/strata/bin/rustingstrata".into());
+        custom.llama_server_bin = Some("/opt/llama/bin/llama-server".into());
+        custom.extra_strata_args = Some("--arena".into());
+        custom.extra_llama_args = Some("--mlock".into());
+        custom.opencode_config_path = Some("/tmp/custom-opencode.json".into());
+
+        assert_eq!(custom.effective_llama_gpu_layers(), 32);
+        assert_eq!(custom.rustingstrata_cmd(), "/opt/strata/bin/rustingstrata");
+        assert_eq!(
+            custom.llama_server_cmd_for(std::path::Path::new("/m/Muse-Glimmer.gguf")),
+            "/opt/llama/bin/llama-server"
+        );
+        assert_eq!(
+            custom.opencode_config_path_buf(),
+            PathBuf::from("/tmp/custom-opencode.json")
+        );
+
+        let text = toml::to_string_pretty(&custom).unwrap();
+        let decoded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(decoded.backend, "vulkan");
+        assert_eq!(decoded.gpu_devices, "0,1");
+        assert_eq!(decoded.layer_split.as_deref(), Some("40,60"));
+        assert_eq!(decoded.cpu_threads, Some(12));
+        assert_eq!(decoded.max_ram_mb, Some(24576));
+        assert_eq!(decoded.llama_gpu_layers, Some(32));
+        assert_eq!(decoded.llama_flash_attn, "auto");
+        assert_eq!(
+            decoded.rustingstrata_bin.as_deref(),
+            Some("/opt/strata/bin/rustingstrata")
+        );
+        assert_eq!(decoded.extra_strata_args.as_deref(), Some("--arena"));
+        assert_eq!(decoded.extra_llama_args.as_deref(), Some("--mlock"));
+        assert_eq!(
+            decoded.opencode_config_path.as_deref(),
+            Some("/tmp/custom-opencode.json")
+        );
     }
 }

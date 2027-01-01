@@ -8,6 +8,7 @@ pub mod poller;
 pub mod power;
 pub mod profiles;
 pub mod requests;
+pub mod settings;
 pub mod tune;
 pub mod widgets;
 
@@ -41,10 +42,11 @@ pub enum Tab {
     Requests,
     Logs,
     Doctor,
+    Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Profiles,
         Tab::Tune,
         Tab::Models,
@@ -52,6 +54,7 @@ impl Tab {
         Tab::Requests,
         Tab::Logs,
         Tab::Doctor,
+        Tab::Settings,
     ];
 
     /// The page of that name, if there is one.
@@ -70,6 +73,7 @@ impl Tab {
             Tab::Requests => "Requests",
             Tab::Logs => "Logs",
             Tab::Doctor => "Doctor",
+            Tab::Settings => "Settings",
         }
     }
 }
@@ -88,6 +92,26 @@ pub(super) enum BrowseTarget {
     AddFolder,
     SetModelsDir,
     SetLoraDir,
+    SetLogFile,
+    SetBenchPrompt,
+    SetStrataBin,
+    SetLlamaBin,
+    SetPuliBin,
+    SetOpenCodeConfig,
+}
+
+pub(super) struct SettingsInputs {
+    pub addr_input: Entity<gpui_component::input::InputState>,
+    pub log_file_input: Entity<gpui_component::input::InputState>,
+    pub gpu_devices_input: Entity<gpui_component::input::InputState>,
+    pub layer_split_input: Entity<gpui_component::input::InputState>,
+    pub bench_prompt_input: Entity<gpui_component::input::InputState>,
+    pub opencode_path_input: Entity<gpui_component::input::InputState>,
+    pub strata_bin_input: Entity<gpui_component::input::InputState>,
+    pub llama_bin_input: Entity<gpui_component::input::InputState>,
+    pub puli_bin_input: Entity<gpui_component::input::InputState>,
+    pub extra_strata_input: Entity<gpui_component::input::InputState>,
+    pub extra_llama_input: Entity<gpui_component::input::InputState>,
 }
 
 pub(super) struct ModelEditor {
@@ -112,6 +136,7 @@ pub struct Brain {
     models: Vec<Model>,
     adapters: Vec<Adapter>,
     editing_model: Option<ModelEditor>,
+    settings_inputs: Option<SettingsInputs>,
     selected: usize,
     profile_order: profiles::Order,
     profile_scroll: gpui::ScrollHandle,
@@ -208,6 +233,7 @@ impl Brain {
             models,
             adapters,
             editing_model: None,
+            settings_inputs: None,
             selected,
             profile_order: profiles::Order::Profile,
             profile_scroll: gpui::ScrollHandle::new(),
@@ -593,7 +619,7 @@ impl Brain {
     }
 
     fn apply_opencode(&mut self, target: &crate::opencode::Target) -> anyhow::Result<()> {
-        let res = crate::opencode::apply(target);
+        let res = crate::opencode::apply_with(self.config.opencode_config_path.as_deref(), target);
         self.opencode_active = crate::opencode::has_backup();
         self.doctor_at = None;
         if res.is_ok() {
@@ -603,13 +629,47 @@ impl Brain {
     }
 
     fn revert_opencode(&mut self) -> anyhow::Result<bool> {
-        let res = crate::opencode::revert();
+        let res = crate::opencode::revert_with(self.config.opencode_config_path.as_deref());
         self.opencode_active = crate::opencode::has_backup();
         self.doctor_at = None;
         if matches!(res, Ok(true)) {
             crate::opencode::reload_async();
         }
         res
+    }
+
+    pub fn sync_opencode_now(&mut self) {
+        let target = if let Some(st) = self.stats.clone() {
+            self.current_opencode_target(&st)
+        } else {
+            let profile = self.profile();
+            crate::opencode::Target {
+                addr: self.config.addr.clone(),
+                ctx: profile.ctx,
+                output: self.config.opencode_output(profile),
+                image: self.vision_enabled(),
+                model_id: self.config.profile_model_id(profile),
+            }
+        };
+        match self.apply_opencode(&target) {
+            Ok(()) => self.say(
+                format!(
+                    "OpenCode synced → strata/{} ({} ctx)",
+                    target.model_id,
+                    ctx_text(target.ctx as u64)
+                ),
+                true,
+            ),
+            Err(e) => self.say(format!("OpenCode sync failed: {e}"), false),
+        }
+    }
+
+    pub fn revert_opencode_now(&mut self) {
+        match self.revert_opencode() {
+            Ok(true) => self.say("OpenCode reverted to previous config", true),
+            Ok(false) => self.say("No OpenCode backup to revert", true),
+            Err(e) => self.say(format!("OpenCode revert failed: {e}"), false),
+        }
     }
 
     pub fn toggle_opencode_auto(&mut self) {
@@ -923,6 +983,14 @@ impl Brain {
             BrowseTarget::AddFolder => (false, true, "Add folder to scan for GGUF models"),
             BrowseTarget::SetModelsDir => (false, true, "Choose primary models folder"),
             BrowseTarget::SetLoraDir => (false, true, "Choose LoRA adapters folder"),
+            BrowseTarget::SetLogFile => (true, false, "Select server log file"),
+            BrowseTarget::SetBenchPrompt => {
+                (true, false, "Select custom benchmark prompt text file")
+            }
+            BrowseTarget::SetStrataBin => (true, false, "Select rustingstrata executable"),
+            BrowseTarget::SetLlamaBin => (true, false, "Select llama-server executable"),
+            BrowseTarget::SetPuliBin => (true, false, "Select llama-puli executable"),
+            BrowseTarget::SetOpenCodeConfig => (true, false, "Select OpenCode opencode.json"),
         };
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files,
@@ -993,6 +1061,99 @@ impl Brain {
             BrowseTarget::AddFolder => self.add_models_folder(picked),
             BrowseTarget::SetModelsDir => self.set_models_dir(picked),
             BrowseTarget::SetLoraDir => self.set_lora_dir(picked),
+            BrowseTarget::SetLogFile => {
+                let path = picked.to_string_lossy().to_string();
+                if let Some(ref inputs) = self.settings_inputs {
+                    inputs
+                        .log_file_input
+                        .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                }
+                let mut config = self.config.clone();
+                if let Err(e) = config.set_log_file(&path) {
+                    self.say(format!("Could not save log file. {e}"), false);
+                    return;
+                }
+                self.config = config;
+                let _ = self
+                    .work
+                    .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                self.say(format!("Log file set to {path}"), true);
+            }
+            BrowseTarget::SetBenchPrompt => {
+                let path = picked.to_string_lossy().to_string();
+                if let Some(ref inputs) = self.settings_inputs {
+                    inputs
+                        .bench_prompt_input
+                        .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                }
+                let mut config = self.config.clone();
+                if let Err(e) = config.set_bench_prompt_file(Some(path.clone())) {
+                    self.say(format!("Could not save benchmark prompt. {e}"), false);
+                    return;
+                }
+                self.config = config;
+                self.say(format!("Benchmark prompt set to {path}"), true);
+            }
+            BrowseTarget::SetStrataBin | BrowseTarget::SetLlamaBin | BrowseTarget::SetPuliBin => {
+                let path = picked.to_string_lossy().to_string();
+                let mut config = self.config.clone();
+                let label = match target {
+                    BrowseTarget::SetStrataBin => {
+                        config.rustingstrata_bin = Some(path.clone());
+                        if let Some(ref inputs) = self.settings_inputs {
+                            inputs
+                                .strata_bin_input
+                                .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                        }
+                        "rustingstrata"
+                    }
+                    BrowseTarget::SetLlamaBin => {
+                        config.llama_server_bin = Some(path.clone());
+                        if let Some(ref inputs) = self.settings_inputs {
+                            inputs
+                                .llama_bin_input
+                                .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                        }
+                        "llama-server"
+                    }
+                    BrowseTarget::SetPuliBin => {
+                        config.llama_puli_bin = Some(path.clone());
+                        if let Some(ref inputs) = self.settings_inputs {
+                            inputs
+                                .puli_bin_input
+                                .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                        }
+                        "llama-puli"
+                    }
+                    _ => unreachable!(),
+                };
+                if let Err(e) = config.save() {
+                    self.say(format!("Could not save {label} binary. {e}"), false);
+                    return;
+                }
+                self.config = config;
+                self.doctor_at = None;
+                let _ = self
+                    .work
+                    .send(poller::Work::Refresh(Box::new(self.config.clone())));
+                self.say(format!("{label} binary set to {path}"), true);
+            }
+            BrowseTarget::SetOpenCodeConfig => {
+                let path = picked.to_string_lossy().to_string();
+                if let Some(ref inputs) = self.settings_inputs {
+                    inputs
+                        .opencode_path_input
+                        .update(cx, |s, cx| s.set_value(path.clone(), window, cx));
+                }
+                let mut config = self.config.clone();
+                if let Err(e) = config.set_opencode_config_path(Some(path.clone())) {
+                    self.say(format!("Could not save OpenCode config path. {e}"), false);
+                    return;
+                }
+                self.config = config;
+                self.doctor_at = None;
+                self.say(format!("OpenCode config set to {path}"), true);
+            }
         }
     }
 
@@ -1526,6 +1687,557 @@ impl Brain {
         );
     }
 
+    /// Initialize Settings text inputs lazily on first render of the Settings page.
+    fn init_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::InputState;
+        let addr_val = self.config.addr.clone();
+        let log_val = self.config.log_file.clone();
+        let dev_val = self.config.effective_gpu_devices();
+        let split_val = self.config.layer_split.clone().unwrap_or_default();
+        let prompt_val = self.config.bench_prompt_file.clone().unwrap_or_default();
+        let oc_val = self.config.opencode_config_path.clone().unwrap_or_default();
+        let strata_val = self.config.rustingstrata_bin.clone().unwrap_or_default();
+        let llama_val = self.config.llama_server_bin.clone().unwrap_or_default();
+        let puli_val = self.config.llama_puli_bin.clone().unwrap_or_default();
+        let extra_strata_val = self.config.extra_strata_args.clone().unwrap_or_default();
+        let extra_llama_val = self.config.extra_llama_args.clone().unwrap_or_default();
+        let default_oc = crate::opencode::default_config_path()
+            .to_string_lossy()
+            .to_string();
+
+        self.settings_inputs = Some(SettingsInputs {
+            addr_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("127.0.0.1:8080")
+                    .default_value(addr_val)
+            }),
+            log_file_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("~/.local/state/rustingstrata/serve.log")
+                    .default_value(log_val)
+            }),
+            gpu_devices_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("0  (or 0,1 / Vulkan0)")
+                    .default_value(dev_val)
+            }),
+            layer_split_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Auto (e.g. 50,50 or 30,70)")
+                    .default_value(split_val)
+            }),
+            bench_prompt_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Built-in realistic engineering prompt")
+                    .default_value(prompt_val)
+            }),
+            opencode_path_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(default_oc)
+                    .default_value(oc_val)
+            }),
+            strata_bin_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Auto (PATH / ~/.local/bin/rustingstrata)")
+                    .default_value(strata_val)
+            }),
+            llama_bin_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Auto (PATH / /usr/bin/llama-server)")
+                    .default_value(llama_val)
+            }),
+            puli_bin_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Auto (~/.local/bin/llama-puli / PATH)")
+                    .default_value(puli_val)
+            }),
+            extra_strata_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Optional extra flags, e.g. --arena --rpc host:port")
+                    .default_value(extra_strata_val)
+            }),
+            extra_llama_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Optional extra flags, e.g. --mlock --no-mmap")
+                    .default_value(extra_llama_val)
+            }),
+        });
+    }
+
+    fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref inputs) = self.settings_inputs else {
+            return;
+        };
+        let addr = self.config.addr.clone();
+        let log = self.config.log_file.clone();
+        let dev = self.config.effective_gpu_devices();
+        let split = self.config.layer_split.clone().unwrap_or_default();
+        let prompt = self.config.bench_prompt_file.clone().unwrap_or_default();
+        let oc = self.config.opencode_config_path.clone().unwrap_or_default();
+        let strata = self.config.rustingstrata_bin.clone().unwrap_or_default();
+        let llama = self.config.llama_server_bin.clone().unwrap_or_default();
+        let puli = self.config.llama_puli_bin.clone().unwrap_or_default();
+        let extra_strata = self.config.extra_strata_args.clone().unwrap_or_default();
+        let extra_llama = self.config.extra_llama_args.clone().unwrap_or_default();
+
+        inputs
+            .addr_input
+            .update(cx, |s, cx| s.set_value(addr, window, cx));
+        inputs
+            .log_file_input
+            .update(cx, |s, cx| s.set_value(log, window, cx));
+        inputs
+            .gpu_devices_input
+            .update(cx, |s, cx| s.set_value(dev, window, cx));
+        inputs
+            .layer_split_input
+            .update(cx, |s, cx| s.set_value(split, window, cx));
+        inputs
+            .bench_prompt_input
+            .update(cx, |s, cx| s.set_value(prompt, window, cx));
+        inputs
+            .opencode_path_input
+            .update(cx, |s, cx| s.set_value(oc, window, cx));
+        inputs
+            .strata_bin_input
+            .update(cx, |s, cx| s.set_value(strata, window, cx));
+        inputs
+            .llama_bin_input
+            .update(cx, |s, cx| s.set_value(llama, window, cx));
+        inputs
+            .puli_bin_input
+            .update(cx, |s, cx| s.set_value(puli, window, cx));
+        inputs
+            .extra_strata_input
+            .update(cx, |s, cx| s.set_value(extra_strata, window, cx));
+        inputs
+            .extra_llama_input
+            .update(cx, |s, cx| s.set_value(extra_llama, window, cx));
+    }
+
+    pub fn save_network_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(ref inputs) = self.settings_inputs else {
+            return;
+        };
+        let addr = inputs.addr_input.read(cx).value().trim().to_string();
+        let log_file = inputs.log_file_input.read(cx).value().trim().to_string();
+        if addr.is_empty() || !addr.contains(':') {
+            self.say(
+                "Server address must be HOST:PORT (e.g. 127.0.0.1:8080)",
+                false,
+            );
+            return;
+        }
+        if log_file.is_empty() {
+            self.say("Log file path cannot be empty", false);
+            return;
+        }
+        let mut config = self.config.clone();
+        config.addr = addr.clone();
+        config.log_file = log_file;
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save network settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(format!("Saved server settings · http://{addr}"), true);
+    }
+
+    pub fn set_addr_preset(&mut self, addr: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_addr(addr) {
+            self.say(format!("Could not save address. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(format!("Server address set to {addr}"), true);
+    }
+
+    pub fn reset_log_file_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_log = format!("{}/serve.log", self.config.state_dir);
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_log_file(&default_log) {
+            self.say(format!("Could not reset log path. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say("Reset server log file to default", true);
+    }
+
+    pub fn set_backend(&mut self, backend: &str) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_backend(backend) {
+            self.say(format!("Could not save backend. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!("Inference backend set to {}", backend.to_uppercase()),
+            true,
+        );
+    }
+
+    pub fn set_gpu_devices_preset(
+        &mut self,
+        devices: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_gpu_devices(devices) {
+            self.say(format!("Could not save GPU devices. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.say(format!("GPU device(s) set to {devices}"), true);
+    }
+
+    pub fn save_compute_text_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(ref inputs) = self.settings_inputs else {
+            return;
+        };
+        let devices = inputs.gpu_devices_input.read(cx).value().trim().to_string();
+        let split = inputs.layer_split_input.read(cx).value().trim().to_string();
+        let mut config = self.config.clone();
+        config.gpu_devices = if devices.is_empty() {
+            "0".into()
+        } else {
+            devices
+        };
+        config.layer_split = (!split.is_empty()).then_some(split);
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save GPU settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            format!(
+                "Saved compute device {} · split {}",
+                self.config.effective_gpu_devices(),
+                self.config.layer_split.as_deref().unwrap_or("Auto")
+            ),
+            true,
+        );
+    }
+
+    pub fn clear_layer_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_layer_split(None) {
+            self.say(format!("Could not clear layer split. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.say("Multi-GPU layer split set to Auto", true);
+    }
+
+    pub fn set_cpu_threads(&mut self, threads: Option<u32>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_cpu_threads(threads) {
+            self.say(format!("Could not save CPU threads. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            match self.config.cpu_threads {
+                Some(n) => format!("CPU worker threads set to {n}"),
+                None => "CPU worker threads set to Auto".into(),
+            },
+            true,
+        );
+    }
+
+    pub fn step_cpu_threads(&mut self, delta: i32) {
+        let base = self
+            .config
+            .cpu_threads
+            .unwrap_or_else(|| self.info.cores.parse::<u32>().unwrap_or(4).max(1))
+            as i32;
+        let next = (base + delta).clamp(0, 256) as u32;
+        self.set_cpu_threads((next > 0).then_some(next));
+    }
+
+    pub fn set_llama_gpu_layers(&mut self, layers: Option<u32>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_llama_gpu_layers(layers) {
+            self.say(format!("Could not save llama.cpp GPU layers. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        self.say(
+            match self.config.llama_gpu_layers {
+                Some(0) => "llama.cpp GPU layers set to 0 (CPU only)".into(),
+                Some(n) => format!("llama.cpp GPU layers set to {n}"),
+                None => "llama.cpp GPU layers set to All (999)".into(),
+            },
+            true,
+        );
+    }
+
+    pub fn set_llama_flash_attn(&mut self, mode: &str) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_llama_flash_attn(mode) {
+            self.say(format!("Could not save Flash Attention mode. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(format!("llama.cpp Flash Attention set to {mode}"), true);
+    }
+
+    pub fn set_cache_ram(&mut self, mb: Option<u64>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_cache_ram(mb) {
+            self.say(format!("Could not save prefix cache RAM. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            match mb {
+                Some(0) => "Host prefix cache (--cache-ram) disabled".into(),
+                Some(v) => format!("Host prefix cache set to {}", crate::sys::mib(v)),
+                None => "Host prefix cache set to engine default".into(),
+            },
+            true,
+        );
+    }
+
+    pub fn set_max_ram(&mut self, mb: Option<u64>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_max_ram(mb) {
+            self.say(format!("Could not save max RAM cap. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.say(
+            match self.config.max_ram_mb {
+                Some(v) => format!("Host max RAM cap (--max-ram) set to {}", crate::sys::mib(v)),
+                None => "Host max RAM cap cleared (using RAM reserve)".into(),
+            },
+            true,
+        );
+    }
+
+    pub fn set_opencode_output(&mut self, tokens: Option<u32>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_opencode_output(tokens) {
+            self.say(format!("Could not save OpenCode reply cap. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        self.say(
+            match self.config.opencode_output {
+                Some(v) => format!("OpenCode output cap set to {}", ctx_text(v as u64)),
+                None => "OpenCode output cap set to Auto (1/4 of context)".into(),
+            },
+            true,
+        );
+    }
+
+    pub fn save_opencode_path(&mut self, cx: &mut Context<Self>) {
+        let Some(ref inputs) = self.settings_inputs else {
+            return;
+        };
+        let path = inputs
+            .opencode_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_opencode_config_path((!path.is_empty()).then_some(path.clone()))
+        {
+            self.say(format!("Could not save OpenCode path. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        self.say(
+            if path.is_empty() {
+                "OpenCode config path reset to default".into()
+            } else {
+                format!("OpenCode config path set to {path}")
+            },
+            true,
+        );
+    }
+
+    pub fn reset_opencode_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_opencode_config_path(None) {
+            self.say(format!("Could not reset OpenCode path. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.doctor_at = None;
+        self.say("OpenCode config path reset to default", true);
+    }
+
+    pub fn clear_bench_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        if let Err(e) = config.set_bench_prompt_file(None) {
+            self.say(format!("Could not reset benchmark prompt. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.say("Benchmark prompt reset to built-in corpus", true);
+    }
+
+    pub fn clear_engine_bin(
+        &mut self,
+        which: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut config = self.config.clone();
+        match which {
+            "rustingstrata" => config.rustingstrata_bin = None,
+            "llama-server" => config.llama_server_bin = None,
+            "llama-puli" => config.llama_puli_bin = None,
+            _ => return,
+        }
+        if let Err(e) = config.save() {
+            self.say(format!("Could not reset {which} path. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.doctor_at = None;
+        self.say(format!("{which} reset to auto-detect on PATH"), true);
+    }
+
+    pub fn save_paths_and_flags(&mut self, cx: &mut Context<Self>) {
+        let Some(ref inputs) = self.settings_inputs else {
+            return;
+        };
+        let clean = |s: String| {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        };
+        let prompt = clean(inputs.bench_prompt_input.read(cx).value().to_string());
+        if let Some(ref p) = prompt
+            && !std::path::Path::new(p).is_file()
+        {
+            self.say(format!("Benchmark prompt file not found: {p}"), false);
+            return;
+        }
+        let mut config = self.config.clone();
+        config.bench_prompt_file = prompt;
+        config.rustingstrata_bin = clean(inputs.strata_bin_input.read(cx).value().to_string());
+        config.llama_server_bin = clean(inputs.llama_bin_input.read(cx).value().to_string());
+        config.llama_puli_bin = clean(inputs.puli_bin_input.read(cx).value().to_string());
+        config.extra_strata_args = clean(inputs.extra_strata_input.read(cx).value().to_string());
+        config.extra_llama_args = clean(inputs.extra_llama_input.read(cx).value().to_string());
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save paths & flags. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say("Saved engine paths and extra CLI flags", true);
+    }
+
+    pub fn auto_detect_pc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hw = crate::tuner::HardwareProfile::from_sys(&self.info, &self.config);
+        let vram = hw.recommended_vram_margin_mb();
+        let ram = hw.recommended_ram_margin_mb();
+        let renderer = crate::gpu::recommended(hw.has_igpu);
+        let backend = if self.info.vram_total == 0 {
+            "cpu"
+        } else {
+            "auto"
+        };
+        let mut config = self.config.clone();
+        config.vram_margin_mb = vram;
+        config.ram_margin_mb = ram;
+        config.renderer = renderer.into();
+        config.backend = backend.into();
+        config.gpu_devices = "0".into();
+        config.layer_split = None;
+        if let Err(e) = config.save() {
+            self.say(format!("Could not save detected settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            format!(
+                "Auto-detected: backend {backend} · {} MiB VRAM · {} MiB RAM · UI {renderer}",
+                widgets::count(vram),
+                widgets::count(ram)
+            ),
+            true,
+        );
+    }
+
+    pub fn reset_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Config::default();
+        let mut config = self.config.clone();
+        config.addr = defaults.addr;
+        config.log_file = defaults.log_file;
+        config.backend = defaults.backend;
+        config.gpu_devices = defaults.gpu_devices;
+        config.layer_split = None;
+        config.cpu_threads = None;
+        config.vram_margin_mb = 0;
+        config.ram_margin_mb = 0;
+        config.cache_ram_mb = None;
+        config.max_ram_mb = None;
+        config.llama_gpu_layers = None;
+        config.llama_flash_attn = defaults.llama_flash_attn;
+        config.renderer = defaults.renderer;
+        config.opencode_output = None;
+        config.opencode_config_path = None;
+        config.bench_prompt_file = None;
+        config.rustingstrata_bin = None;
+        config.llama_server_bin = None;
+        config.llama_puli_bin = None;
+        config.extra_strata_args = None;
+        config.extra_llama_args = None;
+        if let Err(e) = config.save() {
+            self.say(format!("Could not reset settings. {e}"), false);
+            return;
+        }
+        self.config = config;
+        self.sync_settings_inputs(window, cx);
+        self.doctor_at = None;
+        let _ = self
+            .work
+            .send(poller::Work::Refresh(Box::new(self.config.clone())));
+        self.say(
+            "General settings reset to portable defaults (models & profiles kept)",
+            true,
+        );
+    }
+
     pub fn toggle_tune_kv(&mut self, kv: &str) {
         let mut config = self.config.clone();
         if let Err(e) = config.toggle_tune_kv(kv) {
@@ -2020,7 +2732,7 @@ impl Brain {
                 };
                 div()
                     .w_full()
-                    .h(px(56.))
+                    .h(px(52.))
                     .flex_shrink_0()
                     .border_l(px(3.))
                     .border_color(if active {
@@ -2265,12 +2977,16 @@ impl Brain {
             Tab::Requests => requests::render(self, cx),
             Tab::Logs => logs::render(self, cx),
             Tab::Doctor => doctor::render(self, cx),
+            Tab::Settings => settings::render(self, cx),
         }
     }
 }
 
 impl Render for Brain {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tab == Tab::Settings && self.settings_inputs.is_none() {
+            self.init_settings_inputs(window, cx);
+        }
         let height = window.viewport_size().height;
         if self.last_height != height {
             self.reveal_profile = true;

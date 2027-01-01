@@ -420,12 +420,13 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .mr_1()
                                         .child("UI"),
                                 )
-                                .children(["software", "auto", "nvidia", "intel"].into_iter().map(|r| {
+                                .children(["software", "auto", "nvidia", "amd", "intel"].into_iter().map(|r| {
                                     let active = renderer.eq_ignore_ascii_case(r);
                                     let label = match r {
                                         "software" => "Software",
                                         "auto" => "Auto",
                                         "nvidia" => "NVIDIA",
+                                        "amd" => "AMD",
                                         _ => "Intel",
                                     };
                                     widgets::chip(
@@ -1841,7 +1842,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .child(widgets::kv(
                         "Profile hardware",
                         if app.config.gpu_profile.is_empty() {
-                            "Legacy 4 GiB RTX 3050 defaults".into()
+                            "Default starter profiles (run Generate or Auto-Tune)".into()
                         } else {
                             app.config.gpu_profile.clone()
                         },
