@@ -1,7 +1,7 @@
 //! Live throughput and launch profiles.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, Styled, div, px, rgb};
+use gpui::{AnyElement, Context, Hsla, IntoElement, Styled, div, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::{Disableable, Icon};
@@ -331,7 +331,7 @@ fn render_detail(
                 .compact()
                 .disabled(app.tune.running || app.stopping || !model_ready)
                 .label("Ext Tune")
-                .tooltip("Extended tune: keep KV, context & VRAM reserve fixed; test chunk, KV placement, MTP, PLE, Spec & CPU tuning for this profile's goal")
+                .tooltip("Keep KV format and context fixed; sweep chunk, KV placement, drafts, PLE, spec lookup, and CPU flags")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.start_tune(TuneMode::ExtendedProfile(ext_profile_name.clone()));
                     cx.notify();
@@ -419,12 +419,12 @@ fn render_detail(
     };
     let effective_margin = app.config.effective_vram_margin(p);
     let margin_label = match p.vram_margin_mb {
-        Some(0) => "Engine default (override)".into(),
+        Some(0) => "Default (override)".into(),
         Some(mb) => format!("{} MiB (override)", widgets::count(mb)),
         None if effective_margin > 0 => {
             format!("{} MiB (global)", widgets::count(effective_margin))
         }
-        None => "Engine default (512 MiB)".into(),
+        None => "Default (512 MiB)".into(),
     };
     let mtp_label = if app.config.mtp_enabled(p) {
         if is_llama {
@@ -568,7 +568,7 @@ fn render_detail(
                             div()
                                 .text_size(px(13.))
                                 .text_color(theme::text())
-                                .child("Profile did not fit or failed on this GPU"),
+                                .child("Failed on this GPU"),
                         ),
                 )
             }),
@@ -577,7 +577,7 @@ fn render_detail(
 }
 
 fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyElement {
-    let row = |label: &'static str, controls: AnyElement| {
+    let row = |label: AnyElement, controls: AnyElement| {
         div()
             .flex()
             .items_center()
@@ -586,14 +586,19 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
             .py(px(6.))
             .border_b_1()
             .border_color(theme::border_soft())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .flex_shrink_0()
-                    .child(label),
-            )
+            .child(label)
             .child(controls)
+    };
+    let plain = |text: &'static str| -> AnyElement {
+        div()
+            .text_size(px(12.))
+            .text_color(theme::text_dim())
+            .flex_shrink_0()
+            .child(text)
+            .into_any_element()
+    };
+    let tip_lbl = |id: &'static str, text: &'static str, tip: &'static str| -> AnyElement {
+        widgets::hint_label(id, text, tip).into_any_element()
     };
 
     let is_llama = app.config.profile_engine(draft) == crate::server::Engine::LlamaServer;
@@ -705,7 +710,7 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
         .flex_col()
         .gap_1()
         .child(row(
-            "Name",
+            plain("Name"),
             div()
                 .flex()
                 .items_center()
@@ -717,10 +722,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                         .h(px(28.))
                         .bordered(true),
                 )
-                .child(widgets::chip(
+                .child(widgets::chip_tip(
                     "ed-auto-name",
                     "Auto",
                     app.editing_auto_name,
+                    "Generate profile name automatically from settings",
                     cx.listener(|this, _, window, cx| {
                         this.toggle_editing_auto_name(window, cx);
                         cx.notify();
@@ -729,7 +735,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "Goal",
+            tip_lbl(
+                "ed-tip-goal",
+                "Goal",
+                "Target metric Auto-Tune optimizes for this profile",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -753,7 +763,7 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "Context",
+            plain("Context"),
             div()
                 .flex()
                 .items_center()
@@ -777,7 +787,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "KV format",
+            tip_lbl(
+                "ed-tip-kv",
+                "KV format",
+                "KV cache quantization (lower bits fit longer context; higher bits keep full precision)",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -804,7 +818,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "KV placement",
+            tip_lbl(
+                "ed-tip-kvhost",
+                "KV placement",
+                "Keep KV cache in GPU VRAM (faster) or Host RAM (frees VRAM for experts / longer context)",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -837,7 +855,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "Prefill chunk",
+            tip_lbl(
+                "ed-tip-chunk",
+                "Prefill chunk",
+                "Prompt tokens processed per batch step (larger = faster prefill, more VRAM)",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -861,11 +883,15 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            if is_llama {
-                "DFlash & n_max"
-            } else {
-                "MTP & drafts"
-            },
+            tip_lbl(
+                "ed-tip-mtp",
+                if is_llama {
+                    "DFlash & n_max"
+                } else {
+                    "MTP & drafts"
+                },
+                "Speculative draft tokens verified per decode step",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -905,7 +931,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "VRAM reserve",
+            tip_lbl(
+                "ed-tip-margin",
+                "VRAM reserve",
+                "VRAM kept free for desktop apps (Global inherits Settings)",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -928,7 +958,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            "Reasoning",
+            tip_lbl(
+                "ed-tip-effort",
+                "Reasoning",
+                "Default reasoning effort level sent when a request does not specify one",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -950,11 +984,15 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                 .into_any_element(),
         ))
         .child(row(
-            if is_llama {
-                "Spec / Parallel"
-            } else {
-                "PLE / Spec / Parallel"
-            },
+            tip_lbl(
+                "ed-tip-advanced",
+                if is_llama {
+                    "Spec / Parallel"
+                } else {
+                    "PLE / Spec / Parallel"
+                },
+                "PLE n-gram table placement, speculative context lookup, and concurrent request slots",
+            ),
             div()
                 .flex()
                 .items_center()
@@ -965,10 +1003,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                     d.children(ple_opts.iter().map(|&(label, val)| {
                         let active = draft.ple_rows.as_deref() == val
                             || (val == Some("auto") && draft.ple_rows.is_none());
-                        widgets::chip(
+                        widgets::chip_tip(
                             format!("ed-ple-{label}"),
                             format!("PLE:{label}"),
                             active,
+                            "Per-layer embedding table placement (RAM = faster, Disk = lower RAM use)",
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(ref mut d) = this.editing_profile {
                                     d.ple_rows = val.map(String::from);
@@ -979,10 +1018,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                     }))
                 })
                 .children(spec_opts.iter().map(|&(label, val)| {
-                    widgets::chip(
+                    widgets::chip_tip(
                         format!("ed-spec-{label}"),
                         format!("Spec:{label}"),
                         draft.spec_type.as_deref() == val,
+                        "Context-lookup speculative drafter matching repeated prompt n-grams",
                         cx.listener(move |this, _, _, cx| {
                             if let Some(ref mut d) = this.editing_profile {
                                 d.spec_type = val.map(String::from);
@@ -992,10 +1032,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                     )
                 }))
                 .children([1u32, 2, 4].into_iter().map(|n| {
-                    widgets::chip(
+                    widgets::chip_tip(
                         format!("ed-par-{n}"),
                         format!("×{n} slot"),
                         draft.parallel.unwrap_or(1) == n,
+                        "Concurrent parallel request slots",
                         cx.listener(move |this, _, _, cx| {
                             if let Some(ref mut d) = this.editing_profile {
                                 d.parallel = if n == 1 { None } else { Some(n) };
@@ -1008,7 +1049,7 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
         ))
         .when(!is_llama, |d| {
             d.child(row(
-                "CPU tuning",
+                plain("CPU tuning"),
                 div()
                     .flex()
                     .items_center()
@@ -1019,13 +1060,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(theme::text_dim())
-                                    .child("Pin cores"),
-                            )
+                            .child(widgets::hint_label(
+                                "ed-tip-pin",
+                                "Pin cores",
+                                "Pin CPU expert workers to physical cores and reserve core 0 for the GPU driver",
+                            ))
                             .child(widgets::pixel_switch(
                                 "ed-pin-toggle",
                                 draft.pin,
@@ -1042,12 +1081,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .child("Prefill CPU"),
-                            )
+                            .child(widgets::hint_label(
+                                "ed-tip-pcpu",
+                                "Prefill CPU",
+                                "Compute uncached experts on CPU during prompt prefill",
+                            ))
                             .child(widgets::pixel_switch(
                                 "ed-pcpu-toggle",
                                 draft.prefill_cpu,
@@ -1064,12 +1102,11 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .child("Fast CPU"),
-                            )
+                            .child(widgets::hint_label(
+                                "ed-tip-fcpu",
+                                "Fast CPU",
+                                "Accelerate CPU expert compute with Q8_K activations (slightly alters logits)",
+                            ))
                             .child(widgets::pixel_switch(
                                 "ed-fcpu-toggle",
                                 draft.fast_cpu,
@@ -1099,7 +1136,7 @@ fn render_editor(app: &Brain, draft: &Profile, cx: &mut Context<Brain>) -> AnyEl
         } else {
             format!("Edit · {shown_name}")
         },
-        Some("Rich profile settings".into()),
+        None,
         Some(header_actions.into_any_element()),
         body,
     )

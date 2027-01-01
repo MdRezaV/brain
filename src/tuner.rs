@@ -2591,7 +2591,7 @@ fn run_top2_confirmation<F>(
         }
         *step += 1;
         *est_total = (*est_total).max(*step);
-        let label = format!("★ {}", label_fn(orig_prof));
+        let label = format!("Verify {}", label_fn(orig_prof));
         let detail = format!(
             "confirm {confirm_reps}× · {}",
             trial_detail(&display_cfg, orig_prof)
@@ -4665,7 +4665,7 @@ where
             *est_total = (*est_total).max(*step);
             let display_cfg = bench_ctx.effective_cfg(cfg);
             let label = format!(
-                "★ {} {} c{}",
+                "Verify {} {} c{}",
                 track.label,
                 ctx_k_label(winner.ctx),
                 winner.chunk

@@ -220,7 +220,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .disabled(busy || cfg.is_empty())
                                 .icon(Icon::new(IconName::Check))
                                 .label(if busy { "Applying…" } else { "Apply limits" })
-                                .tooltip("Apply selected power limits now via Polkit authentication")
+                                .tooltip("Apply selected power limits live via Polkit without restarting the server")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.apply_power_limits();
                                     cx.notify();
@@ -249,60 +249,52 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .mr_1()
                                 .child("Presets"),
                         )
-                        .child(widgets::chip(
+                        .child(widgets::chip_tip(
                             "power-preset-eco",
-                            "Eco / Quiet",
+                            "Eco",
                             cfg == eco_preset,
+                            "Min GPU power, ~55% CPU TDP, capped clock, turbo off",
                             cx.listener(move |this, _, _, cx| {
                                 let p = eco_preset.clone();
-                                this.update_power(
-                                    "Loaded Eco / Quiet power preset — click Apply limits",
-                                    |c| *c = p,
-                                );
+                                this.update_power("Eco preset loaded", |c| *c = p);
                                 cx.notify();
                             }),
                         ))
-                        .child(widgets::chip(
+                        .child(widgets::chip_tip(
                             "power-preset-bal",
                             "Balanced",
                             cfg == bal_preset,
+                            "85% default GPU power, stock CPU TDP, turbo on",
                             cx.listener(move |this, _, _, cx| {
                                 let p = bal_preset.clone();
-                                this.update_power(
-                                    "Loaded Balanced power preset — click Apply limits",
-                                    |c| *c = p,
-                                );
+                                this.update_power("Balanced preset loaded", |c| *c = p);
                                 cx.notify();
                             }),
                         ))
-                        .child(widgets::chip(
+                        .child(widgets::chip_tip(
                             "power-preset-perf",
                             "Performance",
                             cfg == perf_preset,
+                            "Max GPU power, raised CPU PL1/PL2, performance EPP",
                             cx.listener(move |this, _, _, cx| {
                                 let p = perf_preset.clone();
-                                this.update_power(
-                                    "Loaded Performance power preset — click Apply limits",
-                                    |c| *c = p,
-                                );
+                                this.update_power("Performance preset loaded", |c| *c = p);
                                 cx.notify();
                             }),
                         ))
-                        .child(widgets::chip(
+                        .child(widgets::chip_tip(
                             "power-preset-clear",
-                            "Clear targets",
+                            "Clear",
                             cfg.is_empty(),
+                            "Clear staged targets without changing hardware",
                             cx.listener(|this, _, _, cx| {
-                                this.update_power("Cleared pending power targets", |c| {
+                                this.update_power("Cleared power targets", |c| {
                                     *c = PowerConfig::default();
                                 });
                                 cx.notify();
                             }),
                         )),
-                )
-                .child(widgets::tag(
-                    "Changes apply live via pkexec without restarting rustingstrata",
-                )),
+                ),
         );
 
     // ---- Left panel: GPU Power Limit --------------------------------------
@@ -375,12 +367,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .px_2()
                         .py(px(8.))
                         .bg(theme::surface_raised())
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("Power limit target"),
-                        )
+                        .child(widgets::hint_label(
+                            "tip-gpu-pl-target",
+                            "Power limit",
+                            "Applied via nvidia-smi -pl; resets to hardware default on reboot",
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -495,15 +486,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     "Hardware range",
                     format!("{gpu_min}–{gpu_max} W · Default {gpu_def} W"),
                 ))
-                .child(widgets::tag(
-                    "Uses nvidia-smi -i 0 -pl <W>. Resets on reboot unless reapplied.",
-                ))
                 .into_any_element()
         } else {
-            widgets::empty(
-                IconName::Cpu,
-                "No NVIDIA GPU power control detected (nvidia-smi unavailable)",
-            )
+            widgets::empty(IconName::Cpu, "GPU power control unavailable")
         };
 
     let gpu_panel = widgets::panel(
@@ -536,12 +521,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("RAPL PL1 (Sustained)"),
-                        )
+                        .child(widgets::hint_label(
+                            "tip-rapl-pl1",
+                            "RAPL PL1",
+                            "Long-term sustained CPU package power limit (watts)",
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -653,12 +637,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("RAPL PL2 (Burst)"),
-                        )
+                        .child(widgets::hint_label(
+                            "tip-rapl-pl2",
+                            "RAPL PL2",
+                            "Short-term turbo burst CPU package power limit (watts)",
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -954,12 +937,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("Energy Preference"),
-                        )
+                        .child(widgets::hint_label(
+                            "tip-cpu-epp",
+                            "EPP",
+                            "CPU Energy Performance Preference (efficiency vs responsiveness)",
+                        ))
                         .child(widgets::tag(
                             state.cpu.epp_current.clone().unwrap_or_else(|| "—".into()),
                         )),
@@ -1004,11 +986,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let cpu_panel = widgets::panel(
         "CPU Power & Frequency",
-        Some(if state.cpu.cores > 0 {
-            format!("{} cores · TDP {cpu_tdp} W", state.cpu.cores)
-        } else {
-            "Linux sysfs".into()
-        }),
+        (state.cpu.cores > 0).then(|| format!("{} cores · TDP {cpu_tdp} W", state.cpu.cores)),
         cpu_rows,
     );
 

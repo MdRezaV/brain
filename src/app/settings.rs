@@ -1,4 +1,4 @@
-//! General machine, hardware, compute, memory, engine path, and integration settings.
+//! Machine, compute, memory, path, and integration settings.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, SharedString, Styled, div, px};
@@ -7,11 +7,9 @@ use gpui_component::input::Input;
 use gpui_component::{Disableable, Icon, Sizable};
 use gpui_kit_assets::IconName;
 
-use super::{Brain, BrowseTarget, ctx_text, widgets};
+use super::{Brain, BrowseTarget, widgets};
 use crate::theme;
 
-/// Non-scrolling structured card matching the panel header visual language so the
-/// Settings page scrolls smoothly as a single document without nested scrollbars.
 fn section(
     title: impl Into<SharedString>,
     subtitle: Option<String>,
@@ -60,18 +58,20 @@ fn section(
         .child(div().p_3().flex().flex_col().gap_3().child(body))
 }
 
-fn field_row(label: impl Into<SharedString>, control: impl IntoElement) -> impl IntoElement {
+fn field_row(label: impl IntoElement, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_dim())
-                .child(label.into()),
-        )
+        .child(div().flex().items_center().child(label))
         .child(control)
+}
+
+fn plain_label(text: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_size(px(12.))
+        .text_color(theme::text_dim())
+        .child(text.into())
 }
 
 fn bin_exists(cmd: &str) -> bool {
@@ -123,12 +123,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let cur_renderer = app.config.renderer.clone();
     let cur_oc_output = app.config.opencode_output;
 
-    // ---- Top summary bar: Detected machine & quick actions -----------------
     let detected_gpu = if app.info.gpu_name.is_empty() {
-        "No discrete GPU detected (CPU mode ready)".to_string()
+        "CPU only".to_string()
     } else if app.info.vram_total > 0 {
         format!(
-            "{} · {} VRAM",
+            "{} · {}",
             app.info.gpu_name,
             crate::sys::mib(app.info.vram_total)
         )
@@ -136,14 +135,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         app.info.gpu_name.clone()
     };
     let host_summary = format!(
-        "{} RAM · {} cores · {} · Config {}",
+        "{} RAM · {} cores · {}",
         crate::sys::mib(hw.ram_total_mb),
         hw.cores,
-        if hw.has_igpu {
-            "Dual-GPU"
-        } else {
-            "Single-GPU"
-        },
         config_path
     );
 
@@ -182,7 +176,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .text_color(theme::text())
                                 .child(detected_gpu),
                         )
-                        .child(widgets::tag(format!("Backend {}", cur_backend.to_uppercase()))),
+                        .child(widgets::tag(cur_backend.to_uppercase())),
                 )
                 .child(widgets::tag(host_summary)),
         )
@@ -197,8 +191,10 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .compact()
                         .disabled(busy)
                         .icon(Icon::new(IconName::RefreshCw))
-                        .label("Auto-detect PC")
-                        .tooltip("Apply recommended backend, VRAM/RAM reserves, and Vulkan UI renderer for this machine")
+                        .label("Auto-detect")
+                        .tooltip(
+                            "Apply recommended backend, reserves, and UI renderer for this machine",
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.auto_detect_pc(window, cx);
                             cx.notify();
@@ -209,8 +205,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .ghost()
                         .compact()
                         .disabled(busy)
-                        .label("Reset defaults")
-                        .tooltip("Reset general settings to portable defaults while keeping your models and profiles")
+                        .label("Reset")
+                        .tooltip("Reset general settings to defaults (keeps models and profiles)")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reset_general_settings(window, cx);
                             cx.notify();
@@ -218,7 +214,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 ),
         );
 
-    // ---- Card 1: Server & Network -----------------------------------------
+    // ---- Server & Network --------------------------------------------------
     let addr_presets: &[(&str, &str)] = &[
         ("Local :8080", "127.0.0.1:8080"),
         ("LAN :8080", "0.0.0.0:8080"),
@@ -227,7 +223,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let network_card = section(
         "Server & Network",
-        Some("Bind address & logs".into()),
+        None,
         Some(
             Button::new("settings-save-net")
                 .primary()
@@ -245,38 +241,42 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .flex_col()
             .gap_3()
             .child(field_row(
-                "Bind address (HOST:PORT)",
+                widgets::hint_label(
+                    "tip-bind-addr",
+                    "Bind address",
+                    "HOST:PORT the server listens on (restart server to bind a new port)",
+                ),
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(Input::new(&addr_input).small())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(addr_presets.iter().map(|&(label, preset)| {
-                                widgets::chip(
-                                    format!("addr-preset-{preset}"),
-                                    label,
-                                    cur_addr == preset,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.set_addr_preset(preset, window, cx);
-                                        cx.notify();
-                                    }),
-                                )
-                            })),
-                    ),
+                    .child(div().flex().items_center().gap_1().flex_wrap().children(
+                        addr_presets.iter().map(|&(label, preset)| {
+                            widgets::chip(
+                                format!("addr-preset-{preset}"),
+                                label,
+                                cur_addr == preset,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.set_addr_preset(preset, window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    )),
             ))
             .child(field_row(
-                "Server log file",
+                plain_label("Server log"),
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().child(Input::new(&log_file_input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&log_file_input).small()),
+                    )
                     .child(
                         Button::new("settings-browse-log")
                             .secondary()
@@ -297,19 +297,16 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             })),
                     ),
             ))
-            .child(widgets::kv("State dir", app.config.state_dir.clone()))
-            .child(widgets::tag(
-                "Changing address or log file updates live monitoring immediately. Restart a running server to bind a new port.",
-            )),
+            .child(widgets::kv("State dir", app.config.state_dir.clone())),
     );
 
-    // ---- Card 2: Compute & Hardware ---------------------------------------
-    let backend_choices: &[(&str, &str)] = &[
-        ("auto", "Auto"),
-        ("cuda", "CUDA"),
-        ("vulkan", "Vulkan"),
-        ("hip", "HIP"),
-        ("cpu", "CPU"),
+    // ---- Compute & Hardware ------------------------------------------------
+    let backend_choices: &[(&str, &str, &str)] = &[
+        ("auto", "Auto", "Use CUDA when available, otherwise Vulkan"),
+        ("cuda", "CUDA", "NVIDIA CUDA backend"),
+        ("vulkan", "Vulkan", "Cross-vendor Vulkan GPU backend"),
+        ("hip", "HIP", "AMD ROCm / HIP backend"),
+        ("cpu", "CPU", "Run inference on CPU only (no GPU offload)"),
     ];
     let device_presets: &[&str] = &["0", "1", "0,1"];
     let thread_presets: &[(&str, Option<u32>)] = &[
@@ -321,189 +318,215 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ("16", Some(16)),
     ];
     let ngl_presets: &[(&str, Option<u32>)] = &[
-        ("All (999)", None),
-        ("CPU (0)", Some(0)),
+        ("All", None),
+        ("0", Some(0)),
         ("16", Some(16)),
         ("32", Some(32)),
         ("48", Some(48)),
     ];
     let fa_choices: &[(&str, &str)] = &[("on", "On"), ("auto", "Auto"), ("off", "Off")];
 
-    let compute_card =
-        section(
-            "Compute & Hardware",
-            Some("Backend, multi-GPU & threads".into()),
-            Some(
-                Button::new("settings-save-compute")
-                    .primary()
-                    .compact()
-                    .disabled(busy)
-                    .label("Apply")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_compute_text_settings(cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(field_row(
-                    "Inference backend (CUDA / Vulkan / ROCm HIP / CPU)",
-                    div().flex().items_center().gap_1().flex_wrap().children(
-                        backend_choices.iter().map(|&(key, label)| {
-                            widgets::chip(
-                                format!("backend-{key}"),
-                                label,
-                                cur_backend == key,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_backend(key);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
+    let compute_card = section(
+        "Compute & Hardware",
+        None,
+        Some(
+            Button::new("settings-save-compute")
+                .primary()
+                .compact()
+                .disabled(busy)
+                .label("Apply")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.save_compute_text_settings(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ),
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(field_row(
+                plain_label("Backend"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(backend_choices.iter().map(|&(key, label, tip)| {
+                        widgets::chip_tip(
+                            format!("backend-{key}"),
+                            label,
+                            cur_backend == key,
+                            tip,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_backend(key);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-gpu-devices",
+                    "GPU devices",
+                    "GPU index (0, 1, 0,1) or llama.cpp backend device name (e.g. Vulkan0)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&gpu_devices_input).small()),
+                    )
+                    .children(device_presets.iter().map(|&preset| {
+                        widgets::chip(
+                            format!("dev-preset-{preset}"),
+                            preset,
+                            cur_devices == preset,
+                            cx.listener(move |this, _, window, cx| {
+                                this.set_gpu_devices_preset(preset, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-layer-split",
+                    "Layer split",
+                    "Per-GPU layer share for multi-GPU setups, e.g. 50,50 or 30,70 (Auto splits by free VRAM)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&layer_split_input).small()),
+                    )
+                    .child(
+                        Button::new("settings-clear-split")
+                            .ghost()
+                            .compact()
+                            .label("Auto")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_layer_split(window, cx);
+                                cx.notify();
+                            })),
                     ),
-                ))
-                .child(field_row(
-                    "GPU device(s) (--device / --main-gpu)",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&gpu_devices_input).small()),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-cpu-threads",
+                    "CPU threads",
+                    "Override CPU worker thread count (--threads); Auto uses physical cores / calibration",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        Button::new("threads-down")
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Minus))
+                            .accessibility_label("Decrease CPU threads")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_cpu_threads(-1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .text_center()
+                            .text_size(px(12.))
+                            .font_family(theme::MONO)
+                            .text_color(theme::accent())
+                            .child(match cur_threads {
+                                Some(n) => n.to_string(),
+                                None => "Auto".into(),
+                            }),
+                    )
+                    .child(
+                        Button::new("threads-up")
+                            .ghost()
+                            .compact()
+                            .icon(Icon::new(IconName::Plus))
+                            .accessibility_label("Increase CPU threads")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_cpu_threads(1);
+                                cx.notify();
+                            })),
+                    )
+                    .children(thread_presets.iter().map(|&(label, val)| {
+                        widgets::chip(
+                            format!("threads-preset-{label}"),
+                            label,
+                            cur_threads == val,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_cpu_threads(val);
+                                cx.notify();
+                            }),
                         )
-                        .children(device_presets.iter().map(|&preset| {
-                            widgets::chip(
-                                format!("dev-preset-{preset}"),
-                                preset,
-                                cur_devices == preset,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.set_gpu_devices_preset(preset, window, cx);
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                ))
-                .child(field_row(
-                    "Multi-GPU layer split (--split / --tensor-split)",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&layer_split_input).small()),
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-llama-ngl",
+                    "GPU layers (llama.cpp)",
+                    "Layers offloaded to VRAM (--n-gpu-layers; All = 999, 0 = CPU only)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(ngl_presets.iter().map(|&(label, val)| {
+                        widgets::chip(
+                            format!("ngl-preset-{label}"),
+                            label,
+                            cur_ngl == val,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_llama_gpu_layers(val);
+                                cx.notify();
+                            }),
                         )
-                        .child(
-                            Button::new("settings-clear-split")
-                                .ghost()
-                                .compact()
-                                .label("Auto")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_layer_split(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                ))
-                .child(field_row(
-                    "CPU worker threads (--threads)",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(
-                            Button::new("threads-down")
-                                .ghost()
-                                .compact()
-                                .icon(Icon::new(IconName::Minus))
-                                .accessibility_label("Decrease CPU threads")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_cpu_threads(-1);
-                                    cx.notify();
-                                })),
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-flash-attn",
+                    "Flash Attention (llama.cpp)",
+                    "Enable Flash Attention kernels (--flash-attn); use Auto or Off on unsupported GPUs",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(fa_choices.iter().map(|&(key, label)| {
+                        widgets::chip(
+                            format!("fa-{key}"),
+                            label,
+                            cur_fa == key,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_llama_flash_attn(key);
+                                cx.notify();
+                            }),
                         )
-                        .child(
-                            div()
-                                .w(px(46.))
-                                .text_center()
-                                .text_size(px(12.))
-                                .font_family(theme::MONO)
-                                .text_color(theme::accent())
-                                .child(match cur_threads {
-                                    Some(n) => n.to_string(),
-                                    None => "Auto".into(),
-                                }),
-                        )
-                        .child(
-                            Button::new("threads-up")
-                                .ghost()
-                                .compact()
-                                .icon(Icon::new(IconName::Plus))
-                                .accessibility_label("Increase CPU threads")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_cpu_threads(1);
-                                    cx.notify();
-                                })),
-                        )
-                        .children(thread_presets.iter().map(|&(label, val)| {
-                            widgets::chip(
-                                format!("threads-preset-{label}"),
-                                label,
-                                cur_threads == val,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_cpu_threads(val);
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                ))
-                .child(field_row(
-                    "llama.cpp GPU layers (--n-gpu-layers)",
-                    div().flex().items_center().gap_1().flex_wrap().children(
-                        ngl_presets.iter().map(|&(label, val)| {
-                            widgets::chip(
-                                format!("ngl-preset-{label}"),
-                                label,
-                                cur_ngl == val,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_llama_gpu_layers(val);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ),
-                ))
-                .child(field_row(
-                    "llama.cpp Flash Attention (--flash-attn)",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .children(fa_choices.iter().map(|&(key, label)| {
-                            widgets::chip(
-                                format!("fa-{key}"),
-                                label,
-                                cur_fa == key,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_llama_flash_attn(key);
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                )),
-        );
+                    })),
+            )),
+    );
 
-    // ---- Card 3: Memory & Reserves ----------------------------------------
+    // ---- Memory & Reserves -------------------------------------------------
     let vram_presets: &[(&str, u64)] = &[
-        ("Engine", 0),
+        ("Auto", 0),
         ("512M", 512),
         ("1G", 1024),
         ("2G", 2048),
@@ -511,15 +534,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ("4G", 4096),
     ];
     let ram_presets: &[(&str, u64)] = &[
-        ("Engine", 0),
+        ("Auto", 0),
         ("512M", 512),
         ("2G", 2048),
         ("4G", 4096),
         ("8G", 8192),
     ];
     let cache_ram_presets: &[(&str, Option<u64>)] = &[
-        ("Default", None),
-        ("Off (0)", Some(0)),
+        ("Auto", None),
+        ("Off", Some(0)),
         ("1G", Some(1024)),
         ("2G", Some(2048)),
         ("4G", Some(4096)),
@@ -536,125 +559,146 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ("64G", Some(65536)),
     ];
 
-    let memory_card =
-        section(
-            "Memory & Reserves",
-            Some(format!(
-                "AI VRAM budget {}",
-                crate::sys::mib(hw.ai_budget_mb)
+    let memory_card = section(
+        "Memory & Reserves",
+        Some(format!("Budget {}", crate::sys::mib(hw.ai_budget_mb))),
+        None,
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-vram-reserve",
+                    "VRAM reserve",
+                    "MiB of VRAM kept free for the desktop and display compositor (--vram-margin)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        Button::new("set-vram-down")
+                            .ghost()
+                            .compact()
+                            .disabled(busy || cur_vram == 0)
+                            .icon(Icon::new(IconName::Minus))
+                            .accessibility_label("Decrease VRAM reserve")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_vram_margin(-256);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(70.))
+                            .text_center()
+                            .text_size(px(12.))
+                            .font_family(theme::MONO)
+                            .text_color(theme::accent())
+                            .child(if cur_vram > 0 {
+                                format!("{} MiB", widgets::count(cur_vram))
+                            } else {
+                                "Auto".into()
+                            }),
+                    )
+                    .child(
+                        Button::new("set-vram-up")
+                            .ghost()
+                            .compact()
+                            .disabled(busy)
+                            .icon(Icon::new(IconName::Plus))
+                            .accessibility_label("Increase VRAM reserve")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_vram_margin(256);
+                                cx.notify();
+                            })),
+                    )
+                    .children(vram_presets.iter().map(|&(label, mb)| {
+                        widgets::chip(
+                            format!("set-vram-{mb}"),
+                            label,
+                            cur_vram == mb,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_vram_margin(mb);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-ram-reserve",
+                    "RAM reserve",
+                    "MiB of host RAM kept free for the OS (--ram-margin)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(ram_presets.iter().map(|&(label, mb)| {
+                        widgets::chip(
+                            format!("set-ram-{mb}"),
+                            label,
+                            cur_ram == mb,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_ram_margin(mb);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-cache-ram",
+                    "Prefix cache",
+                    "Host RAM reserved for cached prompt prefixes (--cache-ram; Off disables)",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(cache_ram_presets.iter().map(|&(label, val)| {
+                        widgets::chip(
+                            format!("set-cram-{label}"),
+                            label,
+                            cur_cache_ram == val,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_cache_ram(val);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            ))
+            .child(field_row(
+                widgets::hint_label(
+                    "tip-max-ram",
+                    "Max RAM cap",
+                    "Absolute host RAM cap for RustingStrata (--max-ram); overrides RAM reserve when set",
+                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(max_ram_presets.iter().map(|&(label, val)| {
+                        widgets::chip(
+                            format!("set-maxram-{label}"),
+                            label,
+                            cur_max_ram == val,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_max_ram(val);
+                                cx.notify();
+                            }),
+                        )
+                    })),
             )),
-            None,
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(field_row(
-                    "Desktop VRAM reserve (--vram-margin)",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_wrap()
-                        .child(
-                            Button::new("set-vram-down")
-                                .ghost()
-                                .compact()
-                                .disabled(busy || cur_vram == 0)
-                                .icon(Icon::new(IconName::Minus))
-                                .accessibility_label("Decrease VRAM reserve")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_vram_margin(-256);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(70.))
-                                .text_center()
-                                .text_size(px(12.))
-                                .font_family(theme::MONO)
-                                .text_color(theme::accent())
-                                .child(if cur_vram > 0 {
-                                    format!("{} MiB", widgets::count(cur_vram))
-                                } else {
-                                    "Engine".into()
-                                }),
-                        )
-                        .child(
-                            Button::new("set-vram-up")
-                                .ghost()
-                                .compact()
-                                .disabled(busy)
-                                .icon(Icon::new(IconName::Plus))
-                                .accessibility_label("Increase VRAM reserve")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.step_vram_margin(256);
-                                    cx.notify();
-                                })),
-                        )
-                        .children(vram_presets.iter().map(|&(label, mb)| {
-                            widgets::chip(
-                                format!("set-vram-{mb}"),
-                                label,
-                                cur_vram == mb,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_vram_margin(mb);
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                ))
-                .child(field_row(
-                    "Host RAM reserve for OS & desktop (--ram-margin)",
-                    div().flex().items_center().gap_1().flex_wrap().children(
-                        ram_presets.iter().map(|&(label, mb)| {
-                            widgets::chip(
-                                format!("set-ram-{mb}"),
-                                label,
-                                cur_ram == mb,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_ram_margin(mb);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ),
-                ))
-                .child(field_row(
-                    "Host prefix cache RAM (--cache-ram)",
-                    div().flex().items_center().gap_1().flex_wrap().children(
-                        cache_ram_presets.iter().map(|&(label, val)| {
-                            widgets::chip(
-                                format!("set-cram-{label}"),
-                                label,
-                                cur_cache_ram == val,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_cache_ram(val);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ),
-                ))
-                .child(field_row(
-                    "Absolute host RAM cap (--max-ram, RustingStrata)",
-                    div().flex().items_center().gap_1().flex_wrap().children(
-                        max_ram_presets.iter().map(|&(label, val)| {
-                            widgets::chip(
-                                format!("set-maxram-{label}"),
-                                label,
-                                cur_max_ram == val,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_max_ram(val);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ),
-                )),
-        );
+    );
 
-    // ---- Card 4: Desktop & OpenCode Integration ---------------------------
+    // ---- Desktop & OpenCode ------------------------------------------------
     let renderer_choices: &[(&str, &str, crate::gpu::Renderer)] = &[
         ("software", "Software", crate::gpu::Renderer::Software),
         ("auto", "Auto", crate::gpu::Renderer::Auto),
@@ -662,13 +706,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         ("amd", "AMD", crate::gpu::Renderer::Amd),
         ("intel", "Intel", crate::gpu::Renderer::Intel),
     ];
-    let installed_icds: Vec<&str> = renderer_choices
-        .iter()
-        .filter(|&&(_, _, r)| r != crate::gpu::Renderer::Auto && crate::gpu::has_icd(r))
-        .map(|&(_, label, _)| label)
-        .collect();
     let oc_out_presets: &[(&str, Option<u32>)] = &[
-        ("Auto (¼ ctx)", None),
+        ("Auto", None),
         ("8K", Some(8192)),
         ("16K", Some(16384)),
         ("32K", Some(32768)),
@@ -676,41 +715,42 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let desktop_card = section(
         "Desktop & OpenCode",
-        Some("UI renderer & editor sync".into()),
+        None,
         None,
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(field_row(
-                "Window Vulkan renderer (restart GUI to apply)",
+                widgets::hint_label(
+                    "tip-ui-renderer",
+                    "UI renderer",
+                    "Vulkan ICD used to draw this window (Software uses zero VRAM; restart UI to apply)",
+                ),
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_1()
-                    .child(div().flex().items_center().gap_1().flex_wrap().children(
-                        renderer_choices.iter().map(|&(key, label, variant)| {
-                            let installed = crate::gpu::has_icd(variant);
-                            let display = if installed {
-                                label.to_string()
-                            } else {
-                                format!("{label} (n/a)")
-                            };
-                            widgets::chip(
-                                format!("set-renderer-{key}"),
-                                display,
-                                cur_renderer.eq_ignore_ascii_case(key),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_renderer(key);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ))
-                    .child(widgets::tag(if installed_icds.is_empty() {
-                        "Detected Vulkan ICDs: session default only".to_string()
-                    } else {
-                        format!("Installed Vulkan ICDs: {}", installed_icds.join(" · "))
+                    .flex_wrap()
+                    .children(renderer_choices.iter().map(|&(key, label, variant)| {
+                        let installed = crate::gpu::has_icd(variant);
+                        let tip = if variant == crate::gpu::Renderer::Auto {
+                            "Follow desktop session Vulkan driver"
+                        } else if installed {
+                            "Vulkan ICD installed on this PC"
+                        } else {
+                            "Vulkan ICD not detected on this PC"
+                        };
+                        widgets::chip_tip(
+                            format!("set-renderer-{key}"),
+                            label,
+                            cur_renderer.eq_ignore_ascii_case(key),
+                            tip,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_renderer(key);
+                                cx.notify();
+                            }),
+                        )
                     })),
             ))
             .child(div().h(px(1.)).w_full().bg(theme::border_soft()))
@@ -725,23 +765,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .bg(theme::surface_raised())
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .child("OpenCode auto-configure"),
-                            )
-                            .child(widgets::tag(if app.opencode_active {
-                                "Active · Reverts automatically when server stops"
-                            } else {
-                                "Point OpenCode at local server on ready & revert on stop"
-                            })),
+                            .items_center()
+                            .gap_2()
+                            .child(widgets::hint_label(
+                                "tip-opencode-auto",
+                                "OpenCode auto-sync",
+                                "Point OpenCode at the local server when ready and revert to its previous config on stop",
+                            ))
+                            .when(app.opencode_active, |d| d.child(widgets::tag("Active"))),
                     )
                     .child(widgets::pixel_switch(
                         "settings-opencode-auto",
@@ -753,7 +785,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     )),
             )
             .child(field_row(
-                "OpenCode config file (opencode.json)",
+                plain_label("Config file"),
                 div()
                     .flex()
                     .items_center()
@@ -795,26 +827,35 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     ),
             ))
             .child(field_row(
-                "OpenCode reply limit (max_tokens)",
+                widgets::hint_label(
+                    "tip-oc-output",
+                    "Reply cap",
+                    "Max output tokens sent to OpenCode (Auto = 1/4 of context, 8K–32K)",
+                ),
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(div().flex().items_center().gap_1().flex_wrap().children(
-                        oc_out_presets.iter().map(|&(label, val)| {
-                            widgets::chip(
-                                format!("oc-out-{label}"),
-                                label,
-                                cur_oc_output == val,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_opencode_output(val);
-                                    cx.notify();
-                                }),
-                            )
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(oc_out_presets.iter().map(|&(label, val)| {
+                                widgets::chip(
+                                    format!("oc-out-{label}"),
+                                    label,
+                                    cur_oc_output == val,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_opencode_output(val);
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -824,7 +865,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 Button::new("settings-sync-oc")
                                     .secondary()
                                     .compact()
-                                    .label("Sync now")
+                                    .label("Sync")
+                                    .tooltip("Write active model and context to opencode.json")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sync_opencode_now();
                                         cx.notify();
@@ -836,6 +878,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     .compact()
                                     .disabled(!app.opencode_active)
                                     .label("Revert")
+                                    .tooltip("Restore opencode.json from backup")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.revert_opencode_now();
                                         cx.notify();
@@ -845,7 +888,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             )),
     );
 
-    // ---- Card 5 (Full width): Paths, Engine Binaries & Extra CLI Flags ----
+    // ---- Paths & Binaries --------------------------------------------------
     let resolved_strata = app.config.rustingstrata_cmd();
     let strata_ok = bin_exists(&resolved_strata);
     let resolved_llama = app
@@ -871,12 +914,17 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let bin_row = |id_prefix: &'static str,
                    title: &'static str,
+                   tip: Option<&'static str>,
                    resolved: String,
                    ok: bool,
                    input_entity: gpui::Entity<gpui_component::input::InputState>,
                    browse_target: BrowseTarget,
                    clear_key: &'static str,
                    cx: &mut Context<Brain>| {
+        let label_el: AnyElement = match tip {
+            Some(t) => widgets::hint_label(format!("tip-{id_prefix}"), title, t).into_any_element(),
+            None => plain_label(title).into_any_element(),
+        };
         div()
             .flex()
             .flex_col()
@@ -897,18 +945,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             } else {
                                 theme::text_muted()
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .child(title),
-                            ),
+                            .child(label_el),
                     )
-                    .child(widgets::tag(if ok {
-                        format!("Found: {resolved}")
-                    } else {
-                        format!("Not found ({resolved})")
-                    })),
+                    .child(widgets::tag(if ok { resolved } else { "Not found".into() })),
             )
             .child(
                 div()
@@ -943,16 +982,15 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             )
     };
 
-    let active_profile_ctx = ctx_text(app.profile().ctx as u64);
     let paths_card = section(
-        "Paths, Engine Binaries & Extra CLI Flags",
-        Some(format!("Active profile {} ({active_profile_ctx})", app.profile().name)),
+        "Paths & Binaries",
+        None,
         Some(
             Button::new("settings-save-paths")
                 .primary()
                 .compact()
                 .disabled(busy)
-                .label("Save paths & flags")
+                .label("Apply")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.save_paths_and_flags(cx);
                     cx.notify();
@@ -988,7 +1026,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(theme::text_muted())
-                                            .child("Primary models folder"),
+                                            .child("Models folder"),
                                     )
                                     .child(
                                         div()
@@ -1029,7 +1067,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(theme::text_muted())
-                                            .child("LoRA adapters folder"),
+                                            .child("LoRA folder"),
                                     )
                                     .child(
                                         div()
@@ -1052,7 +1090,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     ),
             )
             .child(field_row(
-                "Custom benchmark prompt file (--prompt-file)",
+                widgets::hint_label(
+                    "tip-bench-prompt",
+                    "Benchmark prompt",
+                    "Optional text file passed to Auto-Tune benchmarks instead of the built-in corpus",
+                ),
                 div()
                     .flex()
                     .items_center()
@@ -1086,7 +1128,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .child(div().h(px(1.)).w_full().bg(theme::border_soft()))
             .child(bin_row(
                 "strata-bin",
-                "rustingstrata executable",
+                "rustingstrata",
+                None,
                 resolved_strata,
                 strata_ok,
                 strata_bin_input,
@@ -1096,7 +1139,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             ))
             .child(bin_row(
                 "llama-bin",
-                "llama-server executable",
+                "llama-server",
+                None,
                 resolved_llama,
                 llama_ok,
                 llama_bin_input,
@@ -1106,7 +1150,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             ))
             .child(bin_row(
                 "puli-bin",
-                "llama-puli executable (optional TQ1_G fallback)",
+                "llama-puli",
+                Some("Optional patched llama.cpp binary used for TQ1_G models"),
                 resolved_puli,
                 puli_ok,
                 puli_bin_input,
@@ -1120,22 +1165,23 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .flex()
                     .gap_3()
                     .w_full()
-                    .child(
-                        div().flex_1().min_w_0().child(field_row(
-                            "Extra rustingstrata CLI flags",
-                            Input::new(&extra_strata_input).small(),
-                        )),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(field_row(
-                            "Extra llama-server CLI flags",
-                            Input::new(&extra_llama_input).small(),
-                        )),
-                    ),
-            )
-            .child(widgets::tag(
-                "Supports shell-style quoting (e.g. --chat-template \"/path/with spaces/tpl.jinja\"). Appended to serve & bench invocations.",
-            )),
+                    .child(div().flex_1().min_w_0().child(field_row(
+                        widgets::hint_label(
+                            "tip-extra-strata",
+                            "Extra rustingstrata flags",
+                            "Additional shell-quoted CLI flags appended to rustingstrata serve and bench",
+                        ),
+                        Input::new(&extra_strata_input).small(),
+                    )))
+                    .child(div().flex_1().min_w_0().child(field_row(
+                        widgets::hint_label(
+                            "tip-extra-llama",
+                            "Extra llama-server flags",
+                            "Additional shell-quoted CLI flags appended to llama-server and llama-puli",
+                        ),
+                        Input::new(&extra_llama_input).small(),
+                    ))),
+            ),
     );
 
     div()

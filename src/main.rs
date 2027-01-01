@@ -1640,7 +1640,7 @@ fn tune_cmd(cli: &Cli, args: &[String]) -> Result<()> {
         }
         tuner::TuneEvent::Best(p) => {
             println!(
-                "  ★ New best {}: ctx {} · kv {} · chunk {} · {:.1}/{:.1} tok/s",
+                "  Best {}: ctx {} · kv {} · chunk {} · {:.1}/{:.1} tok/s",
                 p.name, p.ctx, p.kv, p.chunk, p.prefill_tok_s, p.decode_tok_s
             );
         }

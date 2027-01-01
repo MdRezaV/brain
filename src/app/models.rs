@@ -37,7 +37,7 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
         }
     };
 
-    let row = |label: &'static str, controls: AnyElement| {
+    let row = |label: AnyElement, controls: AnyElement| {
         div()
             .flex()
             .items_center()
@@ -46,15 +46,15 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
             .py(px(5.))
             .border_b_1()
             .border_color(theme::border_soft())
-            .child(
-                div()
-                    .w(px(110.))
-                    .flex_shrink_0()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .child(label),
-            )
+            .child(div().w(px(110.)).flex_shrink_0().flex().child(label))
             .child(div().flex_1().min_w_0().child(controls))
+    };
+    let plain = |text: &'static str| -> AnyElement {
+        div()
+            .text_size(px(12.))
+            .text_color(theme::text_dim())
+            .child(text)
+            .into_any_element()
     };
 
     let header = div()
@@ -75,19 +75,15 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::accent())
-                        .child(if is_new {
-                            "Add GGUF model"
-                        } else {
-                            "Configure model"
-                        }),
+                        .child(if is_new { "Add model" } else { "Edit model" }),
                 )
-                .child(widgets::tag(if is_new {
-                    "Any folder · saved to config.toml"
-                } else if is_custom_only {
-                    "Custom model"
-                } else {
-                    "Auto-discovered"
-                })),
+                .when(!is_new, |d| {
+                    d.child(widgets::tag(if is_custom_only {
+                        "Custom"
+                    } else {
+                        "Discovered"
+                    }))
+                }),
         )
         .child(
             div()
@@ -167,13 +163,15 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
         });
 
     let swa_row = resolved_is_llama.then(|| {
-        let swa_opts: &[(&str, Option<bool>)] = &[
-            ("Auto", None),
-            ("On (--swa-full)", Some(true)),
-            ("Off", Some(false)),
-        ];
+        let swa_opts: &[(&str, Option<bool>)] =
+            &[("Auto", None), ("On", Some(true)), ("Off", Some(false))];
         row(
-            "SWA full",
+            widgets::hint_label(
+                "model-ed-tip-swa",
+                "SWA full",
+                "Pass --swa-full to llama-server to keep full sliding-window attention history",
+            )
+            .into_any_element(),
             div()
                 .flex()
                 .items_center()
@@ -211,7 +209,7 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
         .rounded(px(theme::RADIUS_TAG))
         .child(header)
         .child(row(
-            "Model (.gguf)",
+            plain("Model (.gguf)"),
             div()
                 .flex()
                 .items_center()
@@ -234,7 +232,7 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                 .into_any_element(),
         ))
         .child(row(
-            "Display name",
+            plain("Display name"),
             div()
                 .flex()
                 .items_center()
@@ -247,14 +245,19 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                 )
                 .into_any_element(),
         ))
-        .child(row("Engine", engine_chips.into_any_element()))
+        .child(row(plain("Engine"), engine_chips.into_any_element()))
         .when_some(swa_row, |d, r| d.child(r))
         .child(row(
-            if resolved_is_llama {
-                "Draft model"
-            } else {
-                "MTP / Draft"
-            },
+            widgets::hint_label(
+                "model-ed-tip-draft",
+                if resolved_is_llama {
+                    "Draft model"
+                } else {
+                    "MTP / Draft"
+                },
+                "Optional speculative decoding draft head (MTP) or companion draft model (DFlash / DSpark)",
+            )
+            .into_any_element(),
             div()
                 .flex()
                 .items_center()
@@ -266,10 +269,11 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                         .bordered(true),
                 )
                 .when(!resolved_is_llama, |d| {
-                    d.child(widgets::chip(
+                    d.child(widgets::chip_tip(
                         "model-ed-draft-mtp",
                         "MTP",
                         editor.draft_is_mtp,
+                        "RustingStrata built-in MTP head (--mtp-model)",
                         cx.listener(|this, _, _, cx| {
                             if let Some(ref mut ed) = this.editing_model {
                                 ed.draft_is_mtp = true;
@@ -277,10 +281,11 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                             }
                         }),
                     ))
-                    .child(widgets::chip(
+                    .child(widgets::chip_tip(
                         "model-ed-draft-ext",
                         "Draft",
                         !editor.draft_is_mtp,
+                        "External speculative draft model (--draft-model)",
                         cx.listener(|this, _, _, cx| {
                             if let Some(ref mut ed) = this.editing_model {
                                 ed.draft_is_mtp = false;
@@ -311,7 +316,12 @@ fn render_model_editor(app: &Brain, editor: &ModelEditor, cx: &mut Context<Brain
                 .into_any_element(),
         ))
         .child(row(
-            "Vision mmproj",
+            widgets::hint_label(
+                "model-ed-tip-mmproj",
+                "Vision mmproj",
+                "Multimodal projector GGUF used for image inputs",
+            )
+            .into_any_element(),
             div()
                 .flex()
                 .items_center()
@@ -684,10 +694,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .map(|ed| render_model_editor(app, ed, cx));
 
     let list_el: AnyElement = if models.is_empty() {
-        widgets::empty(
-            IconName::Box,
-            "No GGUF models found — click + Add model or + Folder",
-        )
+        widgets::empty(IconName::Box, "No models found")
     } else {
         div()
             .flex()
@@ -847,12 +854,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .py(px(8.))
                 .rounded(px(theme::RADIUS_TAG))
                 .bg(theme::surface_raised())
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(theme::text_dim())
-                        .child("Strength"),
-                )
+                .child(widgets::hint_label(
+                    "tip-lora-strength",
+                    "Strength",
+                    "LoRA adapter scaling multiplier (0 to 2)",
+                ))
                 .child(
                     div()
                         .flex()
@@ -919,19 +925,9 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         Some(m) => format!("CPU · {}", file_label(m)),
         None => "No mmproj file found".into(),
     };
-    let opencode_note = if app.opencode_active {
-        "Active · reverts on stop"
-    } else if app.config.opencode_auto && app.pending_opencode.is_some() {
-        "Waiting for server ready…"
-    } else if app.config.opencode_auto {
-        "Configure on ready · revert on stop"
-    } else {
-        "Off · manual brain sync"
-    };
-
     let switches = widgets::panel(
         "Model options",
-        Some("Apply on start".into()),
+        None,
         div()
             .flex()
             .flex_col()
@@ -953,13 +949,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .child("Draft head (MTP / DFlash)"),
-                            )
+                            .child(div().flex().child(widgets::hint_label(
+                                "tip-opt-mtp",
+                                "Draft head (MTP / DFlash)",
+                                "Speculative draft head for faster token generation",
+                            )))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -995,13 +989,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .child("Vision projector"),
-                            )
+                            .child(div().flex().child(widgets::hint_label(
+                                "tip-opt-vision",
+                                "Vision projector",
+                                "Load multimodal projector on CPU so requests can include images",
+                            )))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -1019,54 +1011,13 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             cx.notify();
                         }),
                     )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_2()
-                    .py(px(8.))
-                    .rounded(px(theme::RADIUS_TAG))
-                    .bg(theme::surface_raised())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .child("OpenCode auto-config"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_family(theme::MONO)
-                                    .truncate()
-                                    .text_color(theme::text_muted())
-                                    .child(opencode_note),
-                            ),
-                    )
-                    .child(widgets::pixel_switch(
-                        "opencode-auto",
-                        app.config.opencode_auto,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.toggle_opencode_auto();
-                            cx.notify();
-                        }),
-                    )),
             ),
     );
 
     let sampling = app.config.sampling.clone();
     let step_opt_f64 = |id: &'static str,
                         label: &'static str,
+                        tip: &'static str,
                         value: Option<f64>,
                         default_val: f64,
                         step: f64,
@@ -1087,13 +1038,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .py(px(6.))
             .rounded(px(theme::RADIUS_TAG))
             .bg(theme::surface_raised())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .truncate()
-                    .child(label),
-            )
+            .child(widgets::hint_label(format!("samp-tip-{id}"), label, tip))
             .child(
                 div()
                     .flex()
@@ -1176,12 +1121,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .py(px(6.))
             .rounded(px(theme::RADIUS_TAG))
             .bg(theme::surface_raised())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .child("Top-K"),
-            )
+            .child(widgets::hint_label(
+                "samp-tip-topk",
+                "Top-K",
+                "Restrict each token choice to the K highest-probability candidates",
+            ))
             .child(
                 div()
                     .flex()
@@ -1264,13 +1208,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             .py(px(6.))
             .rounded(px(theme::RADIUS_TAG))
             .bg(theme::surface_raised())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .truncate()
-                    .child("Penalty last-N"),
-            )
+            .child(widgets::hint_label(
+                "samp-tip-lastn",
+                "Penalty last-N",
+                "Token lookback window for repetition penalties (-1 = full context)",
+            ))
             .child(
                 div()
                     .flex()
@@ -1303,29 +1245,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .py(px(6.))
         .rounded(px(theme::RADIUS_TAG))
         .bg(theme::surface_raised())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text())
-                        .child("Force sampling"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_family(theme::MONO)
-                        .truncate()
-                        .text_color(theme::text_muted())
-                        .child("Ignore client request overrides"),
-                ),
-        )
+        .child(widgets::hint_label(
+            "samp-tip-force",
+            "Force sampling",
+            "Ignore sampling overrides sent by API clients and enforce these values",
+        ))
         .child(widgets::pixel_switch(
             "samp-force",
             sampling.force_sampling,
@@ -1419,6 +1343,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "temp",
             "Temperature",
+            "Randomness of token selection (0 = greedy deterministic)",
             sampling.temp,
             0.7,
             0.05,
@@ -1431,6 +1356,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "think-temp",
             "Think temp",
+            "Sampling temperature used inside <think> reasoning blocks",
             sampling.think_temp,
             0.6,
             0.05,
@@ -1443,6 +1369,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "answer-temp",
             "Answer temp",
+            "Sampling temperature used for final answer tokens",
             sampling.answer_temp,
             0.7,
             0.05,
@@ -1456,6 +1383,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "top-p",
             "Top-P",
+            "Nucleus sampling: keep smallest token set summing to probability P",
             sampling.top_p,
             0.95,
             0.05,
@@ -1468,6 +1396,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "min-p",
             "Min-P",
+            "Drop candidate tokens below this fraction of the top token probability",
             sampling.min_p,
             0.05,
             0.01,
@@ -1487,6 +1416,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "pres",
             "Presence penalty",
+            "Flat penalty on tokens that have already appeared in context",
             sampling.presence_penalty,
             1.5,
             0.1,
@@ -1499,6 +1429,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "freq",
             "Frequency penalty",
+            "Penalty scaling with how often a token has already appeared",
             sampling.frequency_penalty,
             0.1,
             0.1,
@@ -1511,6 +1442,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "repeat",
             "Repeat penalty",
+            "Multiplicative penalty discouraging repeated tokens",
             sampling.repeat_penalty,
             1.1,
             0.05,
@@ -1524,6 +1456,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(step_opt_f64(
             "dry",
             "DRY multiplier",
+            "Don't Repeat Yourself sequence repetition penalty strength",
             sampling.dry_multiplier,
             0.8,
             0.1,
@@ -1536,11 +1469,8 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(force_sampling_row);
 
     let sampling_panel = widgets::panel_with(
-        "Sampling parameters",
-        Some(format!(
-            "{} · Per-model · Auto = GGUF default",
-            app.config.model_id()
-        )),
+        "Sampling",
+        Some(app.config.model_id()),
         Some(sampling_actions.into_any_element()),
         div()
             .flex()

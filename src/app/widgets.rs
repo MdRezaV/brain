@@ -6,6 +6,7 @@ use gpui::{
     ScrollEvent, ScrollHandle, SharedString, Styled, Window, canvas, div, fill, point, px, size,
 };
 use gpui_component::Icon;
+use gpui_component::tooltip::Tooltip;
 use gpui_kit_assets::IconName;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -225,6 +226,63 @@ pub fn chip(
         .cursor_pointer()
         .hover(|d| d.border_color(theme::text_dim()).text_color(theme::text()))
         .on_click(on_click)
+        .child(label.into())
+}
+
+/// Selectable chip with a hover tooltip for non-obvious technical options.
+pub fn chip_tip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    tip: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tip = tip.into();
+    div()
+        .id(id)
+        .px_2()
+        .py(px(3.))
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .bg(if active {
+            theme::accent().alpha(0.18)
+        } else {
+            theme::surface_raised()
+        })
+        .text_size(px(11.))
+        .font_family(theme::MONO)
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_dim()
+        })
+        .cursor_pointer()
+        .hover(|d| d.border_color(theme::text_dim()).text_color(theme::text()))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(on_click)
+        .child(label.into())
+}
+
+/// Subtle interactive label that explains a technical term on hover.
+pub fn hint_label(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tip: impl Into<SharedString>,
+) -> impl IntoElement {
+    let tip = tip.into();
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(theme::border())
+        .text_size(px(12.))
+        .text_color(theme::text_dim())
+        .hover(|d| d.text_color(theme::text()).border_color(theme::text_dim()))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(label.into())
 }
 

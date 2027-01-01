@@ -48,21 +48,34 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
 
     // ---- the table --------------------------------------------------------
 
-    let head = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py(px(8.))
-        .flex_shrink_0()
-        .bg(theme::surface_raised())
-        .child(widgets::th(Col::Fixed(68.), "Time"))
-        .child(widgets::th(Col::Right(64.), "Prompt"))
-        .child(widgets::th(Col::Right(64.), "Cached"))
-        .child(widgets::th(Col::Right(64.), "Output"))
-        .child(widgets::th(Col::RestRight, "Prefill"))
-        .child(widgets::th(Col::RestRight, "Decode"))
-        .child(widgets::th(Col::Right(72.), "Finish"));
+    let head =
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py(px(8.))
+            .flex_shrink_0()
+            .bg(theme::surface_raised())
+            .child(widgets::th(Col::Fixed(68.), "Time"))
+            .child(widgets::th(Col::Right(64.), "Prompt"))
+            .child(div().w(px(64.)).flex_shrink_0().flex().justify_end().child(
+                widgets::hint_label(
+                    "req-tip-cached",
+                    "Cached",
+                    "Prompt tokens served from KV / prefix cache",
+                ),
+            ))
+            .child(widgets::th(Col::Right(64.), "Output"))
+            .child(widgets::th(Col::RestRight, "Prefill"))
+            .child(widgets::th(Col::RestRight, "Decode"))
+            .child(div().w(px(72.)).flex_shrink_0().flex().justify_end().child(
+                widgets::hint_label(
+                    "req-tip-finish",
+                    "Finish",
+                    "Stop reason: stop/eos = complete, length = hit token limit",
+                ),
+            ));
 
     let rows: Vec<AnyElement> = match stats {
         Some(s) if !s.recent.is_empty() => s
@@ -140,7 +153,7 @@ pub fn render(app: &mut Brain, _cx: &mut Context<Brain>) -> AnyElement {
     let rows_scroll = widgets::scroll_handle("request-rows");
     let table = widgets::panel(
         "Recent requests",
-        Some("Newest first".into()),
+        None,
         div()
             .flex()
             .flex_col()

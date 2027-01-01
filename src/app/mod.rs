@@ -886,17 +886,12 @@ impl Brain {
         let path_input = cx.new(|cx| {
             gpui_component::input::InputState::new(window, cx).placeholder("/path/to/model.gguf")
         });
-        let name_input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx).placeholder("Auto (from filename)")
-        });
-        let draft_input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .placeholder("Auto-detect companion (optional)")
-        });
-        let mmproj_input = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .placeholder("Auto-detect mmproj (optional)")
-        });
+        let name_input =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Auto"));
+        let draft_input =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Auto"));
+        let mmproj_input =
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Auto"));
         self.editing_model = Some(ModelEditor {
             original_path: None,
             path_input,
@@ -940,17 +935,17 @@ impl Brain {
         });
         let name_input = cx.new(|cx| {
             gpui_component::input::InputState::new(window, cx)
-                .placeholder("Auto (from filename)")
+                .placeholder("Auto")
                 .default_value(name_val)
         });
         let draft_input = cx.new(|cx| {
             gpui_component::input::InputState::new(window, cx)
-                .placeholder("Auto-detect companion (optional)")
+                .placeholder("Auto")
                 .default_value(draft_val)
         });
         let mmproj_input = cx.new(|cx| {
             gpui_component::input::InputState::new(window, cx)
-                .placeholder("Auto-detect mmproj (optional)")
+                .placeholder("Auto")
                 .default_value(mmproj_val)
         });
         self.editing_model = Some(ModelEditor {
@@ -1718,17 +1713,17 @@ impl Brain {
             }),
             gpu_devices_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("0  (or 0,1 / Vulkan0)")
+                    .placeholder("0")
                     .default_value(dev_val)
             }),
             layer_split_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Auto (e.g. 50,50 or 30,70)")
+                    .placeholder("Auto")
                     .default_value(split_val)
             }),
             bench_prompt_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Built-in realistic engineering prompt")
+                    .placeholder("Built-in prompt")
                     .default_value(prompt_val)
             }),
             opencode_path_input: cx.new(|cx| {
@@ -1738,27 +1733,27 @@ impl Brain {
             }),
             strata_bin_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Auto (PATH / ~/.local/bin/rustingstrata)")
+                    .placeholder("Auto (PATH)")
                     .default_value(strata_val)
             }),
             llama_bin_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Auto (PATH / /usr/bin/llama-server)")
+                    .placeholder("Auto (PATH)")
                     .default_value(llama_val)
             }),
             puli_bin_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Auto (~/.local/bin/llama-puli / PATH)")
+                    .placeholder("Auto (PATH)")
                     .default_value(puli_val)
             }),
             extra_strata_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Optional extra flags, e.g. --arena --rpc host:port")
+                    .placeholder("--arena --rpc host:port")
                     .default_value(extra_strata_val)
             }),
             extra_llama_input: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Optional extra flags, e.g. --mlock --no-mmap")
+                    .placeholder("--mlock --no-mmap")
                     .default_value(extra_llama_val)
             }),
         });
@@ -2404,10 +2399,7 @@ impl Brain {
         }
         let model_path = self.config.model_path();
         if model_path.is_empty() || !std::path::Path::new(&model_path).is_file() {
-            self.say(
-                "Model file not ready yet — wait for the GGUF file to arrive",
-                false,
-            );
+            self.say("No model file found", false);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2618,7 +2610,7 @@ impl Brain {
         self.editing_auto_name = false;
         self.editing_profile = Some(copy);
         self.sync_profile_name_input(window, cx);
-        self.say("Editing duplicate — click Save to add", true);
+        self.say("Editing duplicate", true);
     }
 
     pub fn cancel_edit_profile(&mut self) {

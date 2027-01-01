@@ -158,12 +158,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 .items_center()
                 .gap_2()
                 .ml_auto()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child("Follow"),
-                )
+                .child(widgets::hint_label(
+                    "logs-tip-follow",
+                    "Follow",
+                    "Auto-scroll to newest log lines",
+                ))
                 .child(widgets::pixel_switch(
                     "follow",
                     app.log_follow,

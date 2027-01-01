@@ -161,7 +161,6 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let hw = HardwareProfile::from_sys(&app.info, &app.config);
     let reserve = app.config.vram_margin_mb;
     let ram_reserve = app.config.ram_margin_mb;
-    let renderer = app.config.renderer.clone();
     let enabled_kvs = app.config.enabled_tune_kvs();
     let enabled_ctxs = app.config.enabled_tune_contexts_k();
     let mtp_on_enabled = app.config.tune_mtp_on;
@@ -278,7 +277,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .disabled(busy)
                                         .label("Auto reserves")
                                         .tooltip(format!(
-                                            "Apply recommended {} MiB VRAM & {} MiB RAM reserves for this PC",
+                                            "Apply recommended {} MiB VRAM & {} MiB RAM reserves",
                                             hw.recommended_vram_margin_mb(),
                                             hw.recommended_ram_margin_mb()
                                         ))
@@ -294,7 +293,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .disabled(busy)
                                         .icon(Icon::new(IconName::RefreshCw))
                                         .label("Generate profiles")
-                                        .tooltip("Create a fresh hardware-tailored profile suite for this GPU and VRAM reserve")
+                                        .tooltip("Generate starter profiles sized for this GPU")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.generate_profiles(true);
                                             cx.notify();
@@ -318,12 +317,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         .items_center()
                         .gap_2()
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::text_dim())
-                                .child("Desktop VRAM reserve"),
-                        )
+                        .child(widgets::hint_label(
+                            "tune-tip-vram",
+                            "VRAM reserve",
+                            "VRAM kept free for desktop apps during inference and tuning",
+                        ))
                         .child(
                             Button::new("vram-down")
                                 .ghost()
@@ -376,70 +374,32 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         })),
                 )
                 .child(
-                    // Host RAM reserve + window renderer
+                    // Host RAM reserve
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap_1()
                         .flex_wrap()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::text_dim())
-                                        .mr_1()
-                                        .child("RAM reserve"),
-                                )
-                                .children(ram_presets.iter().map(|&(label, mb)| {
-                                    widgets::chip(
-                                        format!("ram-preset-{mb}"),
-                                        label,
-                                        ram_reserve == mb,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if !this.tune.running {
-                                                this.set_ram_margin(mb);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                })),
+                            div().mr_1().child(widgets::hint_label(
+                                "tune-tip-ram",
+                                "RAM reserve",
+                                "Host RAM kept free for the OS (--ram-margin)",
+                            )),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::text_dim())
-                                        .mr_1()
-                                        .child("UI"),
-                                )
-                                .children(["software", "auto", "nvidia", "amd", "intel"].into_iter().map(|r| {
-                                    let active = renderer.eq_ignore_ascii_case(r);
-                                    let label = match r {
-                                        "software" => "Software",
-                                        "auto" => "Auto",
-                                        "nvidia" => "NVIDIA",
-                                        "amd" => "AMD",
-                                        _ => "Intel",
-                                    };
-                                    widgets::chip(
-                                        format!("renderer-{r}"),
-                                        label,
-                                        active,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.set_renderer(r);
-                                            cx.notify();
-                                        }),
-                                    )
-                                })),
-                        ),
+                        .children(ram_presets.iter().map(|&(label, mb)| {
+                            widgets::chip(
+                                format!("ram-preset-{mb}"),
+                                label,
+                                ram_reserve == mb,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.tune.running {
+                                        this.set_ram_margin(mb);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                        })),
                 ),
         )
         .child(div().h(px(1.)).w_full().bg(theme::border_soft()))
@@ -461,13 +421,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 .items_center()
                                 .gap_1()
                                 .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::text_dim())
-                                        .mr_1()
-                                        .child("KV quant"),
-                                )
+                                .child(div().mr_1().child(widgets::hint_label(
+                                    "tune-tip-kv",
+                                    "KV quant",
+                                    "KV cache quantization formats included in profile generation and tuning",
+                                )))
                                 .children(
                                     (if hw.is_llama {
                                         crate::config::ALL_LLAMA_KV_FORMATS
@@ -506,10 +464,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         .mr_1()
                                         .child("Variants"),
                                 )
-                                .child(widgets::chip(
+                                .child(widgets::chip_tip(
                                     "tune-mtp-on",
                                     if hw.is_llama { "DFlash ON" } else { "MTP ON" },
                                     mtp_on_enabled,
+                                    "Include variants with speculative draft head enabled",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.toggle_tune_mtp(true);
@@ -517,10 +476,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         }
                                     }),
                                 ))
-                                .child(widgets::chip(
+                                .child(widgets::chip_tip(
                                     "tune-mtp-off",
                                     if hw.is_llama { "DFlash OFF" } else { "MTP OFF" },
                                     mtp_off_enabled,
+                                    "Include variants with speculative draft head disabled",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.toggle_tune_mtp(false);
@@ -528,10 +488,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         }
                                     }),
                                 ))
-                                .child(widgets::chip(
+                                .child(widgets::chip_tip(
                                     "tune-host-kv",
                                     "HostKV",
                                     host_kv_enabled,
+                                    "Test keeping KV cache in host RAM to free VRAM for experts or longer context",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.toggle_tune_host_kv();
@@ -539,10 +500,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         }
                                     }),
                                 ))
-                                .child(widgets::chip(
+                                .child(widgets::chip_tip(
                                     "tune-find-max",
                                     "Find Max Ctx",
                                     find_max_enabled,
+                                    "Probe maximum fitting context length after Full Matrix tuning",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.toggle_tune_find_max_ctx();
@@ -550,10 +512,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                         }
                                     }),
                                 ))
-                                .child(widgets::chip(
+                                .child(widgets::chip_tip(
                                     "tune-realistic-prompt",
                                     "Realistic Prompt",
                                     realistic_prompt,
+                                    "Benchmark with a realistic multi-domain prompt instead of repeated synthetic tokens",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.toggle_tune_realistic_prompt();
@@ -792,10 +755,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }),
                                 )
                             }))
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "cap-pp-at-min",
                                 "Cap @ min",
                                 prefill_cap_on,
+                                "Stop rewarding extra prefill speed above the minimum floor (use only as tie-breaker)",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -885,10 +849,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }),
                                 )
                             }))
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "cap-tg-at-min",
                                 "Cap @ min",
                                 decode_cap_on,
+                                "Stop rewarding extra decode speed above the minimum floor (use only as tie-breaker)",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -914,13 +879,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .items_center()
                             .gap_1()
                             .flex_wrap()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .mr_1()
-                                    .child("Bias"),
-                            )
+                            .child(div().mr_1().child(widgets::hint_label(
+                                "tune-tip-bias",
+                                "Bias",
+                                "Decode / prefill weighting used to rank candidates",
+                            )))
                             .children(bias_presets.iter().map(|&(label, wd, wp)| {
                                 let active = (targets.decode_weight - wd).abs() < 1e-3
                                     && (targets.prefill_weight - wp).abs() < 1e-3;
@@ -1013,13 +976,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                             .items_center()
                             .gap_1()
                             .flex_wrap()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .mr_1()
-                                    .child("PP"),
-                            )
+                            .child(div().mr_1().child(widgets::hint_label(
+                                "tune-tip-pp",
+                                "PP",
+                                "Benchmark prompt length in tokens",
+                            )))
                             .children(pp_presets.iter().map(|&(label, val)| {
                                 widgets::chip(
                                     format!("bench-pp-{label}"),
@@ -1033,14 +994,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }),
                                 )
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .ml_2()
-                                    .mr_1()
-                                    .child("TG"),
-                            )
+                            .child(div().ml_2().mr_1().child(widgets::hint_label(
+                                "tune-tip-tg",
+                                "TG",
+                                "Benchmark generated reply length in tokens",
+                            )))
                             .children(tg_presets.iter().map(|&(label, val)| {
                                 widgets::chip(
                                     format!("bench-tg-{label}"),
@@ -1054,14 +1012,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }),
                                 )
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::text_dim())
-                                    .ml_2()
-                                    .mr_1()
-                                    .child("Reps"),
-                            )
+                            .child(div().ml_2().mr_1().child(widgets::hint_label(
+                                "tune-tip-reps",
+                                "Reps",
+                                "Timed repetitions per trial (higher = lower variance)",
+                            )))
                             .children(reps_presets.iter().map(|&(label, val)| {
                                 widgets::chip(
                                     format!("bench-reps-{label}"),
@@ -1089,10 +1044,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     .mr_1()
                                     .child("Stages"),
                             )
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "stage-host-kv",
                                 "HostKV",
                                 targets.allow_host_kv,
+                                "Test moving KV cache to host RAM in Extended Tune",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -1102,10 +1058,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }
                                 }),
                             ))
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "stage-mtp",
                                 if hw.is_llama { "DFlash" } else { "MTP" },
                                 targets.allow_mtp_sweep,
+                                "Sweep speculative draft head count during tuning",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -1115,10 +1072,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }
                                 }),
                             ))
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "stage-spec",
                                 "Spec",
                                 targets.allow_spec_sweep,
+                                "Test speculative context-lookup drafters (suffix / ngram)",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -1129,10 +1087,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                 }),
                             ))
                             .when(!hw.is_llama, |s| {
-                                s.child(widgets::chip(
+                                s.child(widgets::chip_tip(
                                     "stage-cpu",
                                     "CPU",
                                     targets.allow_cpu_sweep,
+                                    "Test CPU expert flags (core pinning, prefill-cpu, fast-cpu)",
                                     cx.listener(|this, _, _, cx| {
                                         if !this.tune.running {
                                             this.update_tune_targets(|t| {
@@ -1143,10 +1102,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                                     }),
                                 ))
                             })
-                            .child(widgets::chip(
+                            .child(widgets::chip_tip(
                                 "stage-refine",
                                 "Refine",
                                 targets.refine_pass,
+                                "Re-confirm top candidates and bisect intermediate chunk sizes",
                                 cx.listener(|this, _, _, cx| {
                                     if !this.tune.running {
                                         this.update_tune_targets(|t| {
@@ -1173,12 +1133,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .pb_2()
         .border_b_1()
         .border_color(theme::border_soft())
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_dim())
-                .child("Benchmark depth"),
-        )
+        .child(widgets::hint_label(
+            "tune-tip-depth",
+            "Depth",
+            "Sets default prompt length, reps, and search thoroughness",
+        ))
         .child(
             div()
                 .flex()
@@ -1201,58 +1160,34 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
 
     let mode_row = |id: &'static str,
                     title: String,
-                    desc: String,
-                    badge: &'static str,
+                    tip: String,
                     accent_color: gpui::Hsla,
                     mode: TuneMode,
                     cx: &mut Context<Brain>| {
+        let row_tip = tip.clone();
         div()
+            .id(format!("row-{id}"))
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
             .px_2()
-            .py(px(7.))
+            .py(px(6.))
             .bg(theme::surface_raised())
             .border_l(px(3.))
             .border_color(accent_color)
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(row_tip.clone()).build(window, cx)
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .text_size(px(10.))
-                                    .font_family(theme::MONO)
-                                    .bg(accent_color.alpha(0.16))
-                                    .text_color(accent_color)
-                                    .child(badge),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(desc),
-                    ),
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .truncate()
+                    .child(title),
             )
             .child(
                 Button::new(id)
@@ -1261,6 +1196,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .disabled(busy || !model_ready)
                     .icon(Icon::new(IconName::Play))
                     .label("Run")
+                    .tooltip(tip)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.start_tune(mode.clone());
                         cx.notify();
@@ -1271,13 +1207,12 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
     let modes_body = div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1()
         .child(depth_bar)
         .child(mode_row(
             "tune-full-suite",
             "Full Matrix".into(),
-            "Sweep chunks, drafts, MTP & max ctx; prune dominated".into(),
-            "MATRIX",
+            "Sweep chunks, drafts, KV formats, and max context; prune dominated profiles".into(),
             theme::accent(),
             TuneMode::FullSuite,
             cx,
@@ -1285,8 +1220,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-max-speed",
             "Max Speed".into(),
-            "Find fastest decode for each selected KV & context".into(),
-            "DECODE",
+            "Find fastest decode tok/s for each selected KV and context".into(),
             theme::decode(),
             TuneMode::MaxSpeed,
             cx,
@@ -1294,8 +1228,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-max-prefill",
             "Max Prefill".into(),
-            "Find fastest prefill for each selected KV & context".into(),
-            "PREFILL",
+            "Find fastest prefill tok/s for each selected KV and context".into(),
             theme::prefill(),
             TuneMode::MaxPrefill,
             cx,
@@ -1303,8 +1236,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-max-context",
             "Max Context".into(),
-            "Find exact max context per selected KV & MTP mode".into(),
-            "CTX",
+            "Find maximum fitting context length per selected KV and draft mode".into(),
             theme::ok(),
             TuneMode::MaxContext,
             cx,
@@ -1312,8 +1244,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-balanced",
             "Balanced".into(),
-            "Tune best balanced profile per selected KV & context".into(),
-            "DAILY",
+            "Tune balanced decode + prefill profile per selected KV and context".into(),
             theme::accent(),
             TuneMode::Balanced,
             cx,
@@ -1321,8 +1252,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-selected",
             format!("Optimize {}", super::display_name(&selected_name)),
-            format!("Smart chunk, boundary & draft sweep ({selected_goal})"),
-            "ONE",
+            format!("Sweep chunk sizes and draft counts for {selected_goal}"),
             theme::text_dim(),
             TuneMode::SingleProfile(selected_name.clone()),
             cx,
@@ -1331,20 +1261,18 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             "tune-extended-selected",
             format!("Extended {}", super::display_name(&selected_name)),
             if hw.is_llama {
-                format!("Keep KV, ctx & reserve; test batch, HostKV, DFlash & spec ({selected_goal})")
+                format!("Keep KV and context fixed; sweep batch, HostKV, DFlash, and spec lookup ({selected_goal})")
             } else {
-                format!("Keep KV, ctx & reserve; test chunk, HostKV, MTP, PLE, Spec & CPU ({selected_goal})")
+                format!("Keep KV and context fixed; sweep chunk, HostKV, MTP, PLE, spec lookup, and CPU flags ({selected_goal})")
             },
-            "EXT",
             theme::info(),
             TuneMode::ExtendedProfile(selected_name.clone()),
             cx,
         ))
         .child(mode_row(
             "tune-all",
-            format!("Tune Every Profile ({total_profiles})"),
-            "Benchmark all saved profiles on this GPU & save incrementally".into(),
-            "ALL",
+            format!("Benchmark All ({total_profiles})"),
+            "Measure every saved profile on this GPU and update saved speeds".into(),
             theme::warn(),
             TuneMode::AllProfiles,
             cx,
@@ -1352,8 +1280,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         .child(mode_row(
             "tune-calibrate",
             "Calibrate Engine".into(),
-            "Run rustingstrata calibrate for optimal CUDA kernels".into(),
-            "CAL",
+            "Run rustingstrata calibrate for kernel and chunk calibration".into(),
             theme::info(),
             TuneMode::Calibrate,
             cx,
@@ -1549,12 +1476,6 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
         }
 
         if !app.tune.trials.is_empty() {
-            let has_pickable = app.tune.trials.iter().any(|t| t.ok && t.profile.is_some());
-            if has_pickable && !app.tune.running {
-                col = col.child(widgets::tag(
-                    "Click Use on any passing trial to apply it instead of the auto-picked best.",
-                ));
-            }
             let header = div()
                 .flex()
                 .items_center()
@@ -1574,7 +1495,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                 let status_text = if t.ok {
                     let mut parts = Vec::new();
                     if t.confirmed {
-                        parts.push("★".to_string());
+                        parts.push("Verified".to_string());
                     }
                     if !t.targets_met {
                         parts.push(t.detail.clone());
@@ -1757,8 +1678,7 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
             (
                 widgets::Sign::Warn,
                 theme::warn(),
-                "Waiting for GGUF model file — Generate profiles works now; Auto-Tune unlocks when weights arrive"
-                    .into(),
+                "No model file selected".into(),
             )
         };
 
@@ -1789,21 +1709,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .flex_col()
                     .child(widgets::kv("Target GPU", hw.gpu_name.clone()))
                     .child(widgets::kv(
-                        "Desktop VRAM reserve",
+                        "VRAM reserve",
                         if reserve > 0 {
-                            if hw.is_llama {
-                                format!(
-                                    "{} MiB (enforced during tuning)",
-                                    widgets::count(reserve)
-                                )
-                            } else {
-                                format!(
-                                    "{} MiB (passed as --vram-margin)",
-                                    widgets::count(reserve)
-                                )
-                            }
+                            format!("{} MiB", widgets::count(reserve))
                         } else {
-                            "Engine default (512 MiB)".into()
+                            "Default (512 MiB)".into()
                         },
                     ))
                     .child(widgets::kv(
@@ -1811,11 +1721,11 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                         format!("{} MiB", widgets::count(hw.ai_budget_mb)),
                     ))
                     .child(widgets::kv(
-                        "Host RAM reserve",
+                        "RAM reserve",
                         if ram_reserve > 0 {
                             format!("{} MiB", widgets::count(ram_reserve))
                         } else {
-                            "Engine default (512 MiB)".into()
+                            "Default (512 MiB)".into()
                         },
                     ))
                     .child(widgets::kv(
@@ -1842,15 +1752,12 @@ pub fn render(app: &mut Brain, cx: &mut Context<Brain>) -> AnyElement {
                     .child(widgets::kv(
                         "Profile hardware",
                         if app.config.gpu_profile.is_empty() {
-                            "Default starter profiles (run Generate or Auto-Tune)".into()
+                            "Starter defaults".into()
                         } else {
                             app.config.gpu_profile.clone()
                         },
                     )),
             )
-            .child(widgets::tag(
-                "Pick any Auto-Tune goal on the left to benchmark and save winning profiles incrementally to config.toml.",
-            ))
             .into_any_element()
     };
 
