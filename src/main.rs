@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod gpu;
+mod help;
 mod models;
 mod opencode;
 mod power;
@@ -26,7 +27,10 @@ fn main() -> Result<()> {
     let command = args.first().map(|s| s.as_str());
 
     // Handle help and malformed options before touching a running server.
-    if matches!(command, Some("help")) || has_flag(&args, "--help") || has_flag(&args, "-h") {
+    if command == Some("help") {
+        return help_cmd(&args[1..]);
+    }
+    if has_flag(&args, "--help") || has_flag(&args, "-h") {
         usage();
         return Ok(());
     }
@@ -37,15 +41,7 @@ fn main() -> Result<()> {
         Some("serve") => return serve(&Cli::new()?, &args[1..]),
         Some("stop") => return stop(),
         Some("status") => return status(&Cli::new()?),
-        Some("doctor") => {
-            for check in sys::doctor(&Config::load()?) {
-                println!("{:<5?}  {} · {}", check.state, check.name, check.detail);
-                if let Some(extra) = check.extra.filter(|s| !s.is_empty()) {
-                    println!("       {extra}");
-                }
-            }
-            return Ok(());
-        }
+        Some("doctor") => return doctor_cmd(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("brain {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -206,7 +202,8 @@ brain — local LLM server monitor & auto-tuner
   brain serve --context 32K  Start with a different context
   brain stop                 Stop the server
   brain status               Show server state, memory and throughput
-  brain doctor               Run system checks
+  brain doctor [--issues]    Run categorized system checks (add --guide [topic] for setup help)
+  brain help [topic]         Show CLI usage or a setup guide (quickstart, drivers, cuda, engines, models, config, opencode, fixes, all)
   brain profiles             List profiles and benchmarks
   brain profiles generate    Create hardware-tailored profiles for this GPU
   brain tune                 Auto-tune full matrix, max-speed, max-prefill, max-context, balanced or all
@@ -2061,10 +2058,111 @@ fn power_cmd(cli: &Cli, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn help_cmd(args: &[String]) -> Result<()> {
+    match args {
+        [] => {
+            usage();
+            Ok(())
+        }
+        [topic] if topic.eq_ignore_ascii_case("all") => {
+            print!("{}", help::format_cli(None));
+            Ok(())
+        }
+        [topic] => match help::HelpTopic::parse(topic) {
+            Some(t) => {
+                print!("{}", help::format_cli(Some(t)));
+                Ok(())
+            }
+            None => {
+                eprintln!(
+                    "brain: unknown help topic '{topic}'\nTopics: quickstart, drivers, toolkits (cuda/rocm), engines (strata/llama), models, config, opencode, fixes, all"
+                );
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("Usage: brain help [topic]");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn doctor_cmd(args: &[String]) -> Result<()> {
+    if let Some(pos) = args.iter().position(|a| a == "--guide") {
+        let next = args.get(pos + 1).filter(|v| !v.starts_with('-'));
+        match next.map(String::as_str) {
+            None | Some("all") => print!("{}", help::format_cli(None)),
+            Some(raw) => {
+                let topic = help::HelpTopic::parse(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown guide topic '{raw}' (use quickstart, drivers, cuda, engines, models, config, opencode, fixes, or all)"
+                    )
+                })?;
+                print!("{}", help::format_cli(Some(topic)));
+            }
+        }
+        return Ok(());
+    }
+
+    let issues_only = has_flag(args, "--issues");
+    let checks = sys::doctor(&Config::load()?);
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    for c in &checks {
+        match c.state {
+            sys::CheckState::Pass => passed += 1,
+            sys::CheckState::Warn => warned += 1,
+            sys::CheckState::Fail => failed += 1,
+        }
+    }
+
+    let mut printed_section = false;
+    for cat in sys::CheckCategory::ALL {
+        let rows: Vec<&sys::Check> = checks
+            .iter()
+            .filter(|c| c.category == cat)
+            .filter(|c| !issues_only || c.state != sys::CheckState::Pass)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if printed_section {
+            println!();
+        }
+        printed_section = true;
+        println!("== {} ==", cat.title());
+        for check in rows {
+            println!("{:<5?}  {} · {}", check.state, check.name, check.detail);
+            if let Some(extra) = check.extra.as_deref().filter(|s| !s.is_empty()) {
+                println!("       {extra}");
+            }
+            if let Some(fix) = check.fix.as_deref().filter(|s| !s.is_empty()) {
+                println!("       Fix: {fix}");
+            }
+        }
+    }
+
+    if issues_only && !printed_section {
+        println!("All {passed} checks passed.");
+    } else {
+        println!("\nSummary: {passed} passed · {warned} warnings · {failed} failed");
+        if warned + failed > 0 {
+            println!(
+                "Tip: run 'brain doctor --guide' or 'brain help <topic>' for full setup & fix instructions."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Is the flag in the list?
 fn validate_options(command: &str, args: &[String]) -> Result<()> {
     if command == "models" {
         return validate_models_options(args);
+    }
+    if command == "doctor" {
+        return validate_doctor_options(args);
     }
     let mut args = args.iter();
     while let Some(option) = args.next() {
@@ -2130,6 +2228,28 @@ fn validate_options(command: &str, args: &[String]) -> Result<()> {
                 );
             }
             _ => anyhow::bail!("Unexpected argument '{option}' for brain {command}"),
+        }
+    }
+    Ok(())
+}
+
+fn validate_doctor_options(args: &[String]) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--issues" => i += 1,
+            "--guide" => {
+                i += 1;
+                if let Some(topic) = args.get(i).filter(|v| !v.starts_with('-')) {
+                    anyhow::ensure!(
+                        topic.eq_ignore_ascii_case("all")
+                            || help::HelpTopic::parse(topic).is_some(),
+                        "Unknown guide topic '{topic}' (use quickstart, drivers, cuda, engines, models, config, opencode, fixes, or all)"
+                    );
+                    i += 1;
+                }
+            }
+            other => anyhow::bail!("Unexpected argument '{other}' for brain doctor"),
         }
     }
     Ok(())
@@ -2452,5 +2572,12 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(validate_options("doctor", &[]).is_ok());
+        assert!(validate_options("doctor", &["--issues".into()]).is_ok());
+        assert!(validate_options("doctor", &["--guide".into()]).is_ok());
+        assert!(validate_options("doctor", &["--guide".into(), "cuda".into()]).is_ok());
+        assert!(validate_options("doctor", &["--guide".into(), "all".into()]).is_ok());
+        assert!(validate_options("doctor", &["--guide".into(), "bogus".into()]).is_err());
+        assert!(validate_options("doctor", &["--bogus".into()]).is_err());
     }
 }

@@ -164,6 +164,9 @@ pub struct Brain {
     doctor: Vec<Check>,
     doctor_at: Option<Instant>,
     doctor_pending: bool,
+    doctor_view: doctor::View,
+    doctor_issues_only: bool,
+    doctor_topic: crate::help::HelpTopic,
     work: std::sync::mpsc::Sender<poller::Work>,
     found_tx: async_channel::Sender<poller::Found>,
 }
@@ -261,6 +264,9 @@ impl Brain {
             doctor: Vec::new(),
             doctor_at: None,
             doctor_pending: false,
+            doctor_view: doctor::View::Checks,
+            doctor_issues_only: false,
+            doctor_topic: crate::help::HelpTopic::QuickStart,
             work,
             found_tx: tx,
         })

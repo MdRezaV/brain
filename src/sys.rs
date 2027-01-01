@@ -1029,6 +1029,40 @@ pub fn mib(mib: u64) -> String {
 // doctor
 // ---------------------------------------------------------------------------
 
+use crate::help::HelpTopic;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckCategory {
+    System,
+    Hardware,
+    Compute,
+    Models,
+    Server,
+    Integrations,
+}
+
+impl CheckCategory {
+    pub const ALL: [CheckCategory; 6] = [
+        CheckCategory::System,
+        CheckCategory::Hardware,
+        CheckCategory::Compute,
+        CheckCategory::Models,
+        CheckCategory::Server,
+        CheckCategory::Integrations,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            CheckCategory::System => "System & OS",
+            CheckCategory::Hardware => "GPU & Drivers",
+            CheckCategory::Compute => "Compute & Engines",
+            CheckCategory::Models => "Models & Config",
+            CheckCategory::Server => "Server & Network",
+            CheckCategory::Integrations => "Integrations",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckState {
     Pass,
@@ -1038,95 +1072,596 @@ pub enum CheckState {
 
 #[derive(Debug, Clone)]
 pub struct Check {
+    pub category: CheckCategory,
     pub name: String,
     pub state: CheckState,
     pub detail: String,
     pub extra: Option<String>,
+    pub fix: Option<String>,
+    pub help_topic: Option<HelpTopic>,
 }
 
-fn check(name: &str, state: CheckState, detail: String, extra: Option<String>) -> Check {
+fn check(
+    category: CheckCategory,
+    name: &str,
+    state: CheckState,
+    detail: impl Into<String>,
+    extra: Option<String>,
+    fix: Option<String>,
+    help_topic: Option<HelpTopic>,
+) -> Check {
     Check {
+        category,
         name: name.to_string(),
         state,
-        detail,
-        extra,
+        detail: detail.into(),
+        extra: extra.filter(|s| !s.trim().is_empty()),
+        fix: fix.filter(|s| !s.trim().is_empty()),
+        help_topic,
     }
 }
 
-/// Diagnostics for the selected profile, local server and OpenCode.
+/// Comprehensive diagnostics for the OS, GPU drivers, compute toolkits,
+/// inference engines, models/config, local server, and OpenCode integration.
 pub fn doctor(cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
     let info = SysInfo::probe(cfg);
+    let backend = cfg.normalized_backend();
+    let gpu = info.gpu_name.as_str();
+    let serve = cfg
+        .profiles
+        .iter()
+        .find(|p| p.name == cfg.serve_profile)
+        .cloned()
+        .unwrap_or_default();
+    let model_path = cfg.profile_model(&serve);
+    let first_model = crate::models::first_shard(std::path::Path::new(&model_path));
+    let engine = cfg.engine_for_model(std::path::Path::new(&first_model));
+    let found = cfg.found();
+    let adapters = cfg.found_adapters();
 
-    let software = crate::gpu::Renderer::from_text(&cfg.renderer) == crate::gpu::Renderer::Software;
-    if software {
-        // The window renders on the CPU (llvmpipe): the desktop GL renderer
-        // is irrelevant, and no VRAM is used for the window.
+    // =========================================================================
+    // 1. System & OS
+    // =========================================================================
+    let os_name = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| parse_os_pretty_name(&s))
+        .unwrap_or_else(|| "Linux".into());
+    let os_detail = if info.kernel.is_empty() {
+        os_name
+    } else {
+        format!("{os_name} · Kernel {}", info.kernel)
+    };
+    let cpu_extra = {
+        let mut parts = Vec::new();
+        if !info.cpu.is_empty() {
+            if info.cores.is_empty() {
+                parts.push(info.cpu.clone());
+            } else {
+                parts.push(format!("{} ({} threads)", info.cpu, info.cores));
+            }
+        }
+        if let Some(t) = cfg.cpu_threads {
+            parts.push(format!("Configured --threads {t}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    };
+    out.push(check(
+        CheckCategory::System,
+        "OS & CPU",
+        CheckState::Pass,
+        os_detail,
+        cpu_extra,
+        None,
+        None,
+    ));
+
+    // Host RAM & swap
+    if info.ram_total == 0 {
         out.push(check(
-            "Desktop renderer",
-            CheckState::Pass,
-            "Software (llvmpipe) · window renders on CPU, no VRAM".into(),
+            CheckCategory::System,
+            "Host RAM",
+            CheckState::Warn,
+            "Could not read host RAM (is `free` from procps installed?)",
             None,
+            Some("Install procps / procps-ng so Brain can monitor host RAM.".into()),
+            Some(HelpTopic::Engines),
+        ));
+    } else {
+        let avail_gib = gib(info.ram_available);
+        let total_gib = gib(info.ram_total);
+        let swap_gib = gib(info.swap_used);
+        let vram_bytes = info.vram_total.saturating_mul(1024 * 1024);
+        let needs_ram_offload = info.model_size > 0
+            && (backend == "cpu" || vram_bytes == 0 || info.model_size > vram_bytes);
+        let (ram_state, ram_fix, ram_topic) = if avail_gib < 2.0 {
+            (
+                CheckState::Warn,
+                Some(
+                    "Low free RAM (< 2 GiB). Close heavy apps, lower RAM reserve, or pick a smaller quant."
+                        .into(),
+                ),
+                Some(HelpTopic::Config),
+            )
+        } else if needs_ram_offload && swap_gib >= 2.0 {
+            (
+                CheckState::Warn,
+                Some(
+                    "High swap usage while model needs host RAM offload. Free memory so weights stay out of swap."
+                        .into(),
+                ),
+                Some(HelpTopic::Troubleshooting),
+            )
+        } else {
+            (CheckState::Pass, None, None)
+        };
+        let mut ram_notes = Vec::new();
+        if cfg.ram_margin_mb > 0 {
+            ram_notes.push(format!("Reserve {} MiB", cfg.ram_margin_mb));
+        }
+        if let Some(cap) = cfg.max_ram_mb {
+            ram_notes.push(format!("Max RAM cap {cap} MiB"));
+        }
+        if let Some(cache) = cfg.cache_ram_mb {
+            ram_notes.push(if cache == 0 {
+                "Prefix cache off".into()
+            } else {
+                format!("Prefix cache {cache} MiB")
+            });
+        }
+        out.push(check(
+            CheckCategory::System,
+            "Host RAM",
+            ram_state,
+            format!(
+                "{} available of {} · Swap {} used",
+                size_text(avail_gib),
+                size_text(total_gib),
+                size_text(swap_gib)
+            ),
+            (!ram_notes.is_empty()).then(|| ram_notes.join(" · ")),
+            ram_fix,
+            ram_topic,
+        ));
+    }
+
+    // Disk space (state/logs & models partitions)
+    let state_probe = existing_ancestor(std::path::Path::new(&cfg.state_dir));
+    let models_probe = existing_ancestor(std::path::Path::new(&cfg.models_dir));
+    let state_fs = state_probe.as_deref().and_then(free_disk_bytes);
+    let models_fs = models_probe.as_deref().and_then(free_disk_bytes);
+    if let Some((s_avail, s_total, s_id)) = state_fs {
+        let same_fs = models_fs.is_some_and(|(_, _, m_id)| m_id == s_id);
+        let m_avail = models_fs.map(|(a, _, _)| a).unwrap_or(s_avail);
+        let s_gib = gib(s_avail);
+        let m_gib = gib(m_avail);
+        let (disk_state, disk_fix, disk_topic) = if s_gib < 1.0 {
+            (
+                CheckState::Fail,
+                Some("State/log filesystem has < 1 GiB free. Free disk space or move log_file in Settings.".into()),
+                Some(HelpTopic::Config),
+            )
+        } else if m_gib < 5.0 {
+            (
+                CheckState::Warn,
+                Some("Models filesystem has < 5 GiB free. Free space or add a model folder on another drive (`brain models dir add <dir>`).".into()),
+                Some(HelpTopic::Models),
+            )
+        } else {
+            (CheckState::Pass, None, None)
+        };
+        let detail = if same_fs || models_fs.is_none() {
+            format!("{} free of {}", size_text(s_gib), size_text(gib(s_total)))
+        } else {
+            format!(
+                "Models {} free · State {} free",
+                size_text(m_gib),
+                size_text(s_gib)
+            )
+        };
+        out.push(check(
+            CheckCategory::System,
+            "Disk space",
+            disk_state,
+            detail,
+            None,
+            disk_fix,
+            disk_topic,
+        ));
+    }
+
+    // Required & optional Linux utilities
+    let req_bins = ["setsid", "pgrep", "kill"];
+    let missing_req: Vec<&str> = req_bins
+        .into_iter()
+        .filter(|b| which(b).is_none())
+        .collect();
+    let opt_bins = [
+        ("pkexec", "power limits"),
+        ("fincore", "page cache %"),
+        ("glxinfo", "GL check"),
+        ("lspci", "PCI names"),
+    ];
+    let missing_opt: Vec<String> = opt_bins
+        .into_iter()
+        .filter(|(b, _)| which(b).is_none())
+        .map(|(b, role)| format!("{b} ({role})"))
+        .collect();
+    let needs_pkexec = !cfg.power.is_empty() && which("pkexec").is_none();
+    let (util_state, util_detail, util_extra, util_fix, util_topic) = if !missing_req.is_empty() {
+        (
+            CheckState::Fail,
+            format!("Missing required: {}", missing_req.join(", ")),
+            (!missing_opt.is_empty())
+                .then(|| format!("Optional missing: {}", missing_opt.join(", "))),
+            Some("Install util-linux and procps-ng / procps (see Engines guide).".into()),
+            Some(HelpTopic::Engines),
+        )
+    } else if needs_pkexec {
+        (
+            CheckState::Warn,
+            "Required utilities installed · pkexec missing".into(),
+            (!missing_opt.is_empty())
+                .then(|| format!("Optional missing: {}", missing_opt.join(", "))),
+            Some("Install polkit (`pkexec`) so saved Power limits can be applied.".into()),
+            Some(HelpTopic::Engines),
+        )
+    } else {
+        (
+            CheckState::Pass,
+            "setsid, pgrep, kill ready".into(),
+            (!missing_opt.is_empty())
+                .then(|| format!("Optional missing: {}", missing_opt.join(", "))),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::System,
+        "System utilities",
+        util_state,
+        util_detail,
+        util_extra,
+        util_fix,
+        util_topic,
+    ));
+
+    // Process limits & environment (RLIMIT_NOFILE, LD_PRELOAD proxy hooks)
+    let fd_lim = open_file_limit();
+    let ld_preload = std::env::var("LD_PRELOAD").ok();
+    let proxy_preload = detect_ld_preload_proxy(ld_preload.as_deref());
+    let session_type = std::env::var("XDG_SESSION_TYPE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let (env_state, env_detail, env_extra, env_fix, env_topic) = if let Some(proxy) = proxy_preload
+    {
+        (
+            CheckState::Warn,
+            format!("LD_PRELOAD contains proxy hook ({proxy})"),
+            fd_lim.map(|(s, h)| format!("FD limit {s} (hard {h})")),
+            Some(
+                "Unset LD_PRELOAD before starting brain or rustingstrata; proxy hooks can break CUDA/NVRTC and local HTTP stats."
+                    .into(),
+            ),
+            Some(HelpTopic::Troubleshooting),
+        )
+    } else if let Some((soft, hard)) = fd_lim
+        && soft < 1024
+    {
+        (
+            CheckState::Warn,
+            format!("Low open-file limit: {soft} (hard {hard})"),
+            session_type.map(|s| format!("Session {s}")),
+            Some(
+                "Raise file descriptor limit (`ulimit -n 4096`) to avoid EMFILE with split models."
+                    .into(),
+            ),
+            Some(HelpTopic::Troubleshooting),
+        )
+    } else {
+        let detail = match fd_lim {
+            Some((s, h)) => format!("FD limit {s} (hard {h})"),
+            None => "Environment clean".into(),
+        };
+        (
+            CheckState::Pass,
+            detail,
+            session_type.map(|s| format!("Session {s}")),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::System,
+        "Process limits & env",
+        env_state,
+        env_detail,
+        env_extra,
+        env_fix,
+        env_topic,
+    ));
+
+    // =========================================================================
+    // 2. GPU & Drivers
+    // =========================================================================
+    let req_renderer = crate::gpu::Renderer::from_text(&cfg.renderer);
+    let mut installed_icds = Vec::new();
+    for (r, label) in [
+        (crate::gpu::Renderer::Software, "llvmpipe"),
+        (crate::gpu::Renderer::Nvidia, "NVIDIA"),
+        (crate::gpu::Renderer::Amd, "AMD"),
+        (crate::gpu::Renderer::Intel, "Intel"),
+    ] {
+        if crate::gpu::has_icd(r) {
+            installed_icds.push(label);
+        }
+    }
+    let icd_summary = if installed_icds.is_empty() {
+        "No Vulkan ICDs found".to_string()
+    } else {
+        format!("Vulkan ICDs: {}", installed_icds.join(", "))
+    };
+    if installed_icds.is_empty() {
+        out.push(check(
+            CheckCategory::Hardware,
+            "Window renderer",
+            CheckState::Fail,
+            "No Vulkan ICD files found in /usr/share/vulkan/icd.d",
+            Some(format!("Configured renderer: {}", req_renderer.as_str())),
+            Some(
+                "Install Mesa Vulkan drivers (vulkan-swrast / mesa-vulkan-drivers) so the desktop GUI can render."
+                    .into(),
+            ),
+            Some(HelpTopic::Drivers),
+        ));
+    } else if req_renderer == crate::gpu::Renderer::Software {
+        if crate::gpu::has_icd(crate::gpu::Renderer::Software) {
+            out.push(check(
+                CheckCategory::Hardware,
+                "Window renderer",
+                CheckState::Pass,
+                "Software (llvmpipe) · window uses 0 MiB VRAM",
+                Some(icd_summary),
+                None,
+                None,
+            ));
+        } else {
+            out.push(check(
+                CheckCategory::Hardware,
+                "Window renderer",
+                CheckState::Warn,
+                "Software (llvmpipe) configured, but lvp_icd is missing",
+                Some(format!("Falling back to session renderer · {icd_summary}")),
+                Some(
+                    "Install vulkan-swrast / mesa-vulkan-drivers for zero-VRAM UI, or run `brain config --renderer auto`."
+                        .into(),
+                ),
+                Some(HelpTopic::Drivers),
+            ));
+        }
+    } else if req_renderer != crate::gpu::Renderer::Auto && !crate::gpu::has_icd(req_renderer) {
+        out.push(check(
+            CheckCategory::Hardware,
+            "Window renderer",
+            CheckState::Warn,
+            format!(
+                "Configured '{}' Vulkan ICD not installed",
+                req_renderer.as_str()
+            ),
+            Some(format!("Falling back to session renderer · {icd_summary}")),
+            Some(
+                "Install the vendor Vulkan ICD package or switch Settings → UI renderer to software / auto."
+                    .into(),
+            ),
+            Some(HelpTopic::Drivers),
         ));
     } else {
         let gl_out = sh("glxinfo -B 2>/dev/null");
         let renderer = parse_glx_renderer(&gl_out);
         let intel = renderer.to_lowercase().contains("intel");
         let expect_intel = info.has_igpu && cfg.renderer.eq_ignore_ascii_case("intel");
+        let (r_state, r_detail, r_extra, r_fix, r_topic) = if expect_intel
+            && !intel
+            && !renderer.is_empty()
+        {
+            (
+                CheckState::Fail,
+                renderer,
+                Some(format!("Expected Intel iGPU · {icd_summary}")),
+                Some("Desktop GL is not on the Intel iGPU. Switch Settings → UI renderer to software (0 VRAM) or auto.".into()),
+                Some(HelpTopic::Drivers),
+            )
+        } else if renderer.is_empty() {
+            (
+                CheckState::Pass,
+                format!("Configured: {}", req_renderer.as_str()),
+                Some(icd_summary),
+                None,
+                None,
+            )
+        } else {
+            let note = if !info.has_igpu {
+                format!("Single-GPU desktop · {icd_summary}")
+            } else {
+                icd_summary
+            };
+            (CheckState::Pass, renderer, Some(note), None, None)
+        };
         out.push(check(
-            "Desktop renderer",
-            if renderer.is_empty() {
-                CheckState::Warn
-            } else if !expect_intel || intel {
-                CheckState::Pass
-            } else {
-                CheckState::Fail
-            },
-            if renderer.is_empty() {
-                "Could not detect the renderer with glxinfo".into()
-            } else {
-                renderer.clone()
-            },
-            if expect_intel && !intel && !renderer.is_empty() {
-                Some("Expected the Intel iGPU".into())
-            } else if !info.has_igpu && !renderer.is_empty() {
-                Some("Single-GPU desktop".into())
-            } else {
-                None
-            },
+            CheckCategory::Hardware,
+            "Window renderer",
+            r_state,
+            r_detail,
+            r_extra,
+            r_fix,
+            r_topic,
         ));
     }
 
-    let gpu = info.gpu_name.as_str();
-    let backend = cfg.normalized_backend();
-    let mut detail = format!("{} MiB free", info.vram_free());
+    // GPU driver & device node access
+    let has_nv_pci = has_drm_vendor("0x10de");
+    let has_amd_pci = has_drm_vendor("0x1002");
+    let has_intel_pci = has_drm_vendor("0x8086");
+    let nv_driver = nvidia_smi("--query-gpu=driver_version --format=csv,noheader")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let nv_smi_header = if !nv_driver.is_empty() {
+        nvidia_smi("")
+    } else {
+        String::new()
+    };
+    let nv_driver_cuda = parse_nvidia_smi_cuda_version(&nv_smi_header);
+    let is_nvidia = !nv_driver.is_empty();
+    let render_access = render_node_status();
+
+    if is_nvidia {
+        let nv_dev_ok = path_rw(std::path::Path::new("/dev/nvidia0"));
+        let detail = match nv_driver_cuda {
+            Some(ref cv) => format!("NVIDIA driver {nv_driver} · Driver CUDA {cv}"),
+            None => format!("NVIDIA driver {nv_driver}"),
+        };
+        if nv_dev_ok {
+            out.push(check(
+                CheckCategory::Hardware,
+                "GPU driver",
+                CheckState::Pass,
+                detail,
+                Some("/dev/nvidia0 accessible".into()),
+                None,
+                None,
+            ));
+        } else {
+            out.push(check(
+                CheckCategory::Hardware,
+                "GPU driver",
+                CheckState::Fail,
+                detail,
+                Some("/dev/nvidia0 missing or permission denied".into()),
+                Some(
+                    "Check NVIDIA kernel module loading (`lsmod | grep nvidia`) and video group permissions, then reboot."
+                        .into(),
+                ),
+                Some(HelpTopic::Drivers),
+            ));
+        }
+    } else if has_nv_pci {
+        out.push(check(
+            CheckCategory::Hardware,
+            "GPU driver",
+            CheckState::Fail,
+            "NVIDIA GPU detected on PCI bus, but nvidia-smi / driver is unavailable",
+            None,
+            Some(
+                "Install the NVIDIA driver (nvidia-open / nvidia-dkms / akmod-nvidia) and reboot."
+                    .into(),
+            ),
+            Some(HelpTopic::Drivers),
+        ));
+    } else if has_amd_pci || has_intel_pci {
+        let vendor_label = match (has_amd_pci, has_intel_pci) {
+            (true, true) => "AMD + Intel DRM",
+            (true, false) => "AMD (amdgpu DRM)",
+            (false, true) => "Intel (i915 / xe DRM)",
+            (false, false) => unreachable!(),
+        };
+        match render_access {
+            RenderNodeStatus::Accessible(node) => out.push(check(
+                CheckCategory::Hardware,
+                "GPU driver",
+                CheckState::Pass,
+                format!("{vendor_label} · {node} accessible"),
+                (!gpu.is_empty()).then(|| gpu.to_string()),
+                None,
+                None,
+            )),
+            RenderNodeStatus::Denied(node) => out.push(check(
+                CheckCategory::Hardware,
+                "GPU driver",
+                CheckState::Fail,
+                format!("{vendor_label} · {node} permission denied"),
+                None,
+                Some(
+                    "Add your user to the render and video groups: `sudo usermod -aG render,video \"$USER\"` and re-login."
+                        .into(),
+                ),
+                Some(HelpTopic::Drivers),
+            )),
+            RenderNodeStatus::Missing => out.push(check(
+                CheckCategory::Hardware,
+                "GPU driver",
+                CheckState::Warn,
+                format!("{vendor_label} · no /dev/dri/renderD* node"),
+                None,
+                Some("Ensure kernel DRM graphics driver is loaded and reboot.".into()),
+                Some(HelpTopic::Drivers),
+            )),
+        }
+    } else if backend == "cpu" {
+        out.push(check(
+            CheckCategory::Hardware,
+            "GPU driver",
+            CheckState::Pass,
+            "CPU-only mode configured (no GPU driver required)",
+            None,
+            None,
+            None,
+        ));
+    } else {
+        out.push(check(
+            CheckCategory::Hardware,
+            "GPU driver",
+            CheckState::Warn,
+            "No GPU driver or DRM render device detected",
+            None,
+            Some(
+                "Install your GPU driver (see GPU Drivers guide) or switch to CPU mode (`brain config --backend cpu`)."
+                    .into(),
+            ),
+            Some(HelpTopic::Drivers),
+        ));
+    }
+
+    // GPU memory & desktop compositor sharing
+    let mut gpu_detail = format!("{} MiB free", info.vram_free());
     for (name, mem) in &info.vram_clients {
-        detail.push_str(&format!(" · {name} {mem}"));
+        gpu_detail.push_str(&format!(" · {name} {mem}"));
     }
     let shared_desktop = !info.has_igpu || !cfg.renderer.eq_ignore_ascii_case("intel");
-    let (gpu_state, gpu_extra) = if info.vram_total == 0 {
+    let (gpu_state, gpu_extra, gpu_fix, gpu_topic) = if info.vram_total == 0 {
         if backend == "cpu" {
             (
                 CheckState::Pass,
                 Some("Running in CPU mode (configured in Settings)".into()),
+                None,
+                None,
             )
         } else {
             (
                 CheckState::Warn,
-                Some(
-                    "No discrete VRAM detected — use CPU backend in Settings if this PC has no GPU"
-                        .into(),
-                ),
+                None,
+                Some("No discrete VRAM detected. Switch Settings → Compute backend to CPU if this PC has no discrete GPU.".into()),
+                Some(HelpTopic::Toolkits),
             )
         }
     } else if info.kwin_on_dgpu && !shared_desktop {
-        (CheckState::Warn, Some("KWin is using GPU memory".into()))
+        (
+            CheckState::Warn,
+            Some("KWin is using discrete GPU memory".into()),
+            Some(
+                "Move the desktop compositor to the iGPU or set Desktop VRAM reserve ≥ 1,024 MiB."
+                    .into(),
+            ),
+            Some(HelpTopic::Drivers),
+        )
     } else if info.kwin_on_dgpu && cfg.vram_margin_mb < 1024 {
         (
             CheckState::Warn,
-            Some(
-                "Desktop shares this GPU · Set Desktop VRAM reserve ≥ 1,024 MiB in Settings".into(),
-            ),
+            Some("Desktop compositor shares this GPU".into()),
+            Some("Set Desktop VRAM reserve ≥ 1,024 MiB (`brain config --vram-margin 2048` or `brain config --auto`).".into()),
+            Some(HelpTopic::Drivers),
         )
     } else if info.kwin_on_dgpu {
         (
@@ -1135,11 +1670,14 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                 "Desktop shares this GPU · {} MiB reserved for desktop apps",
                 cfg.vram_margin_mb
             )),
+            None,
+            None,
         )
     } else {
-        (CheckState::Pass, None)
+        (CheckState::Pass, None, None, None)
     };
     out.push(check(
+        CheckCategory::Hardware,
         if gpu.is_empty() {
             if backend == "cpu" { "Compute" } else { "GPU" }
         } else {
@@ -1148,37 +1686,36 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         gpu_state,
         if info.vram_total == 0 {
             if backend == "cpu" {
-                format!("CPU ({} cores)", info.cores)
+                format!("CPU ({} threads)", info.cores)
             } else {
                 "No discrete GPU VRAM detected".into()
             }
         } else {
-            detail
+            gpu_detail
         },
         gpu_extra,
+        gpu_fix,
+        gpu_topic,
     ));
 
     if info.vram_total > 0 {
         let usable = info.vram_usable();
         let reserve = cfg.vram_margin_mb;
         let budget = info.ai_vram_budget(reserve);
-        let (state, detail, extra) = if reserve > 0 {
-            let state = if budget < 2048 {
-                CheckState::Warn
-            } else {
-                CheckState::Pass
-            };
+        let (state, detail, extra, fix, topic) = if reserve > 0 {
+            let low = budget < 2048;
             (
-                state,
+                if low { CheckState::Warn } else { CheckState::Pass },
                 format!(
                     "{} MiB AI budget · {} MiB reserve ({} MiB driver)",
                     budget, reserve, info.vram_reserved
                 ),
-                if budget < 2048 {
-                    Some("Desktop reserve leaves less than 2 GiB for inference".into())
-                } else {
-                    info.display_attached.then(|| "Display connected".into())
-                },
+                info.display_attached.then(|| "Display connected".into()),
+                low.then(|| {
+                    "Desktop reserve leaves < 2 GiB for inference. Lower VRAM reserve (`brain config --vram-margin 1024`)."
+                        .into()
+                }),
+                low.then_some(HelpTopic::Config),
             )
         } else {
             (
@@ -1188,12 +1725,22 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                     usable, info.vram_reserved
                 ),
                 info.display_attached.then(|| "Display connected".into()),
+                None,
+                None,
             )
         };
-        out.push(check("VRAM budget", state, detail, extra));
+        out.push(check(
+            CheckCategory::Hardware,
+            "VRAM budget",
+            state,
+            detail,
+            extra,
+            fix,
+            topic,
+        ));
     }
 
-    // PCIe power management can downshift an idle GPU.
+    // PCIe link speed
     let gen_now = num(&info.pcie_gen_now);
     let negotiated = num(&info.pcie_gen);
     let width_now = num(&info.pcie_width);
@@ -1202,23 +1749,939 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     let busy = info.gpu_util >= 50;
     if capable > 0 && gen_now > 0 {
         let link = format!("Gen {gen_now} ×{width_now} · Maximum Gen {capable} ×{width_max}");
-        let (state, note) = if busy && gen_now < capable {
+        let (state, note, fix, topic) = if busy && gen_now < capable {
             (
                 CheckState::Fail,
                 Some(format!("Low link speed at {}% GPU usage", info.gpu_util)),
+                Some("Switch OS power profile to Performance, check BIOS PCIe generation, or reseat the GPU.".into()),
+                Some(HelpTopic::Troubleshooting),
             )
         } else if !busy && negotiated > 0 && negotiated < capable {
             (
                 CheckState::Warn,
                 Some(format!("Negotiated limit is Gen {negotiated}")),
+                Some("Verify BIOS PCIe slot mode (Auto/Gen3/Gen4) and disable aggressive ASPM if decode is slow.".into()),
+                Some(HelpTopic::Troubleshooting),
             )
         } else {
-            (CheckState::Pass, None)
+            (CheckState::Pass, None, None, None)
         };
-        out.push(check("PCIe link", state, link, note));
+        out.push(check(
+            CheckCategory::Hardware,
+            "PCIe link",
+            state,
+            link,
+            note,
+            fix,
+            topic,
+        ));
     }
 
+    // Thermals (GPU & CPU)
+    if info.power.gpu.temp_c.is_some() || info.power.cpu.temp_c.is_some() {
+        let mut parts = Vec::new();
+        if let Some(t) = info.power.gpu.temp_c {
+            parts.push(format!("GPU {t:.0} °C"));
+        }
+        if let Some(t) = info.power.cpu.temp_c {
+            parts.push(format!("CPU {t:.0} °C"));
+        }
+        let hot_fail = info.power.gpu.temp_c.is_some_and(|t| t >= 88.0)
+            || info.power.cpu.temp_c.is_some_and(|t| t >= 95.0);
+        let hot_warn = info.power.gpu.temp_c.is_some_and(|t| t >= 80.0)
+            || info.power.cpu.temp_c.is_some_and(|t| t >= 85.0);
+        let (t_state, t_fix, t_topic) = if hot_fail {
+            (
+                CheckState::Fail,
+                Some("Thermal throttling risk. Check airflow/fans or lower GPU/CPU wattage limits on the Power tab.".into()),
+                Some(HelpTopic::Troubleshooting),
+            )
+        } else if hot_warn {
+            (
+                CheckState::Warn,
+                Some("Running warm. Consider capping GPU/CPU wattage on the Power tab (`brain power`).".into()),
+                Some(HelpTopic::Config),
+            )
+        } else {
+            (CheckState::Pass, None, None)
+        };
+        out.push(check(
+            CheckCategory::Hardware,
+            "Thermals",
+            t_state,
+            parts.join(" · "),
+            None,
+            t_fix,
+            t_topic,
+        ));
+    }
+
+    // =========================================================================
+    // 3. Compute & Engines
+    // =========================================================================
+    let cuda_toolkit = has_cuda_toolkit();
+    let nvrtc_linker = has_libnvrtc_in_linker();
+    let nvcc_ver = detect_nvcc_version();
+    let vulkan_ok = has_vulkan_loader();
+    let hip_ok = has_rocm_hip();
+    let mut rt_list = Vec::new();
+    if cuda_toolkit {
+        rt_list.push(match nvcc_ver {
+            Some(ref v) => format!("CUDA {v}"),
+            None => "CUDA".into(),
+        });
+    }
+    if vulkan_ok {
+        rt_list.push("Vulkan".into());
+    }
+    if hip_ok {
+        rt_list.push("ROCm/HIP".into());
+    }
+    let rt_summary = if rt_list.is_empty() {
+        "None detected".to_string()
+    } else {
+        rt_list.join(" · ")
+    };
+
+    let needs_cuda = backend == "cuda"
+        || (backend == "auto" && is_nvidia && engine == crate::server::Engine::RustingStrata);
+    let (rt_state, rt_detail, rt_extra, rt_fix, rt_topic) = if backend == "cpu" {
+        (
+            CheckState::Pass,
+            "CPU mode (no GPU toolkit required)".into(),
+            (!rt_list.is_empty()).then(|| format!("Installed: {rt_summary}")),
+            None,
+            None,
+        )
+    } else if needs_cuda {
+        if !cuda_toolkit {
+            (
+                CheckState::Fail,
+                "CUDA toolkit / NVRTC not found".into(),
+                Some(format!("Other runtimes: {rt_summary}")),
+                Some(
+                    "Install the CUDA toolkit and run `sudo ldconfig`, or switch backend to Vulkan (`brain config --backend vulkan`)."
+                        .into(),
+                ),
+                Some(HelpTopic::Toolkits),
+            )
+        } else if !nvrtc_linker {
+            (
+                CheckState::Warn,
+                format!("CUDA found, but libnvrtc.so not in ldconfig cache ({rt_summary})"),
+                None,
+                Some(
+                    "Add your CUDA lib64 dir to /etc/ld.so.conf.d/cuda.conf and run `sudo ldconfig`."
+                        .into(),
+                ),
+                Some(HelpTopic::Toolkits),
+            )
+        } else {
+            (
+                CheckState::Pass,
+                format!("NVRTC ready · {rt_summary}"),
+                None,
+                None,
+                None,
+            )
+        }
+    } else if backend == "vulkan" {
+        if vulkan_ok {
+            (
+                CheckState::Pass,
+                format!("Vulkan loader ready · {rt_summary}"),
+                None,
+                None,
+                None,
+            )
+        } else {
+            (
+                CheckState::Fail,
+                "Vulkan loader (libvulkan.so.1) not found".into(),
+                None,
+                Some("Install vulkan-icd-loader / libvulkan1 and your vendor Vulkan ICD.".into()),
+                Some(HelpTopic::Toolkits),
+            )
+        }
+    } else if backend == "hip" {
+        if hip_ok {
+            (
+                CheckState::Pass,
+                format!("ROCm / HIP ready · {rt_summary}"),
+                None,
+                None,
+                None,
+            )
+        } else {
+            (
+                CheckState::Fail,
+                "ROCm / HIP runtime (libamdhip64.so) not found".into(),
+                None,
+                Some("Install hip-runtime-amd / ROCm or switch backend to Vulkan (`brain config --backend vulkan`).".into()),
+                Some(HelpTopic::Toolkits),
+            )
+        }
+    } else if !rt_list.is_empty() {
+        (
+            CheckState::Pass,
+            format!("Auto ({rt_summary})"),
+            None,
+            None,
+            None,
+        )
+    } else {
+        (
+            CheckState::Warn,
+            "No GPU compute runtime (CUDA, Vulkan, or ROCm) detected".into(),
+            None,
+            Some("Install CUDA, Vulkan, or ROCm, or switch backend to CPU (`brain config --backend cpu`).".into()),
+            Some(HelpTopic::Toolkits),
+        )
+    };
+    out.push(check(
+        CheckCategory::Compute,
+        "Compute runtime",
+        rt_state,
+        rt_detail,
+        rt_extra,
+        rt_fix,
+        rt_topic,
+    ));
+
+    // Backend & multi-GPU config consistency
+    if backend == "cuda" && !is_nvidia {
+        out.push(check(
+            CheckCategory::Compute,
+            "Backend config",
+            CheckState::Fail,
+            "Backend is set to CUDA, but no NVIDIA driver is active",
+            None,
+            Some("Switch Settings → Compute backend to vulkan, hip, or cpu (`brain config --backend vulkan`).".into()),
+            Some(HelpTopic::Toolkits),
+        ));
+    } else if backend == "hip" && !has_amd_pci {
+        out.push(check(
+            CheckCategory::Compute,
+            "Backend config",
+            CheckState::Warn,
+            "Backend is set to ROCm/HIP, but no AMD GPU was detected",
+            None,
+            Some("Switch Settings → Compute backend to auto, cuda, vulkan, or cpu.".into()),
+            Some(HelpTopic::Toolkits),
+        ));
+    } else if let Some(ref split) = cfg.layer_split
+        && !split.trim().is_empty()
+        && !cfg.gpu_devices.contains(',')
+    {
+        out.push(check(
+            CheckCategory::Compute,
+            "Multi-GPU split",
+            CheckState::Warn,
+            format!("layer_split = '{split}' configured with single device '{}'", cfg.gpu_devices),
+            None,
+            Some("Specify multiple devices (`brain config --device 0,1`) or clear split (`brain config --split auto`).".into()),
+            Some(HelpTopic::Config),
+        ));
+    }
+
+    // RustingStrata binary
+    let strata_bin = cfg.rustingstrata_cmd();
+    let strata_exists = std::path::Path::new(&strata_bin).is_file() || which(&strata_bin).is_some();
+    let strata_ver = if strata_exists {
+        binary_version(&strata_bin)
+    } else {
+        String::new()
+    };
+    let strata_active = engine == crate::server::Engine::RustingStrata;
+    let (st_state, st_detail, st_extra, st_fix, st_topic) = if !strata_exists
+        || strata_ver.is_empty()
+    {
+        if strata_active {
+            (
+                CheckState::Fail,
+                format!("rustingstrata not found ({strata_bin})"),
+                Some("Active engine for selected model".into()),
+                Some("Install rustingstrata into ~/.local/bin/rustingstrata or set its path in Settings (`brain config --strata-bin <path>`).".into()),
+                Some(HelpTopic::Engines),
+            )
+        } else {
+            (
+                CheckState::Pass,
+                "Not installed (active model uses llama.cpp)".into(),
+                None,
+                None,
+                None,
+            )
+        }
+    } else {
+        (
+            CheckState::Pass,
+            format!("{strata_ver} · backend {backend}"),
+            Some(if strata_active {
+                "Active engine".into()
+            } else {
+                "Secondary engine".into()
+            }),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::Compute,
+        "RustingStrata",
+        st_state,
+        st_detail,
+        st_extra,
+        st_fix,
+        st_topic,
+    ));
+
+    // llama.cpp (`llama-server` / `llama-puli`)
+    let llama_active = engine == crate::server::Engine::LlamaServer;
+    let llama_bin = if llama_active {
+        cfg.llama_server_cmd_for(std::path::Path::new(&first_model))
+    } else {
+        cfg.llama_server_cmd_for(std::path::Path::new(""))
+    };
+    let llama_label = if llama_active {
+        cfg.engine_label_for_model(std::path::Path::new(&first_model))
+    } else {
+        crate::server::LLAMA_SERVER_BIN
+    };
+    let llama_exists = std::path::Path::new(&llama_bin).is_file() || which(&llama_bin).is_some();
+    let llama_ver = if llama_exists {
+        binary_version(&llama_bin)
+    } else {
+        String::new()
+    };
+    let need_gpu = cfg.effective_llama_gpu_layers() > 0;
+    let llama_devices = if llama_exists {
+        crate::server::llama_gpu_devices(&llama_bin)
+    } else {
+        Vec::new()
+    };
+    let (ll_state, ll_detail, ll_extra, ll_fix, ll_topic) = if !llama_exists {
+        if llama_active {
+            let fix = if llama_label == crate::server::LLAMA_PULI_BIN {
+                "TQ1_G models require the patched llama-puli binary. Install it or set its path in Settings (`brain config --puli-bin <path>`)."
+            } else {
+                "Install llama.cpp (`llama-server`) or set its path in Settings (`brain config --llama-bin <path>`)."
+            };
+            (
+                CheckState::Fail,
+                format!("{llama_label} not found ({llama_bin})"),
+                Some("Active engine for selected model".into()),
+                Some(fix.into()),
+                Some(HelpTopic::Engines),
+            )
+        } else {
+            (
+                CheckState::Pass,
+                "Not installed (optional; active model uses RustingStrata)".into(),
+                None,
+                None,
+                None,
+            )
+        }
+    } else if need_gpu && llama_devices.is_empty() {
+        (
+            if llama_active {
+                CheckState::Fail
+            } else {
+                CheckState::Warn
+            },
+            if llama_ver.is_empty() {
+                format!("{llama_label} · no GPU backend detected")
+            } else {
+                format!("{llama_label} · {llama_ver}")
+            },
+            Some("`--list-devices` returned no GPU devices".into()),
+            Some("Rebuild/install llama-server with CUDA, Vulkan, or HIP support, or switch backend to CPU (`brain config --backend cpu`).".into()),
+            Some(HelpTopic::Engines),
+        )
+    } else {
+        let ver_text = if llama_ver.is_empty() {
+            llama_bin.clone()
+        } else {
+            format!("{llama_label} · {llama_ver}")
+        };
+        let extra = if !need_gpu {
+            "CPU mode (--n-gpu-layers 0)".to_string()
+        } else {
+            llama_devices.join(" · ")
+        };
+        (CheckState::Pass, ver_text, Some(extra), None, None)
+    };
+    out.push(check(
+        CheckCategory::Compute,
+        "llama.cpp",
+        ll_state,
+        ll_detail,
+        ll_extra,
+        ll_fix,
+        ll_topic,
+    ));
+
+    // =========================================================================
+    // 4. Models & Config
+    // =========================================================================
+    let cfg_path = Config::path();
+    let state_writable = state_probe.as_deref().is_some_and(dir_writable);
+    let log_parent = std::path::Path::new(&cfg.log_file)
+        .parent()
+        .and_then(existing_ancestor);
+    let log_writable = log_parent.as_deref().is_some_and(dir_writable);
+    let models_dir_exists = std::path::Path::new(&cfg.models_dir).is_dir();
+    let missing_extra_dirs: Vec<&String> = cfg
+        .extra_models_dirs
+        .iter()
+        .filter(|d| !std::path::Path::new(d.as_str()).is_dir())
+        .collect();
+    let missing_bench_prompt = cfg
+        .bench_prompt_file
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .filter(|p| !std::path::Path::new(p).is_file());
+    let base_count = found
+        .iter()
+        .filter(|m| m.kind == crate::models::Kind::Base)
+        .count();
+
+    let (dir_state, dir_detail, dir_extra, dir_fix, dir_topic) = if !state_writable || !log_writable
+    {
+        (
+            CheckState::Fail,
+            "State or log directory is not writable".into(),
+            Some(format!("state_dir {} · log_file {}", cfg.state_dir, cfg.log_file)),
+            Some("Fix directory permissions or change log_file in Settings (`brain config --log-file <path>`).".into()),
+            Some(HelpTopic::Config),
+        )
+    } else if !models_dir_exists {
+        (
+            CheckState::Warn,
+            format!("Models folder missing · {}", cfg.models_dir),
+            Some(format!("Config {}", cfg_path.display())),
+            Some(format!(
+                "Create the folder (`mkdir -p {}`) or point Brain at your GGUF folder (`brain models dir set <dir>`).",
+                cfg.models_dir
+            )),
+            Some(HelpTopic::Models),
+        )
+    } else if !missing_extra_dirs.is_empty() {
+        (
+            CheckState::Warn,
+            format!("{} extra model folder(s) missing", missing_extra_dirs.len()),
+            Some(
+                missing_extra_dirs
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Some("Remove stale folders via Models tab or `brain models dir remove <dir>`.".into()),
+            Some(HelpTopic::Models),
+        )
+    } else if let Some(prompt_path) = missing_bench_prompt {
+        (
+            CheckState::Warn,
+            format!("Custom bench prompt file missing · {prompt_path}"),
+            None,
+            Some("Restore the prompt file or reset to built-in (`brain config --bench-prompt default`).".into()),
+            Some(HelpTopic::Config),
+        )
+    } else {
+        (
+            CheckState::Pass,
+            format!(
+                "{base_count} {} · {} {}",
+                if base_count == 1 { "model" } else { "models" },
+                adapters.len(),
+                if adapters.len() == 1 {
+                    "adapter"
+                } else {
+                    "adapters"
+                }
+            ),
+            Some(format!("{} · {}", cfg.models_dir, cfg_path.display())),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::Models,
+        "Config & folders",
+        dir_state,
+        dir_detail,
+        dir_extra,
+        dir_fix,
+        dir_topic,
+    ));
+
+    // Active model, shard completeness & KV compatibility
+    let model_ok = !model_path.is_empty() && std::path::Path::new(&model_path).is_file();
+    let found_model = found
+        .iter()
+        .find(|m| m.path == std::path::Path::new(&model_path));
+    let shards = found_model.map(|m| m.shards.len()).unwrap_or(1);
+    let expected_shards = expected_shard_count(&first_model);
+    let missing_shards = expected_shards.is_some_and(|exp| shards < exp);
+    let unsupported_llama_kv = llama_active && crate::server::map_llama_kv(&serve.kv).is_none();
+
+    let mut model_notes = Vec::new();
+    if info.model_size > 0 {
+        let mut sz = size_text(gib(info.model_size));
+        if let Some(pct) = info.model_cached_pct {
+            sz.push_str(&format!(" ({pct}% in RAM cache)"));
+        }
+        model_notes.push(sz);
+    }
+    model_notes.push(format!(
+        "Engine {}",
+        cfg.engine_label_for_model(std::path::Path::new(&first_model))
+    ));
+    if unsupported_llama_kv {
+        model_notes.push(format!("Unsupported KV '{}' for llama-server", serve.kv));
+    }
+
+    let (m_state, m_detail, m_fix, m_topic) = if !model_ok {
+        (
+            CheckState::Fail,
+            if model_path.is_empty() {
+                "No base model selected".into()
+            } else {
+                format!("Missing model file · {model_path}")
+            },
+            Some("Place a .gguf model in your models folder and select it on Models, or run `brain models add <file.gguf> --select`.".into()),
+            Some(HelpTopic::Models),
+        )
+    } else if missing_shards {
+        (
+            CheckState::Fail,
+            format!(
+                "{} · incomplete split ({shards} of {} shards found)",
+                cfg.profile_model_id(&serve),
+                expected_shards.unwrap_or(shards)
+            ),
+            Some("Download all remaining GGUF shard files into the same directory.".into()),
+            Some(HelpTopic::Models),
+        )
+    } else if unsupported_llama_kv {
+        (
+            CheckState::Fail,
+            format!(
+                "{} · KV '{}' unsupported by llama-server",
+                cfg.profile_model_id(&serve),
+                serve.kv
+            ),
+            Some(
+                "Edit the active profile to use f16, q8, or q4 KV cache, or regenerate profiles."
+                    .into(),
+            ),
+            Some(HelpTopic::Config),
+        )
+    } else {
+        (
+            CheckState::Pass,
+            format!(
+                "{} · {shards} {}",
+                cfg.profile_model_id(&serve),
+                if shards == 1 { "file" } else { "shards" }
+            ),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::Models,
+        "Active model",
+        m_state,
+        m_detail,
+        (!model_notes.is_empty()).then(|| model_notes.join(" · ")),
+        m_fix,
+        m_topic,
+    ));
+
+    // Draft head (MTP / DFlash)
+    let mtp = cfg.mtp_enabled(&serve);
+    let head = if llama_active {
+        cfg.profile_draft_model(&serve)
+    } else {
+        cfg.profile_mtp_model(&serve)
+            .or_else(|| cfg.profile_draft_model(&serve))
+    };
+    let dup_draft = llama_active
+        && crate::models::has_duplicate_draft(&found, std::path::Path::new(&first_model));
+    let (draft_state, draft_detail, draft_extra, draft_fix, draft_topic) = if mtp && head.is_none()
+    {
+        (
+            CheckState::Warn,
+            "Enabled on profile, but no draft file found".into(),
+            None,
+            Some("Place companion mtp-*.gguf / dflash-*.gguf beside the model, set it in Models → Edit, or turn MTP off on the profile.".into()),
+            Some(HelpTopic::Models),
+        )
+    } else if dup_draft {
+        (
+            CheckState::Warn,
+            head.as_deref()
+                .map(|p| format!("{p} (×{})", cfg.effective_mtp_drafts(&serve)))
+                .unwrap_or_else(|| "Duplicate draft file".into()),
+            Some("Multiple matching draft copies found (clean filename selected)".into()),
+            Some("Remove the duplicate draft GGUF copy from your models folder.".into()),
+            Some(HelpTopic::Models),
+        )
+    } else if mtp {
+        (
+            CheckState::Pass,
+            format!(
+                "{} (×{})",
+                head.unwrap_or_default(),
+                cfg.effective_mtp_drafts(&serve)
+            ),
+            None,
+            None,
+            None,
+        )
+    } else {
+        (CheckState::Pass, "Disabled".into(), None, None, None)
+    };
+    out.push(check(
+        CheckCategory::Models,
+        "Draft head",
+        draft_state,
+        draft_detail,
+        draft_extra,
+        draft_fix,
+        draft_topic,
+    ));
+
+    // Vision projector (mmproj)
+    let mmproj = cfg.profile_mmproj_model(&serve);
+    let (vis_state, vis_detail, vis_fix, vis_topic) = match (cfg.vision, mmproj) {
+        (true, None) => (
+            CheckState::Warn,
+            "Vision enabled, but no mmproj GGUF found".into(),
+            Some(
+                "Place mmproj-*.gguf beside the model, set it in Models → Edit, or disable Vision."
+                    .into(),
+            ),
+            Some(HelpTopic::Models),
+        ),
+        (on, Some(path)) => {
+            let fname = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path);
+            (
+                CheckState::Pass,
+                format!(
+                    "{fname} · {}",
+                    if on { "enabled" } else { "available (off)" }
+                ),
+                None,
+                None,
+            )
+        }
+        (false, None) => (CheckState::Pass, "Text only (no mmproj)".into(), None, None),
+    };
+    out.push(check(
+        CheckCategory::Models,
+        "Vision projector",
+        vis_state,
+        vis_detail,
+        None,
+        vis_fix,
+        vis_topic,
+    ));
+
+    // LoRA adapters
+    let loras = cfg.profile_lora(&serve);
+    if !loras.is_empty() {
+        let missing_loras: Vec<&String> = loras
+            .iter()
+            .filter(|p| !std::path::Path::new(p.as_str()).is_file())
+            .collect();
+        let names: Vec<String> = loras
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let did_not_fit = info
+            .last_error
+            .as_deref()
+            .map(|e| e.to_lowercase().contains("out of memory") || e.contains("VRAM margin"))
+            .unwrap_or(false)
+            && info.server.is_none();
+        let (l_state, l_extra, l_fix, l_topic) = if !missing_loras.is_empty() {
+            (
+                CheckState::Fail,
+                Some(format!(
+                    "{} adapter file(s) missing on disk",
+                    missing_loras.len()
+                )),
+                Some(
+                    "Restore the missing adapter file(s) in lora_dir or disable them on Models."
+                        .into(),
+                ),
+                Some(HelpTopic::Models),
+            )
+        } else if did_not_fit {
+            (
+                CheckState::Fail,
+                Some("Last launch ran out of VRAM with adapters active".into()),
+                Some(
+                    "Disable an adapter, lower context size, or switch to a smaller KV format."
+                        .into(),
+                ),
+                Some(HelpTopic::Troubleshooting),
+            )
+        } else {
+            (
+                CheckState::Pass,
+                info.lora_vram_mb.map(|mb| format!("{mb} MB of VRAM")),
+                None,
+                None,
+            )
+        };
+        out.push(check(
+            CheckCategory::Models,
+            "LoRA adapters",
+            l_state,
+            format!("LoRA ({}) · {}", loras.len(), names.join(", ")),
+            l_extra,
+            l_fix,
+            l_topic,
+        ));
+    }
+
+    // Calibration (RustingStrata)
+    if strata_active {
+        let calibration = format!(
+            "{}/.cache/rusting_strata/strata-{}.json",
+            home(),
+            cfg.profile_model_id(&serve)
+        );
+        let calibrated = std::path::Path::new(&calibration).exists()
+            || std::fs::read_dir(format!("{}/.cache/rusting_strata", home()))
+                .ok()
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok()).any(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|n| {
+                                n.starts_with(&format!("strata-{}", cfg.profile_model_id(&serve)))
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+        out.push(check(
+            CheckCategory::Models,
+            "Calibration",
+            if calibrated {
+                CheckState::Pass
+            } else {
+                CheckState::Warn
+            },
+            if calibrated {
+                "Calibration found"
+            } else {
+                "No calibration file for this model"
+            },
+            Some(calibration),
+            (!calibrated).then(|| {
+                format!(
+                    "Run `rustingstrata calibrate --model {}` or click Calibrate on the Tune tab.",
+                    if first_model.is_empty() {
+                        "<model.gguf>"
+                    } else {
+                        &first_model
+                    }
+                )
+            }),
+            (!calibrated).then_some(HelpTopic::Engines),
+        ));
+    }
+
+    // Profiles vs hardware
+    let measured = cfg.profiles.iter().filter(|p| p.is_measured()).count();
+    let gpu_mismatch = !gpu.is_empty()
+        && ((cfg.gpu_profile.is_empty() && info.vram_total >= 8000)
+            || (!cfg.gpu_profile.is_empty() && cfg.gpu_profile != gpu));
+    let (p_state, p_detail, p_extra, p_fix, p_topic) = if cfg.profiles.is_empty() {
+        (
+            CheckState::Fail,
+            "No profiles configured for this model".into(),
+            None,
+            Some("Run `brain profiles generate --replace` or open Tune to generate starter profiles.".into()),
+            Some(HelpTopic::Config),
+        )
+    } else if gpu_mismatch {
+        (
+            CheckState::Warn,
+            if cfg.gpu_profile.is_empty() {
+                format!("{} profiles · Default starter table", cfg.profiles.len())
+            } else {
+                format!(
+                    "{} profiles for {} · {} benchmarked",
+                    cfg.profiles.len(),
+                    cfg.gpu_profile,
+                    measured
+                )
+            },
+            Some(format!("Current GPU is {gpu}")),
+            Some(format!(
+                "Run `brain profiles generate --replace` or open Tune to generate profiles for {gpu}."
+            )),
+            Some(HelpTopic::Config),
+        )
+    } else {
+        (
+            CheckState::Pass,
+            if cfg.gpu_profile.is_empty() {
+                format!("{} profiles · {} benchmarked", cfg.profiles.len(), measured)
+            } else {
+                format!(
+                    "{} profiles for {} · {} benchmarked",
+                    cfg.profiles.len(),
+                    cfg.gpu_profile,
+                    measured
+                )
+            },
+            (measured == 0)
+                .then(|| "Run Auto-Tune once weights are ready to measure speeds".into()),
+            None,
+            None,
+        )
+    };
+    out.push(check(
+        CheckCategory::Models,
+        "Profiles",
+        p_state,
+        p_detail,
+        p_extra,
+        p_fix,
+        p_topic,
+    ));
+
+    // =========================================================================
+    // 5. Server & Network
+    // =========================================================================
     let stats = crate::stats::fetch(&cfg.addr);
+    match (&info.server, &stats) {
+        (Some(s), Some(_)) => out.push(check(
+            CheckCategory::Server,
+            "Server",
+            CheckState::Pass,
+            format!("http://{}", cfg.addr),
+            Some(format!(
+                "{} · PID {} · {}",
+                s.profile.as_deref().unwrap_or("Custom"),
+                s.pid,
+                s.binary
+            )),
+            None,
+            None,
+        )),
+        (Some(s), None) => out.push(check(
+            CheckCategory::Server,
+            "Server",
+            CheckState::Warn,
+            format!("http://{} · PID {} waiting for HTTP stats", cfg.addr, s.pid),
+            Some(s.binary.clone()),
+            Some("Wait for model loading to finish or check Logs for startup errors.".into()),
+            Some(HelpTopic::Troubleshooting),
+        )),
+        (None, Some(_)) => out.push(check(
+            CheckCategory::Server,
+            "Server",
+            CheckState::Pass,
+            format!("http://{}", cfg.addr),
+            Some("Responding · external or non-local process".into()),
+            None,
+            None,
+        )),
+        (None, None) => match std::net::TcpListener::bind(&cfg.addr) {
+            Ok(_listener) => out.push(check(
+                CheckCategory::Server,
+                "Server",
+                CheckState::Warn,
+                format!("http://{} · Offline (port available)", cfg.addr),
+                None,
+                Some("Start the server from the Profiles tab or run `brain serve`.".into()),
+                Some(HelpTopic::QuickStart),
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => out.push(check(
+                CheckCategory::Server,
+                "Server & port",
+                CheckState::Fail,
+                format!("Port {} is already in use by another process", cfg.addr),
+                None,
+                Some("Inspect with `ss -tlnp`, stop the conflicting service, or change Settings → Bind address (`brain config --addr 127.0.0.1:8081`).".into()),
+                Some(HelpTopic::Troubleshooting),
+            )),
+            Err(err) => out.push(check(
+                CheckCategory::Server,
+                "Server & port",
+                CheckState::Fail,
+                format!("Cannot bind {} ({err})", cfg.addr),
+                None,
+                Some("Set a valid local bind address in Settings (`brain config --addr 127.0.0.1:8080`).".into()),
+                Some(HelpTopic::Config),
+            )),
+        },
+    }
+
+    // Last server error from serve.log (diagnosed with targeted fix)
+    if let Some(ref err) = info.last_error
+        && info.server.is_none()
+    {
+        let (err_state, err_fix, err_topic) = suggest_log_error_fix(err);
+        out.push(check(
+            CheckCategory::Server,
+            "Last server error",
+            err_state,
+            err.clone(),
+            Some(cfg.log_file.clone()),
+            Some(err_fix.to_string()),
+            Some(err_topic),
+        ));
+    }
+
+    // Live VRAM headroom
+    let server_mib: u64 = info.server_vram();
+    if server_mib > 0 && info.vram_usable() > 0 {
+        let free = info.vram_free();
+        let target_floor = cfg.effective_vram_margin(&serve).max(512);
+        let state = if free >= target_floor {
+            CheckState::Pass
+        } else if free >= 512 {
+            CheckState::Warn
+        } else {
+            CheckState::Fail
+        };
+        let low = free < target_floor;
+        out.push(check(
+            CheckCategory::Server,
+            "VRAM headroom",
+            state,
+            format!(
+                "{free} MiB free · Server using {server_mib} MiB · Target reserve {target_floor} MiB"
+            ),
+            low.then(|| format!("Below {target_floor} MiB reserve target")),
+            low.then(|| {
+                "Lower context size, pick a smaller KV format (q4/q2), or raise Desktop VRAM reserve in Settings."
+                    .into()
+            }),
+            low.then_some(HelpTopic::Troubleshooting),
+        ));
+    }
+
+    // Decode speed vs benchmark
     if let Some(expected) = info
         .server
         .as_ref()
@@ -1231,269 +2694,77 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
     {
         let recent = stats.decode_rate();
         let share = recent * 100. / expected;
+        let slow = share < 85.;
         out.push(check(
+            CheckCategory::Server,
             "Decode speed",
             if share < 60. {
                 CheckState::Fail
-            } else if share < 85. {
+            } else if slow {
                 CheckState::Warn
             } else {
                 CheckState::Pass
             },
             format!("{recent:.1} tok/s · Profile benchmark {expected:.1} tok/s"),
-            (share < 85.)
-                .then(|| format!("{share:.0}% of benchmark. Check PCIe speed under load.")),
+            slow.then(|| format!("{share:.0}% of benchmark")),
+            slow.then(|| {
+                "Check PCIe link speed under load, GPU/CPU thermals on Power, or re-run calibration / Auto-Tune."
+                    .into()
+            }),
+            slow.then_some(HelpTopic::Troubleshooting),
         ));
     }
 
-    let serve = cfg
-        .profiles
-        .iter()
-        .find(|p| p.name == cfg.serve_profile)
-        .cloned()
-        .unwrap_or_default();
-    let model_path = cfg.profile_model(&serve);
-    let first_model = crate::models::first_shard(std::path::Path::new(&model_path));
-    let engine = cfg.engine_for_model(std::path::Path::new(&first_model));
-
-    if engine == crate::server::Engine::LlamaServer {
-        let bin = cfg.llama_server_cmd_for(std::path::Path::new(&first_model));
-        let label = cfg.engine_label_for_model(std::path::Path::new(&first_model));
-        let bin_exists = std::path::Path::new(&bin).is_file() || which(&bin).is_some();
-        let version = if bin_exists {
-            Command::new(&bin)
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| {
-                    let out = String::from_utf8_lossy(&o.stdout);
-                    let src = if out.trim().is_empty() {
-                        String::from_utf8_lossy(&o.stderr)
-                    } else {
-                        out
-                    };
-                    src.lines().next().unwrap_or("").trim().to_string()
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let need_gpu = cfg.effective_llama_gpu_layers() > 0;
-        let devices = if bin_exists {
-            crate::server::llama_gpu_devices(&bin)
-        } else {
-            Vec::new()
-        };
-        out.push(check(
-            "Engine",
-            if !bin_exists || (need_gpu && devices.is_empty()) {
-                CheckState::Fail
-            } else {
-                CheckState::Pass
-            },
-            if !bin_exists {
-                format!("{label} not found")
-            } else if version.is_empty() {
-                bin.clone()
-            } else {
-                format!("{label} · {version}")
-            },
-            if !bin_exists {
-                Some(if label == crate::server::LLAMA_PULI_BIN {
-                    "TQ1_G requires the patched llama-puli binary (or set path in Settings)".into()
-                } else {
-                    "Install llama.cpp or set the binary path in Settings".into()
-                })
-            } else if need_gpu && devices.is_empty() {
-                Some(
-                    "No GPU backend detected — install CUDA/Vulkan/ROCm backend or switch backend to CPU in Settings"
-                        .into(),
-                )
-            } else if !need_gpu {
-                Some("CPU mode (--n-gpu-layers 0)".into())
-            } else {
-                Some(devices.join(" · "))
-            },
-        ));
-    } else {
-        let strata_bin = cfg.rustingstrata_cmd();
-        let version = Command::new(&strata_bin)
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let needs_cuda =
-            backend == "cuda" || (backend == "auto" && gpu.to_ascii_lowercase().contains("nvidia"));
-        if needs_cuda {
-            let toolkit = has_cuda_toolkit();
-            out.push(check(
-                "Engine · CUDA",
-                if version.is_empty() || gpu.is_empty() || !toolkit {
-                    CheckState::Fail
-                } else {
-                    CheckState::Pass
-                },
-                if version.is_empty() {
-                    format!("rustingstrata not found ({strata_bin})")
-                } else {
-                    version
-                },
-                (!toolkit)
-                    .then(|| "CUDA toolkit / NVRTC not found (switch to Vulkan/CPU in Settings if not using CUDA)".into()),
-            ));
-        } else {
-            out.push(check(
-                "Engine",
-                if version.is_empty() {
-                    CheckState::Fail
-                } else {
-                    CheckState::Pass
-                },
-                if version.is_empty() {
-                    format!("rustingstrata not found ({strata_bin})")
-                } else {
-                    format!("{version} · backend {backend}")
-                },
-                version
-                    .is_empty()
-                    .then(|| "Install rustingstrata or set its path in Settings".into()),
-            ));
-        }
-    }
-
-    let model_ok = std::path::Path::new(&model_path).is_file();
-    let found = cfg.found();
-    let shards = found
-        .iter()
-        .find(|m| m.path == std::path::Path::new(&model_path))
-        .map(|m| m.shards.len())
-        .unwrap_or(1);
-    let mut extra = Vec::new();
-    let mut engine_ok = true;
-    if engine == crate::server::Engine::LlamaServer {
-        let bin = cfg.llama_server_cmd_for(std::path::Path::new(&first_model));
-        let label = cfg.engine_label_for_model(std::path::Path::new(&first_model));
-        engine_ok = std::path::Path::new(&bin).is_file() || which(label).is_some();
-        extra.push(if engine_ok {
-            format!("Engine · {label}")
-        } else {
-            format!("Engine missing · {label}")
-        });
-        if crate::server::map_llama_kv(&serve.kv).is_none() {
-            extra.push(format!("Unsupported KV '{}' for llama-server", serve.kv));
-        }
-        if crate::models::has_duplicate_draft(&found, std::path::Path::new(&first_model)) {
-            extra.push("Duplicate draft copy detected (clean filename preferred)".into());
-        }
-        if cfg.profile_mmproj_model(&serve).is_none() {
-            extra.push("No vision projector".to_string());
-        }
-    } else {
-        match cfg.profile_mtp_model(&serve) {
-            Some(_m) => extra.push(format!(
-                "MTP {}",
-                if cfg.mtp_enabled(&serve) { "on" } else { "off" }
-            )),
-            None => extra.push("MTP file missing".to_string()),
-        }
-        let loras = cfg.profile_lora(&serve);
-        if loras.is_empty() {
-            extra.push("No adapters".to_string());
-        } else {
-            let names: Vec<String> = loras
-                .iter()
-                .map(|p| {
-                    std::path::Path::new(p)
-                        .file_stem()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                })
-                .collect();
-            extra.push(format!("LoRA ({}) · {}", loras.len(), names.join(", ")));
-        }
-        if cfg.profile_mmproj_model(&serve).is_none() {
-            extra.push("No vision projector".to_string());
-        }
-    }
-    out.push(check(
-        "Model files",
-        if model_ok && engine_ok {
-            CheckState::Pass
-        } else {
-            CheckState::Fail
-        },
-        if model_ok {
-            format!(
-                "{} · {shards} {}",
-                cfg.profile_model_id(&serve),
-                if shards == 1 { "file" } else { "shards" }
-            )
-        } else {
-            format!("Missing model file · {model_path}")
-        },
-        Some(extra.join(" · ")),
-    ));
-
-    let server_detail = match (&info.server, &stats) {
-        (Some(s), Some(_)) => format!(
-            "{} · PID {}",
-            s.profile.as_deref().unwrap_or("Custom"),
-            s.pid
-        ),
-        (Some(s), None) => format!("PID {} · Waiting for stats", s.pid),
-        (None, Some(_)) => "Responding · No local process found".into(),
-        (None, None) => "Offline".into(),
-    };
-    out.push(check(
-        "Server",
-        if stats.is_some() {
-            CheckState::Pass
-        } else {
-            CheckState::Warn
-        },
-        format!("http://{}", cfg.addr),
-        Some(server_detail),
-    ));
-
-    // 7 - opencode has to talk to this server
+    // =========================================================================
+    // 6. Integrations (OpenCode)
+    // =========================================================================
     let opencode_custom = cfg.opencode_config_path.as_deref();
     let opencode = cfg.opencode_config_path_buf().to_string_lossy().to_string();
     let mut base_url = String::new();
     let mut model = String::new();
     let mut model_ids: Vec<String> = Vec::new();
     let mut effort = String::new();
-    if let Ok(text) = std::fs::read_to_string(&opencode)
-        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(p) = json.get("providers").and_then(|p| p.get("strata"))
-    {
-        base_url = p
-            .get("settings")
-            .and_then(|s| s.get("baseURL"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if let Some(models) = p.get("models").and_then(|m| m.as_object()) {
-            model_ids = models.keys().cloned().collect();
-            // the first model of the provider is the one opencode uses
-            if let Some((id, m)) = models.iter().next() {
-                model = id.clone();
-                effort = m
-                    .get("capabilities")
-                    .and_then(|c| c.get("reasoning"))
-                    .and_then(|r| r.get("effort"))
-                    .and_then(|e| e.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
+    let mut opencode_json_err: Option<String> = None;
+
+    match std::fs::read_to_string(&opencode) {
+        Ok(text) if !text.trim().is_empty() => {
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(json) => {
+                    if let Some(p) = json.get("providers").and_then(|p| p.get("strata")) {
+                        base_url = p
+                            .get("settings")
+                            .and_then(|s| s.get("baseURL"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(models) = p.get("models").and_then(|m| m.as_object()) {
+                            model_ids = models.keys().cloned().collect();
+                            if let Some((id, m)) = models.iter().next() {
+                                model = id.clone();
+                                effort = m
+                                    .get("capabilities")
+                                    .and_then(|c| c.get("reasoning"))
+                                    .and_then(|r| r.get("effort"))
+                                    .and_then(|e| e.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    opencode_json_err = Some(e.to_string());
+                }
             }
         }
+        _ => {}
     }
+
     let wanted = format!("http://{}/v1", cfg.addr);
     let server_running = info.server.is_some() || stats.is_some();
     let server_ready = stats.as_ref().is_some_and(|s| s.is_ready());
@@ -1508,20 +2779,39 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         }
     );
 
-    if !server_running {
+    if let Some(parse_err) = opencode_json_err {
+        out.push(check(
+            CheckCategory::Integrations,
+            "OpenCode",
+            CheckState::Fail,
+            format!("Invalid JSON in {opencode}"),
+            Some(parse_err),
+            Some(
+                "Fix JSON syntax in opencode.json or run `brain sync --revert` if a backup exists."
+                    .into(),
+            ),
+            Some(HelpTopic::OpenCode),
+        ));
+    } else if !server_running {
         if backup_active {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Warn,
-                "Pending revert (server offline)".into(),
-                Some("Run brain stop or brain sync --revert".into()),
+                "Pending revert (server offline)",
+                None,
+                Some("Run `brain stop` or `brain sync --revert` to restore your previous OpenCode config.".into()),
+                Some(HelpTopic::OpenCode),
             ));
         } else if cfg.opencode_auto && base_url.is_empty() {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Pass,
-                "Auto-configure on ready".into(),
+                "Auto-configure on ready",
                 Some("Adds strata provider and switches model when server is ready".into()),
+                None,
+                None,
             ));
         } else if base_url == wanted {
             let extra = if cfg.opencode_auto {
@@ -1530,39 +2820,57 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
                 model_detail.clone()
             };
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Pass,
                 base_url.clone(),
                 Some(extra),
+                None,
+                None,
             ));
         } else if !base_url.is_empty() {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Fail,
                 base_url.clone(),
                 Some(format!("Expected {wanted}")),
+                Some(
+                    "Run `brain sync` to update OpenCode baseURL to match Brain's server address."
+                        .into(),
+                ),
+                Some(HelpTopic::OpenCode),
             ));
         } else {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Warn,
-                "Strata provider missing".into(),
-                Some(opencode),
+                "Strata provider missing",
+                Some(opencode.clone()),
+                Some("Run `brain sync` or enable OpenCode auto-sync in Settings.".into()),
+                Some(HelpTopic::OpenCode),
             ));
         }
     } else if !server_ready && cfg.opencode_auto && !backup_active {
         out.push(check(
+            CheckCategory::Integrations,
             "OpenCode",
             CheckState::Pass,
-            "Waiting for server ready".into(),
+            "Waiting for server ready",
             Some("Will configure OpenCode once loading finishes".into()),
+            None,
+            None,
         ));
     } else if base_url.is_empty() {
         out.push(check(
+            CheckCategory::Integrations,
             "OpenCode",
             CheckState::Warn,
-            "Strata provider missing".into(),
-            Some(opencode),
+            "Strata provider missing",
+            Some(opencode.clone()),
+            Some("Run `brain sync` to register the strata provider in OpenCode.".into()),
+            Some(HelpTopic::OpenCode),
         ));
     } else if base_url == wanted {
         let running_model = stats
@@ -1574,35 +2882,47 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         let expected_model = format!("strata/{running_model}");
         if server_ready && !model_ids.iter().any(|id| id == &running_model) {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Warn,
                 format!("Model missing in OpenCode · Expected {running_model}"),
-                Some("Run brain sync to configure OpenCode".into()),
+                None,
+                Some("Run `brain sync` to register the active model in OpenCode.".into()),
+                Some(HelpTopic::OpenCode),
             ));
         } else if cfg.opencode_auto && active_model.as_deref() != Some(expected_model.as_str()) {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Warn,
                 format!(
                     "Active model is {} · Expected {expected_model}",
                     active_model.as_deref().unwrap_or("unset")
                 ),
-                Some("Run brain sync to configure OpenCode".into()),
+                None,
+                Some("Run `brain sync` to switch OpenCode to the active model.".into()),
+                Some(HelpTopic::OpenCode),
             ));
         } else {
             out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode",
                 CheckState::Pass,
                 base_url.clone(),
                 Some(model_detail),
+                None,
+                None,
             ));
         }
     } else {
         out.push(check(
+            CheckCategory::Integrations,
             "OpenCode",
             CheckState::Fail,
             base_url.clone(),
             Some(format!("Expected {wanted}")),
+            Some("Run `brain sync` to align OpenCode baseURL with Brain.".into()),
+            Some(HelpTopic::OpenCode),
         ));
     }
 
@@ -1610,40 +2930,45 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         server_ready || (!cfg.opencode_auto && !base_url.is_empty()) || backup_active;
 
     if check_opencode_limits {
-        // 8 - opencode has to allow the context the server runs with
         let limit = crate::opencode::context_limit_with(opencode_custom);
         let running_ctx = info.server.as_ref().and_then(|s| s.ctx);
         match (limit, running_ctx) {
             (Some(limit), Some(ctx)) if limit != ctx as u64 => {
                 out.push(check(
+                    CheckCategory::Integrations,
                     "OpenCode context",
                     CheckState::Warn,
                     format!("OpenCode {limit} · Server {ctx}"),
-                    Some("Run brain sync to update OpenCode".into()),
+                    None,
+                    Some("Run `brain sync` to update OpenCode context limit.".into()),
+                    Some(HelpTopic::OpenCode),
                 ));
             }
             (Some(limit), Some(ctx)) => {
                 out.push(check(
+                    CheckCategory::Integrations,
                     "OpenCode context",
                     CheckState::Pass,
                     format!("OpenCode {limit} · Server {ctx}"),
+                    None,
+                    None,
                     None,
                 ));
             }
             (None, _) => {
                 out.push(check(
+                    CheckCategory::Integrations,
                     "OpenCode context",
                     CheckState::Warn,
-                    "Missing context limit".into(),
-                    Some("Run brain sync to set the limit".into()),
+                    "Missing context limit",
+                    None,
+                    Some("Run `brain sync` to set the context limit.".into()),
+                    Some(HelpTopic::OpenCode),
                 ));
             }
             _ => {}
         }
 
-        // 9 - opencode has to know what the model can take. The picture comes
-        // from a projector file next to the model; without it the server ends
-        // the request with "image input needs --mmproj"
         let running_vision = info
             .server
             .as_ref()
@@ -1652,35 +2977,43 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         let told = crate::opencode::takes_images_with(opencode_custom);
         match (running_vision, told) {
             (false, false) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode images",
                 CheckState::Pass,
-                "Text only".into(),
+                "Text only",
+                None,
+                None,
                 None,
             )),
             (true, true) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode images",
                 CheckState::Pass,
-                "Text and images".into(),
+                "Text and images",
+                None,
+                None,
                 None,
             )),
             (false, true) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode images",
                 CheckState::Warn,
-                "OpenCode accepts images without a server projector".into(),
-                Some("Run brain sync to disable images".into()),
+                "OpenCode accepts images without a server projector",
+                None,
+                Some("Run `brain sync` to disable image input in OpenCode.".into()),
+                Some(HelpTopic::OpenCode),
             )),
             (true, false) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode images",
                 CheckState::Warn,
-                "Image input disabled in OpenCode".into(),
-                Some("Run brain sync to enable images".into()),
+                "Image input disabled in OpenCode",
+                None,
+                Some("Run `brain sync` to enable image input in OpenCode.".into()),
+                Some(HelpTopic::OpenCode),
             )),
         }
 
-        // 10 - opencode has to allow a reply that is long enough for a tool
-        // call. opencode sends this limit as max_tokens, and the reasoning
-        // tokens come out of the same budget, so a cap that is too small cuts
-        // a tool call in the middle of its arguments and the call is lost.
         let output = crate::opencode::output_limit_with(opencode_custom);
         let running_profile = info
             .server
@@ -1710,189 +3043,34 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
         let wanted_output = running_profile.map(|p| cfg.opencode_output(p));
         match (output, wanted_output) {
             (Some(output), Some(wanted)) if output != wanted as u64 => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode output",
                 CheckState::Warn,
                 format!("OpenCode {output} · Profile {wanted}"),
-                Some("Run brain sync to update OpenCode".into()),
+                None,
+                Some("Run `brain sync` to update OpenCode output cap.".into()),
+                Some(HelpTopic::OpenCode),
             )),
             (Some(output), Some(_)) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode output",
                 CheckState::Pass,
                 format!("{output} tokens per reply"),
                 None,
+                None,
+                None,
             )),
             (None, _) => out.push(check(
+                CheckCategory::Integrations,
                 "OpenCode output",
                 CheckState::Warn,
-                "Missing output limit".into(),
-                Some("Run brain sync to set the limit".into()),
+                "Missing output limit",
+                None,
+                Some("Run `brain sync` to set the reply token limit.".into()),
+                Some(HelpTopic::OpenCode),
             )),
             (_, None) => {}
         }
-    }
-
-    // 11 - the calibration of the model
-    //
-    // The file is named after the model the server was given, and for a
-    // split model that is the first shard, so the name can end in
-    // "-00001-of-00003". Any file that starts with the name of the model
-    // counts.
-    if engine == crate::server::Engine::RustingStrata {
-        let calibration = format!(
-            "{}/.cache/rusting_strata/strata-{}.json",
-            home(),
-            cfg.profile_model_id(&serve)
-        );
-        let calibrated = std::path::Path::new(&calibration).exists()
-            || std::fs::read_dir(format!("{}/.cache/rusting_strata", home()))
-                .ok()
-                .map(|dir| {
-                    dir.filter_map(|e| e.ok()).any(|e| {
-                        e.file_name()
-                            .to_str()
-                            .map(|n| {
-                                n.starts_with(&format!("strata-{}", cfg.profile_model_id(&serve)))
-                            })
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-        out.push(check(
-            "Calibration",
-            if calibrated {
-                CheckState::Pass
-            } else {
-                CheckState::Warn
-            },
-            calibration.clone(),
-            Some(if calibrated {
-                "Calibration found".into()
-            } else {
-                "Run rustingstrata calibrate".into()
-            }),
-        ));
-    }
-
-    // 12 - the adapters and the card
-    //
-    // The adapters take VRAM that the model does not leave, so on a small
-    // card they are the difference between a server that starts and one
-    // that does not.
-    let loras = cfg.profile_lora(&serve);
-    if !loras.is_empty() {
-        let names: Vec<String> = loras
-            .iter()
-            .map(|p| {
-                std::path::Path::new(p)
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            })
-            .collect();
-        let did_not_fit = info
-            .last_error
-            .as_deref()
-            .map(|e| e.to_lowercase().contains("out of memory") || e.contains("VRAM margin"))
-            .unwrap_or(false)
-            && info.server.is_none();
-        out.push(check(
-            "Adapters",
-            if did_not_fit {
-                CheckState::Fail
-            } else {
-                CheckState::Pass
-            },
-            format!("LoRA ({}) · {}", loras.len(), names.join(", ")),
-            Some(if did_not_fit {
-                "Out of VRAM. Disable an adapter or reduce the context.".to_string()
-            } else {
-                match info.lora_vram_mb {
-                    Some(mb) => format!("{mb} MB of VRAM"),
-                    None => String::new(),
-                }
-            }),
-        ));
-    }
-
-    let mtp = cfg.mtp_enabled(&serve);
-    let head = if engine == crate::server::Engine::LlamaServer {
-        cfg.profile_draft_model(&serve)
-    } else {
-        cfg.profile_mtp_model(&serve)
-            .or_else(|| cfg.profile_draft_model(&serve))
-    };
-    let dup_draft = engine == crate::server::Engine::LlamaServer
-        && crate::models::has_duplicate_draft(&found, std::path::Path::new(&first_model));
-    out.push(check(
-        "Draft head",
-        if (mtp && head.is_none()) || dup_draft {
-            CheckState::Warn
-        } else {
-            CheckState::Pass
-        },
-        if mtp {
-            match head {
-                Some(path) => format!("{path} (×{})", cfg.effective_mtp_drafts(&serve)),
-                None => "Missing draft file".into(),
-            }
-        } else {
-            "Disabled".into()
-        },
-        dup_draft.then(|| "Duplicate draft file found (clean filename selected)".into()),
-    ));
-
-    let measured = cfg.profiles.iter().filter(|p| p.is_measured()).count();
-    let gpu_mismatch = !gpu.is_empty()
-        && ((cfg.gpu_profile.is_empty() && info.vram_total >= 8000)
-            || (!cfg.gpu_profile.is_empty() && cfg.gpu_profile != gpu));
-    out.push(check(
-        "Profiles",
-        if gpu_mismatch {
-            CheckState::Warn
-        } else {
-            CheckState::Pass
-        },
-        if cfg.gpu_profile.is_empty() {
-            format!("{} profiles · Default starter table", cfg.profiles.len())
-        } else {
-            format!(
-                "{} profiles for {} · {} benchmarked",
-                cfg.profiles.len(),
-                cfg.gpu_profile,
-                measured
-            )
-        },
-        if gpu_mismatch {
-            Some(format!(
-                "Open Tune or run brain profiles generate --replace for {gpu}"
-            ))
-        } else if measured == 0 {
-            Some("Generated for this GPU · Run Auto-Tune once weights are ready".into())
-        } else {
-            None
-        },
-    ));
-
-    let server_mib: u64 = info.server_vram();
-    if server_mib > 0 && info.vram_usable() > 0 {
-        // what the driver holds for itself is not ours to give away
-        let free = info.vram_free();
-        let target_floor = cfg.effective_vram_margin(&serve).max(512);
-        let state = if free >= target_floor {
-            CheckState::Pass
-        } else if free >= 512 {
-            CheckState::Warn
-        } else {
-            CheckState::Fail
-        };
-        out.push(check(
-            "VRAM headroom",
-            state,
-            format!(
-                "{free} MiB free · Server using {server_mib} MiB · Target reserve {target_floor} MiB"
-            ),
-            (free < target_floor).then(|| format!("Below {target_floor} MiB reserve target")),
-        ));
     }
 
     out
@@ -1901,6 +3079,299 @@ pub fn doctor(cfg: &Config) -> Vec<Check> {
 /// The home directory of the user we run as.
 fn home() -> String {
     crate::config::user_home()
+}
+
+fn binary_version(bin: &str) -> String {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let src = if stdout.trim().is_empty() {
+                String::from_utf8_lossy(&o.stderr)
+            } else {
+                stdout
+            };
+            src.lines().next().unwrap_or("").trim().to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_os_pretty_name(os_release: &str) -> Option<String> {
+    for line in os_release.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            let cleaned = rest.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_nvidia_smi_cuda_version(output: &str) -> Option<String> {
+    let idx = output.find("CUDA Version:")?;
+    let rest = &output[idx + "CUDA Version:".len()..];
+    let token = rest.split_whitespace().next()?;
+    let cleaned = token.trim_matches('|').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn detect_nvcc_version() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(p) = which("nvcc") {
+        candidates.push(p);
+    }
+    if let Ok(cuda_home) = std::env::var("CUDA_HOME") {
+        candidates.push(format!("{}/bin/nvcc", cuda_home.trim_end_matches('/')));
+    }
+    candidates.push("/opt/cuda/bin/nvcc".into());
+    candidates.push("/usr/local/cuda/bin/nvcc".into());
+    for bin in candidates {
+        if !std::path::Path::new(&bin).is_file() {
+            continue;
+        }
+        if let Ok(o) = Command::new(&bin).arg("--version").output()
+            && o.status.success()
+        {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if let Some(idx) = text.find("release ") {
+                let ver = text[idx + "release ".len()..]
+                    .split([',', ' ', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_drm_vendor(hex_vendor: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        if let Ok(v) = std::fs::read_to_string(entry.path().join("device/vendor"))
+            && v.trim().eq_ignore_ascii_case(hex_vendor)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum RenderNodeStatus {
+    Accessible(String),
+    Denied(String),
+    Missing,
+}
+
+fn render_node_status() -> RenderNodeStatus {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return RenderNodeStatus::Missing;
+    };
+    let mut nodes: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    let Some(first) = nodes.first() else {
+        return RenderNodeStatus::Missing;
+    };
+    for node in &nodes {
+        if path_rw(node) {
+            return RenderNodeStatus::Accessible(node.to_string_lossy().to_string());
+        }
+    }
+    RenderNodeStatus::Denied(first.to_string_lossy().to_string())
+}
+
+fn path_rw(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+}
+
+fn dir_writable(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+fn existing_ancestor(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn free_disk_bytes(path: &std::path::Path) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let fsid = stat.f_fsid as u64;
+    Some((avail, total, fsid))
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn open_file_limit() -> Option<(u64, u64)> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+    if rc != 0 {
+        return None;
+    }
+    Some((lim.rlim_cur as u64, lim.rlim_max as u64))
+}
+
+fn detect_ld_preload_proxy(val: Option<&str>) -> Option<String> {
+    let raw = val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for needle in ["proxychains", "torsocks", "tsocks"] {
+        if lower.contains(needle) {
+            return Some(needle.to_string());
+        }
+    }
+    None
+}
+
+fn expected_shard_count(path: &str) -> Option<usize> {
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())?;
+    let lower = stem.to_ascii_lowercase();
+    let (_, total_str) = lower.rsplit_once("-of-")?;
+    if total_str.len() < 2 || !total_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let total = total_str.parse::<usize>().ok()?;
+    (total > 1).then_some(total)
+}
+
+fn suggest_log_error_fix(err: &str) -> (CheckState, &'static str, HelpTopic) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("out of memory")
+        || lower.contains("vram margin")
+        || lower.contains("failed to allocate")
+        || lower.contains("oom")
+    {
+        (
+            CheckState::Fail,
+            "Out of VRAM/RAM. Reduce context size, switch KV to q4/q2, enable HostKV, lower chunk to 256, or disable LoRA/MTP.",
+            HelpTopic::Troubleshooting,
+        )
+    } else if lower.contains("nvrtc")
+        || lower.contains("libnvrtc")
+        || lower.contains("cuda")
+        || lower.contains("no cuda-capable")
+    {
+        (
+            CheckState::Fail,
+            "CUDA/NVRTC runtime error. Verify CUDA toolkit (`ldconfig -p | grep nvrtc`), NVIDIA driver, or switch backend to Vulkan.",
+            HelpTopic::Toolkits,
+        )
+    } else if lower.contains("address already in use") || lower.contains("eaddrinuse") {
+        (
+            CheckState::Fail,
+            "Port conflict. Stop the service holding the port (`ss -tlnp`) or change Settings → Bind address.",
+            HelpTopic::Troubleshooting,
+        )
+    } else if lower.contains("--mmproj") || lower.contains("mmproj") {
+        (
+            CheckState::Warn,
+            "Vision projector required for image prompts. Place mmproj-*.gguf beside the model or disable Vision in OpenCode (`brain sync`).",
+            HelpTopic::Models,
+        )
+    } else if lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected argument")
+    {
+        (
+            CheckState::Fail,
+            "Engine rejected a flag. Check Settings → Extra engine arguments or update your engine binary.",
+            HelpTopic::Engines,
+        )
+    } else {
+        (
+            CheckState::Warn,
+            "Inspect the Logs tab for full error details and check the Fixes guide.",
+            HelpTopic::Troubleshooting,
+        )
+    }
+}
+
+fn has_lib_prefix_in(dirs: &[&str], prefix: &str) -> bool {
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir)
+            && entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(prefix))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_libnvrtc_in_linker() -> bool {
+    if let Ok(o) = Command::new("ldconfig").arg("-p").output()
+        && o.status.success()
+        && String::from_utf8_lossy(&o.stdout).contains("libnvrtc.so")
+    {
+        return true;
+    }
+    if std::path::Path::new("/etc/ld.so.conf.d/cuda.conf").exists() {
+        return true;
+    }
+    has_lib_prefix_in(
+        &["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"],
+        "libnvrtc.so",
+    )
 }
 
 fn has_cuda_toolkit() -> bool {
@@ -1916,24 +3387,44 @@ fn has_cuda_toolkit() -> bool {
     {
         return true;
     }
-    for dir in [
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/local/cuda/lib64",
-        "/opt/cuda/lib64",
-    ] {
-        if let Ok(entries) = std::fs::read_dir(dir)
-            && entries.flatten().any(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("libnvrtc.so"))
-            })
-        {
-            return true;
-        }
-    }
-    false
+    has_lib_prefix_in(
+        &[
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/local/cuda/lib64",
+            "/opt/cuda/lib64",
+        ],
+        "libnvrtc.so",
+    )
+}
+
+fn has_vulkan_loader() -> bool {
+    which("vulkaninfo").is_some()
+        || has_lib_prefix_in(
+            &[
+                "/usr/lib",
+                "/usr/lib64",
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/local/lib",
+            ],
+            "libvulkan.so",
+        )
+}
+
+fn has_rocm_hip() -> bool {
+    which("rocminfo").is_some()
+        || std::path::Path::new("/opt/rocm/bin/rocminfo").exists()
+        || has_lib_prefix_in(
+            &[
+                "/usr/lib",
+                "/usr/lib64",
+                "/usr/lib/x86_64-linux-gnu",
+                "/opt/rocm/lib",
+                "/opt/rocm/lib64",
+            ],
+            "libamdhip64.so",
+        )
 }
 
 fn which(bin: &str) -> Option<String> {
@@ -1973,5 +3464,38 @@ mod tests {
         );
         let nv = "direct rendering: Yes\nOpenGL vendor string: NVIDIA Corporation\nOpenGL renderer string: NVIDIA GeForce RTX 3060/PCIe/SSE2\n";
         assert_eq!(parse_glx_renderer(nv), "NVIDIA GeForce RTX 3060/PCIe/SSE2");
+    }
+
+    #[test]
+    fn parses_os_pretty_name_and_nvidia_cuda_version() {
+        let os = "NAME=\"Arch Linux\"\nPRETTY_NAME=\"CachyOS Linux\"\nID=cachyos\n";
+        assert_eq!(parse_os_pretty_name(os).as_deref(), Some("CachyOS Linux"));
+        let smi = "| NVIDIA-SMI 570.124.04   Driver Version: 570.124.04   CUDA Version: 12.8   |";
+        assert_eq!(parse_nvidia_smi_cuda_version(smi).as_deref(), Some("12.8"));
+    }
+
+    #[test]
+    fn detects_ld_preload_proxy_and_split_shards_and_error_fixes() {
+        assert_eq!(
+            detect_ld_preload_proxy(Some("/usr/lib/libproxychains4.so")).as_deref(),
+            Some("proxychains")
+        );
+        assert_eq!(
+            detect_ld_preload_proxy(Some("/usr/lib/libjemalloc.so")),
+            None
+        );
+        assert_eq!(
+            expected_shard_count("/models/Qwen-00001-of-00003.gguf"),
+            Some(3)
+        );
+        assert_eq!(expected_shard_count("/models/Qwen-Q4_K_M.gguf"), None);
+
+        let (st, _, topic) = suggest_log_error_fix("CUDA error: out of memory allocating KV");
+        assert_eq!(st, CheckState::Fail);
+        assert_eq!(topic, HelpTopic::Troubleshooting);
+
+        let (st2, _, topic2) = suggest_log_error_fix("failed to load libnvrtc.so.12");
+        assert_eq!(st2, CheckState::Fail);
+        assert_eq!(topic2, HelpTopic::Toolkits);
     }
 }
